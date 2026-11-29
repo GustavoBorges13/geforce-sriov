@@ -247,7 +247,8 @@ verify: all tests/test_lifecycle tests/test_uniform tests/test_lifecycle_fix tes
 
 # The release tarball: the files of git plus the guest tools ISO, which the install puts beside the program and on the host. The
 # ISO is built from guest-tools/ (needs xorriso) and must match its pin before it goes in; the tarball must hold no file of NVIDIA's
-# (tests/docs/test-no-nvidia-files.sh). Output: dist/geforce-sriov-$(VERSION).tar.gz
+# (tests/docs/test-no-nvidia-files.sh). Its bytes do not depend on the builder's umask: modes are 0644 and 0755 in it.
+# Output: dist/geforce-sriov-$(VERSION).tar.gz
 DIST_NAME := geforce-sriov-$(VERSION)
 GT_ISO := geforce-sriov-guest-tools-$(VERSION).iso
 $(GT_ISO): scripts/build-guest-tools-iso.sh $(GUEST_TOOLS_PIN) $(shell find guest-tools -type f)
@@ -261,7 +262,7 @@ dist: $(GT_ISO)
 	mkdir -p dist/$(DIST_NAME)
 	git archive HEAD | tar -x -C dist/$(DIST_NAME)
 	cp $(GT_ISO) dist/$(DIST_NAME)/
-	tar -C dist --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - $(DIST_NAME) | gzip -n > dist/$(DIST_NAME).tar.gz
+	tar -C dist --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rw,go=rX -cf - $(DIST_NAME) | gzip -n > dist/$(DIST_NAME).tar.gz
 	@sha256sum dist/$(DIST_NAME).tar.gz
 	sh tests/docs/test-no-nvidia-files.sh dist/$(DIST_NAME).tar.gz
 

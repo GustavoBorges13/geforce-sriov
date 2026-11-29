@@ -130,7 +130,8 @@ jobs:
 
   # The release tarball carries the guest tools ISO, built from files in git; `make dist` refuses
   # an ISO that does not match guest-tools/iso.sha256. A tag push attaches the tarball to the
-  # release of that tag (a draft is created if the release does not exist yet).
+  # release of that tag (a draft is created if the release does not exist yet). A tarball the
+  # release carries already, with its SHA256SUMS, is never replaced: this build must match it.
   guest-tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -160,5 +161,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes ""
-          gh release upload "$GITHUB_REF_NAME" "dist/geforce-sriov-$VERSION.tar.gz" --clobber
+          tarball="geforce-sriov-$VERSION.tar.gz"
+          if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null | grep -qxF "$tarball"; then
+            gh release download "$GITHUB_REF_NAME" --pattern "$tarball" --output "$RUNNER_TEMP/$tarball"
+            cmp "$RUNNER_TEMP/$tarball" "dist/$tarball"
+          else
+            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes ""
+            gh release upload "$GITHUB_REF_NAME" "dist/$tarball"
+          fi

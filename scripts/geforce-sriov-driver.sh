@@ -1592,16 +1592,18 @@ fi
 plugin_row_patched() {
     [ "$("$patcher" ada inspect "$1" --row "$2" 2>/dev/null | sed -n 's/^patched=//p')" = 1 ]
 }
-# The plugin rows of this host: plugin-gr-caps, with --gr-caps. Without it the copy is the stock plugin's bytes.
+# Every plugin row the patch tool knows, and the plugin rows of this host: plugin-gr-caps, with --gr-caps. Without it the copy
+# is the stock plugin's bytes.
+plugin_rows_known='plugin-gr-caps'
 plugin_rows=
-[ "$gr_caps" -eq 0 ] || plugin_rows=plugin-gr-caps
+[ "$gr_caps" -eq 0 ] || plugin_rows='plugin-gr-caps'
 # Whether the plugin copy $1 is the one this host needs: it carries every row of $plugin_rows, and no other plugin row, unless
 # NVIDIA's plugin itself carries it.
 copy_wanted() {
     for row in $plugin_rows; do
         plugin_row_patched "$1" "$row" || return 1
     done
-    for row in plugin-gr-caps; do
+    for row in $plugin_rows_known; do
         case " $plugin_rows " in *" $row "*) continue ;; esac
         plugin_row_patched "$1" "$row" || continue
         [ -n "${plugin:-}" ] || find_plugin

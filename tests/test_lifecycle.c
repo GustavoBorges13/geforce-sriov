@@ -9366,13 +9366,20 @@ static int run_setup(const char *root, const char *answers, const struct gs_inst
 /*
  * NVIDIA's vGPU software download as an unpacked folder beside the host driver package driver (NVIDIA-Linux-x86_64-<V>-vgpu-kvm.run):
  * Host_Drivers/ holds a copy of it, Guest_Drivers/ a Linux guest driver of the same version and a Windows guest driver. The fixture's
- * files are not NVIDIA's, so the table's digests are left out while a test runs setup with it. Returns the folder (kept).
+ * files are not NVIDIA's, so the table's digests are left out while a test runs setup with it. Returns the folder, kept for the rest
+ * of the run in the list bundles: a run_setup child that exits reports every allocation nothing points to as a leak.
  */
+static struct bundle {
+	struct bundle *next;
+	char dir[GS_PATH_MAX];
+} *bundles;
+
 static const char *bundle_beside(const char *driver)
 {
 	static struct gs_confirmed_version rows[8];
 	const struct gs_confirmed_version *now;
-	char dir[GS_PATH_MAX], ver[32], p[GS_PATH_MAX], *text;
+	struct bundle *b = calloc(1, sizeof(*b));
+	char *dir = b->dir, ver[32], p[GS_PATH_MAX], *text;
 	const char *base = strrchr(driver, '/') + 1;
 	size_t n;
 
@@ -9383,7 +9390,7 @@ static const char *bundle_beside(const char *driver)
 	}
 	gs_confirmed_versions_set(rows, n < 8 ? n : 8);
 	snprintf(ver, sizeof(ver), "%.*s", (int)(strstr(base, "-vgpu-kvm.run") - base - 20), base + 20);
-	gs_pathf(dir, sizeof(dir), "%.*s/NVIDIA-GRID-Linux-KVM-%s-%s-581.10", (int)(base - 1 - driver), driver, ver, ver);
+	gs_pathf(dir, sizeof(b->dir), "%.*s/NVIDIA-GRID-Linux-KVM-%s-%s-581.10", (int)(base - 1 - driver), driver, ver, ver);
 	gs_pathf(p, sizeof(p), "%s/Host_Drivers", dir);
 	gs_mkdir_p(p, 0755);
 	gs_pathf(p, sizeof(p), "%s/Guest_Drivers", dir);
@@ -9396,7 +9403,9 @@ static const char *bundle_beside(const char *driver)
 	writef(p, "#! /bin/sh\nversion_string=%s\n\nexit 0\n", ver);
 	gs_pathf(p, sizeof(p), "%s/Guest_Drivers/581.10_grid_win10_win11_server2022_dch_64bit_international.exe", dir);
 	writef(p, "windows guest driver\n");
-	return strdup(dir);
+	b->next = bundles;
+	bundles = b;
+	return dir;
 }
 
 /* setup's options for one card; driver: NVIDIA's host driver package, given as the download that holds it (bundle_beside). */
