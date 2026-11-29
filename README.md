@@ -1,10 +1,9 @@
 # geforce-sriov
 
-**geforce-sriov** lets several virtual machines share one NVIDIA GeForce card through NVIDIA's vGPU software. It configures the card to provide SR-IOV virtual functions (VFs), so each VM can use its own virtual GPU rather than requiring a separate physical card.
+<a id="motivation"></a>
 
-With other approaches, such as PCIe passthrough, a GPU is normally assigned to one VM and unavailable to the host while that VM is running. geforce-sriov uses SR-IOV instead, so the host and several VMs can share the same card. For example, you can run a dedicated Windows VM for gaming without detaching the entire GPU from the host. The host can continue to use the card for display and CUDA workloads.
-
-**All changes are reversible**. You can uninstall geforce-sriov and return to the stock driver. No permanent changes are made to the card's firmware. Virtual GPUs can approach native performance, depending on the workload and configuration.
+> **geforce-sriov** lets virtual machines share an NVIDIA GeForce card through NVIDIA's vGPU software. Each VM gets its own SR-IOV virtual function (VF), so you can run a Windows gaming VM while the host uses the same card for CUDA, for example. NVIDIA does not officially support host CUDA or a host display on a vGPU card. A vGPU can approach native performance, depending on the workload.
+> See the [glossary](docs/glossary.md) for the terms used in these docs, such as VF and vGPU type.
 
 ```mermaid
 flowchart LR
@@ -15,326 +14,189 @@ flowchart LR
     end
     subgraph AFTER["With geforce-sriov"]
         direction TB
-        PF["GeForce card<br/>(PF)"]
-        PF --> VF1["VF"]
-        PF --> VF2["VF"]
-        PF --> VF3["VF"]
-        PF --> VF4["VF"]
-        VF1 --> VM1["VM"]
-        VF2 --> VM2["VM"]
-        VF3 --> VM3["VM"]
-        VF4 --> VM4["VM"]
+        PF["GeForce card<br/>(PF)"] --> VF1["VF"] --> VM1["VM"]
+        PF --> VF2["VF"] --> VM2["VM"]
+        PF --> VF3["VF"] --> VM3["VM"]
     end
     BEFORE ~~~ AFTER
 ```
 
-See the [FAQ](docs/faq.md) for answers to common questions.
-
+<a id="safety-and-reversibility"></a>
 
 > [!IMPORTANT]
-> geforce-sriov is **NOT** a firmware flasher or a licensing tool.
-> 
-> It does **NOT** change your GPU’s firmware and does **NOT** include NVIDIA’s vGPU software and licenses. You must obtain them separately.
+> geforce-sriov makes software-only changes. It does not flash the GPU or modify its firmware. `uninstall` removes every change it made on the host and prints what it keeps. NVIDIA vGPU software and licensing are not included: get them from NVIDIA. See [What geforce-sriov installs and changes](docs/components.md) for every part, what it changes and how to remove it.
 
 > [!NOTE]
-> **Status: beta.** Ampere and Ada GPUs are supported. See [supported cards](docs/devices.md#generations).
->
-> Please submit a
-> [compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml)
-> to help verify more hardware, whether it works or not. Run `sudo geforce-sriov report` and paste its output into the form.
+> **Status: beta.** See [Supported cards](docs/devices.md#generations) for Ampere, Ada and Blackwell support.
+> Please submit a [compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml) whether your hardware works or not. Run `sudo geforce-sriov report` and paste its output into the form.
 
+<a id="screenshots"></a>
 ## Screenshots
 
 <table>
   <tr>
-    <td width="33%"><a href="docs/images/host.png"><img src="docs/images/host.png" width="100%" alt="Proxmox VE host with the desktop drawn by the GPU, fastfetch and nvidia-smi listing four vGPU processes"></a></td>
-    <td width="33%"><a href="docs/images/linux-guest-ampere.png"><img src="docs/images/linux-guest-ampere.png" width="100%" alt="Debian 12 guest with the desktop drawn by the vGPU, fastfetch and nvidia-smi showing an RTXA6000-4Q vGPU"></a></td>
-    <td width="33%"><a href="docs/images/windows-guest-ada.jpg"><img src="docs/images/windows-guest-ada.jpg" width="100%" alt="Windows 11 guest on an Ada card: the vGPU in Settings, GPU-Z and the NVIDIA Control Panel"></a></td>
+    <td width="33%"><a href="docs/images/host.png"><img src="docs/images/host.png" width="100%" alt="Proxmox VE host with the desktop drawn by an RTX 5060 Ti, fastfetch, host CUDA running on two GPUs and nvidia-smi listing two vGPU processes"></a></td>
+    <td width="33%"><a href="docs/images/blackwell-linux-guest.png"><img src="docs/images/blackwell-linux-guest.png" width="100%" alt="Debian 12 guest with the XFCE desktop drawn by the vGPU, fastfetch and nvidia-smi showing an RTX Pro 6000 Blackwell DC-8Q vGPU with 8 GB"></a></td>
+    <td width="33%"><a href="docs/images/blackwell-windows-guest.jpg"><img src="docs/images/blackwell-windows-guest.jpg" width="100%" alt="Windows 11 guest with an RTX PRO 6000 Blackwell DC-8Q vGPU in Settings, GPU-Z and the NVIDIA Control Panel"></a></td>
   </tr>
   <tr>
-    <td>Proxmox VE host: the desktop is drawn by the GPU, and nvidia-smi lists the vGPU processes</td>
-    <td>Debian 12 guest on an Ampere card: the desktop is drawn by the vGPU</td>
-    <td>Windows 11 guest on an Ada card: the vGPU in Settings, GPU-Z and the NVIDIA Control Panel</td>
+    <td>Proxmox VE host: the RTX 5060 Ti draws the desktop, host CUDA runs on two GPUs, and nvidia-smi lists a vGPU process on each. NVIDIA does not officially support a host display or host CUDA on a vGPU card</td>
+    <td>Debian 12 guest on a Blackwell card: the desktop is drawn by the vGPU</td>
+    <td>Windows 11 guest on a Blackwell card: the vGPU in Settings, GPU-Z and the NVIDIA Control Panel</td>
   </tr>
 </table>
 
 ## Contents
 
-- [Terms](#terms)
-- [Motivation](#motivation)
-- [Safety and reversibility](#safety-and-reversibility)
-- [Disclaimer](#disclaimer)
+- [Screenshots](#screenshots)
 - [Performance](#performance)
-- [What you need](#what-you-need)
 - [Quick start](#quick-start)
-  - [Upgrading from an earlier version](#upgrading-from-an-earlier-version)
-  - [Install](#install)
+  - [What you need](#what-you-need)
 - [How it works](#how-it-works)
-- [Boot display GPU](#boot-display-gpu)
-- [Supported cards and driver versions](#supported-cards-and-driver-versions)
+- [Supported cards](#supported-cards)
 - [Documentation](#documentation)
 - [Related projects](#related-projects)
+- [Disclaimer](#disclaimer)
 - [License](#license)
 
-## Terms
-
-These terms appear throughout the documentation. See the [glossary](docs/glossary.md) for more terms.
-
-| Term | Meaning |
-|---|---|
-| Host | The machine that holds the GPU and runs the VMs: a Linux KVM host such as Proxmox VE |
-| Guest, VM | A virtual machine running on the host |
-| GPU | The GeForce card |
-| SR-IOV | A PCI feature that lets one device present several lightweight copies of itself |
-| PF (physical function) | The GeForce card itself, as the host sees it |
-| VF (virtual function) | One copy of the card created by SR-IOV. Each VF is handed to one VM |
-| vGPU | The virtual GPU a VM gets through its VF, using NVIDIA's vGPU software |
-| vGPU type (profile) | The fixed memory size of a vGPU, for example `RTXA6000-4Q` with 4 GB of VRAM |
-
-## Motivation
-
-Normally a GeForce card belongs to one VM or to the host.
-NVIDIA's vGPU software can split a card among several VMs, but it offers that only on the professional cards.
-The supported GeForce cards have the same SR-IOV capability that vGPU builds on, but they hide it from the Linux kernel.
-geforce-sriov automates the steps that make it usable:
-
-- it reveals the hidden capability to the kernel,
-- it prepares your own copy of NVIDIA's driver files,
-- it makes the card look like its professional counterpart to NVIDIA's vGPU software, and
-- it creates and configures the virtual functions at each boot.
-
-The command `geforce-sriov setup` does the driver work and the VF configuration. It asks for what it needs, such as the path of NVIDIA's vGPU host driver `.run` file and the GPUs to use.
-Setting up the guests is still your job.
-
-geforce-sriov has three parts:
-
-```mermaid
-flowchart TD
-    TOOL["geforce-sriov"]
-    MOD["Kernel module"]
-    HOOK["Identity hook"]
-    PATCH["Driver patcher"]
-    VFS["Expose SR-IOV<br/>4 VFs by default"]
-    ID["Professional GPU identity"]
-    DRV["Patched driver files"]
-    TOOL --> MOD --> VFS
-    TOOL --> HOOK --> ID
-    TOOL --> PATCH --> DRV
-```
-
-## Safety and reversibility
-
-geforce-sriov changes software only.
-It does **not** write firmware (vBIOS) and makes **no** permanent hardware change. It does **not** supply NVIDIA software or vGPU licensing.
-
-- Installed files stay until you run `uninstall`.
-- The VFs and the vGPU types are gone after every reboot or power-off, and the boot units create them again at each boot.
-- `uninstall` removes what it installed and restores NVIDIA's original module, so you do not need to reinstall the operating system. It keeps files you changed.
-
-See [Changes and reversibility](docs/technical-reference.md#changes-and-reversibility) for every file and setting.
-
-## Disclaimer
-
-Use at your own risk. This project is provided as is, without warranty of any kind. It is under the MIT
-licence, and the kernel module is under GPL-2.0-only OR MIT. See [LICENSE](LICENSE). I am not responsible
-or liable for any damage, data loss, hardware failure, instability, downtime or voided warranty
-that results from using it.
-
+<a id="performance"></a>
 ## Performance
 
-A vGPU VM on an Ampere card runs as fast as the card does on the host. The table compares one 4 GiB vGPU in a VM with the card's physical GPU on the host, on a memory-modded RTX 3080 20GB.
+On one RTX 5060 Ti 16 GB, the same benchmarks ran on the host with the whole card and in a Debian 12 VM on an 8 GB vGPU of type RTX PRO 6000 Blackwell DC-8Q. In compute, AI, video encoding and heavy 3D, the VM matched the host. Higher is better, and each value is the median of 3 runs:
 
-| Benchmark | Host (physical GPU) | VM (vGPU) | VM / host |
+| Test | Host | VM | VM as % of host |
 |---|---|---|---|
-| FP32 matmul (TFLOPS) | 20.47 | 20.54 | 1.003 |
-| FP16 matmul, tensor cores (TFLOPS) | 58.35 | 58.54 | 1.003 |
-| Device memory copy (GB/s) | 681.7 | 704.4 | 1.033 |
+| Blender OptiX monster (samples per minute) | 2095.5 | 2120.4 | 101 % |
+| Blender OptiX junkshop | 1208.6 | 1212.4 | 100 % |
+| Blender OptiX classroom | 1201.0 | 1202.3 | 100 % |
+| Blender CUDA monster | 1273.6 | 1274.0 | 100 % |
+| Blender CUDA junkshop | 636.1 | 638.9 | 100 % |
+| Blender CUDA classroom | 580.9 | 580.1 | 100 % |
+| llama.cpp pp512 (tokens per second) | 3744 | 3753 | 100 % |
+| llama.cpp tg128 (tokens per second) | 85.1 | 86.2 | 101 % |
+| FFmpeg NVDEC to NVENC H.264 (FPS) | 589 | 590 | 100 % |
+| FFmpeg NVDEC to NVENC HEVC (FPS) | 511 | 512 | 100 % |
+| Superposition 1080p Extreme, frame-rate cap off (FPS) | 60.4 | 60.0 | 99 % |
 
-See [Ampere](docs/ampere.md#performance-vgpu-vm-vs-host) for the method.
-
-geforce-sriov does not affect the GPU's performance. Most of the changes act at boot, when the VFs are created or when a VM starts. None of them adds code to the path that runs the GPU's work, so a VM gets the full speed of its share of the card.
-
-## What you need
-
-- A card from the [device table](docs/devices.md#generations), and a vGPU licence setup of your own.
-- A Linux host (x86_64) with KVM and libvirt or QEMU, the IOMMU on, and kernel 6.8 or later with [livepatch](docs/glossary.md#livepatch) support. `install --dry-run` checks everything else, such as kernel headers, DKMS and a C compiler. See [What install --dry-run and status check](docs/installation.md#what-install---dry-run-and-status-check).
-- NVIDIA's files from the table below. Download them with your own NVIDIA entitlement, the right to download NVIDIA's vGPU software. geforce-sriov does not include or download any NVIDIA software.
-
-What to download, and when you need it:
-
-| Feature | What to download | Exact version | Needed when |
-|---|---|---|---|
-| vGPU host driver | NVIDIA vGPU host driver for Linux KVM: `NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm.run` from the NVIDIA vGPU software 19.5 download on the NVIDIA Licensing Portal | 580.159.01 | Always |
-| Host CUDA | NVIDIA's Linux driver package: the 580.159.03 driver as a `.run` file. Use one of two files. The first is the vGPU guest driver from the same vGPU software 19.5 download, `NVIDIA-Linux-x86_64-580.159.03-grid.run`. The second is NVIDIA's GeForce Linux driver [`NVIDIA-Linux-x86_64-580.159.03.run`](https://download.nvidia.com/XFree86/Linux-x86_64/580.159.03/NVIDIA-Linux-x86_64-580.159.03.run) from NVIDIA's public Unix driver archive | 580.159.03 | You turn host CUDA on (`--host-cuda`) |
-| Host display and desktop | The Linux driver package (above) and NVIDIA's public kernel module source: [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules), tag [580.159.03](https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/580.159.03.tar.gz) | 580.159.03 for both | You select the boot display GPU, or you give both inputs for another selected GPU. The desktop libraries come from the Linux driver package. The public kernel module source is used only for the display modules |
-
-Pass the Linux driver package as a `.run` file (`--companion-file PATH`) or an extracted directory (`--companion-source DIR`). Pass the public kernel module source as a tarball or a directory (`--nvkms-source PATH`).
-
-The versions geforce-sriov targets:
-
-| Part | Ampere | Ada |
-|---|---|---|
-| Host driver | 580.159.01 (vGPU software 19.5) | Same |
-| Linux guest | 580.159.03 | 535.230.02 (vGPU 16.9) |
-| Windows guest | 582.53 | 539.19 (vGPU 16.9) |
-| Guest driver setting (required) | `RMSetVgpuGspPluginOffloadMode=0`, a modprobe option in a Linux guest and a registry value in a Windows guest. Without it the guest driver fails with `RmInitAdapter failed` on Linux and Code 43 on Windows | Same |
-
-It is recommended to use the listed versions. Other versions may also work but are **not guaranteed**: `install` then tries a best-effort build, and it stops without changing anything when it cannot find what it patches. See [Supported software stack](docs/installation.md#supported-software-stack) for what `install` does with another version, and [Guests](docs/installation.md#guests) for guest setup.
+See [Performance](docs/performance.md) for the full results, the method and where a VM falls behind the host.
 
 ## Quick start
 
-### Upgrading from an earlier version
+<a id="what-you-need"></a>
+### What you need
 
-New to geforce-sriov? Skip to [Install](#install).
+- A [supported card](docs/devices.md#generations).
+- A Linux KVM host (x86_64, kernel 6.9 or later).
+- NVIDIA vGPU software for Linux KVM (`NVIDIA-GRID-Linux-KVM-<host>-<Linux guest>-<Windows guest>.zip`), which you download from NVIDIA yourself. It is the one NVIDIA input of `setup`. geforce-sriov includes no NVIDIA software.
 
-If an earlier version of geforce-sriov is installed, remove it completely before you install this one:
+If another version of geforce-sriov is installed, uninstall it first. See [Another version installed](docs/upgrade-uninstall.md#another-version-installed) for how. See [Before you start](docs/getting-started.md#before-you-start) for the full list of prerequisites.
 
-1. Stop the VMs that use the GPUs.
-2. Run `sudo geforce-sriov uninstall`, then run any command it prints.
-3. Power the machine off and on.
-4. Install this version as described in [Install](#install).
+geforce-sriov supports every driver build of NVIDIA's R580 branch (vGPU software 19.x). `install` and the guest tools find each place they patch by its code, and they refuse a build whose code differs before anything changes. These versions work on Ampere, Ada and Blackwell with 0.5.0:
 
-To remove geforce-sriov without installing a new version, do steps 1 to 3. Details: [Uninstall](docs/installation.md#uninstall).
+| Part | Recommended version |
+|---|---|
+| vGPU host driver | 580.159.01 |
+| Linux guest driver | 580.159.03 |
+| Windows guest driver | 582.53 |
 
-### Install
+Other versions are **not** guaranteed to work. See [Supported versions](docs/getting-started.md#supported-versions) for the supported builds of each part.
 
-You need a supported card and NVIDIA's vGPU host driver `.run` file (`NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm.run`) from your NVIDIA entitlement.
-For the display build or host CUDA, also get the files in the table under [What you need](#what-you-need).
+### Steps
 
-```sh
-make
-sudo ./geforce-sriov setup    # first run, before the power cycle
-# power the machine off and on (a cold power cycle, not a reboot)
-sudo ./geforce-sriov setup    # second run, after it
-```
+1. Get `geforce-sriov-<version>.tar.gz` from the [latest release](https://github.com/noon-at-cgn/geforce-sriov/releases/latest) and compare its SHA-256 with the release notes. Then unpack it and build the tools. `make` installs nothing:
 
-`setup` prompts for any required options you omitted:
+   ```sh
+   tar xzf geforce-sriov-<version>.tar.gz
+   cd geforce-sriov-<version>
+   make
+   ```
 
-- The path of the vGPU host driver `.run` file, when no NVIDIA driver is installed.
-- Acceptance of NVIDIA's licence.
-- The GPUs to use, when more than one qualifies.
-- The paths of the Linux driver package and of NVIDIA's public kernel module source, if you want the host console on a selected GPU. Both are version 580.159.03.
-- Whether to build NVIDIA's CUDA module for the host too, so CUDA programs can run on the host. If you say yes, it also needs the Linux driver package. See [Host CUDA](docs/installation.md#host-cuda).
-- Consent to keep a laptop GPU powered when it is idle, if you select one. This turns off D3cold, the state in which a laptop cuts power to an idle GPU. See [Laptop support](docs/laptops.md#consent).
+2. Run `setup` in the source folder. It finds NVIDIA's vGPU software download in the current folder, your home folder or its `Downloads`, or takes it with `--vgpu-bundle PATH`. It detects your GPUs, shows a plan and installs after you confirm it. If a prerequisite is missing, it stops and names the action to take.
 
-If a prerequisite is missing, `setup` stops and names the required action.
-For example, if `nouveau` is loaded, it tells you to blacklist it and power the machine off and on first.
-For non-interactive setup, see [One command from a clean host](docs/installation.md#one-command-from-a-clean-host).
+   ```sh
+   sudo ./geforce-sriov setup
+   ```
 
-The second run checks every VF and completes any startup steps that did not run at boot.
+3. Reboot the machine when `setup` tells you to. The host display is off by default, as on NVIDIA's vGPU host. If the card drives your monitor, the monitor goes dark or stays on the startup text once geforce-sriov takes the card. The host keeps running: reach it over SSH or the Proxmox VE web interface. `setup` warns about this before you confirm. See [Boot display GPU](docs/host.md#boot-display-gpu) to keep the screen on.
+4. With the VM stopped, attach a VF to it. The command also inserts the guest tools disc into the VM's CD drive and ends with the next steps. See [Create a VM](docs/getting-started.md#create-a-vm) for details.
 
-Next, [create your VM](docs/installation.md#create-a-vm).
-On later boots, the boot units restore the VFs automatically.
-See the [installation guide](docs/installation.md) for each step and its expected output.
-See [Uninstall](docs/installation.md#uninstall) to remove everything.
+   ```sh
+   sudo geforce-sriov vm attach VM
+   ```
 
-To move from another version of geforce-sriov, uninstall that version first, power the machine off and on, then install this one.
-`install`, `setup` and `uninstall` stop before they write anything while another version is installed ([Upgrading](docs/installation.md#upgrading)).
+5. Start the VM.
+6. Run the guest tools from the CD drive: `install.cmd` in a Windows guest, `sudo sh /mnt/linux/install.sh` in a Linux guest. They install NVIDIA's guest driver from the disc and ask before each step. See [Install the guest tools](docs/getting-started.md#install-the-guest-tools) for details.
+7. License the guest with your own NVIDIA license. See [License the guest](docs/getting-started.md#license-the-guest).
+8. <a id="after-the-install"></a>Check that it works: `geforce-sriov check` on the host reports every VF as ready, and the guest lists the vGPU. On later boots, the boot units restore the VFs. See [Check that it works](docs/getting-started.md#check-that-it-works).
 
-Selection and recovery:
+See [Getting started](docs/getting-started.md) for each step in detail. If the host stops responding or a card disappears from `lspci`, power the machine fully off and on. See [The one rule](docs/recovery.md#the-one-rule) for why.
 
-- You can pick several GPUs at the prompt, or pass one `--device BDF` per card, up to 32. Ampere and
-  Ada cards can share a host ([Combining generations](docs/devices.md#combining-generations)).
-- The boot display GPU can be selected too ([Boot display GPU](docs/installation.md#boot-display-gpu)).
-- If the host stops responding or a card disappears from `lspci`, power the machine fully off and on, and do **not** rescan the PCI bus. See [The one rule](docs/recovery.md#the-one-rule) for the reason.
-
-> [!IMPORTANT]
-> Choose vGPU types (also called profiles) that fit your card's physical VRAM.
-> The type list comes from the professional card and includes types larger than your card.
-> All running vGPUs must fit in VRAM together, with room left for the host driver.
-> For example, four `4Q` vGPUs need 16 GB plus the host driver's share: they fit a 24 GB card and do not fit a 16 GB card.
->
-> Set the type per generation with `type_ada=` and `type_ampere=` in `/etc/geforce-sriov/config` ([Choosing a vGPU type](docs/installation.md#choosing-a-vgpu-type)).
-
+<a id="how-it-works"></a>
 ## How it works
 
 ```mermaid
 flowchart TD
-    GPU["One GeForce card<br/>(physical function, PF)"]
-    MOD["geforce-sriov kernel module<br/>reveals SR-IOV, 4 VFs by default"]
-    DRV["patched NVIDIA vGPU host driver"]
-    HOOK["Identity hook<br/>inside nvidia-vgpud"]
-    TYPES["vGPU type on each VF"]
-    LVM["Linux VM"]
-    WVM["Windows VM"]
-    GPU --> MOD --> DRV --> TYPES
-    HOOK -.->|"card is seen as a supported pro card"| TYPES
-    TYPES --> LVM
-    TYPES --> WVM
+    PF["One GeForce card (PF)"]
+    KM["geforce_sriov kernel module<br/>shows the kernel the card's SR-IOV capability and VF count"]
+    CLI["geforce-sriov setup, install, activate<br/>and the boot units"]
+    PD["NVIDIA's vGPU host driver<br/>rebuilt with geforce-sriov's patches, running on the host CPU"]
+    IH["Identity hook in nvidia-vgpud<br/>shows the card as a professional card"]
+    VF["VFs, 4 by default or fewer to fit the vGPU type,<br/>each typed when a VM is attached"]
+    VM["Linux and Windows VMs"]
+    GT["Guest tools disc<br/>sets up the NVIDIA guest driver"]
+    PF --> KM --> CLI --> PD --> VF --> VM
+    IH -.-> PD
+    GT -.-> VM
 ```
 
 | Part | What it does |
 |---|---|
-| Kernel module `geforce_sriov` (DKMS) | Makes the kernel see the hidden SR-IOV feature of the cards you choose and presents four virtual functions per card by default. The `vfs` key in the config sets the count, and more than 4 per card is not available |
-| Boot units `geforce-sriov-livepatch.service`, `geforce-sriov-activate.service` | The first loads the `geforce_sriov` kernel module, a livepatch that replaces three PCI functions of the running kernel. It runs before udev, the service that loads drivers for detected hardware, so nothing else binds your chosen cards first. The second loads NVIDIA's `nvidia` module once udev has applied your rules. Then it runs `activate`: it creates the VFs and sets the vGPU types before your VMs autostart. Guest autostart starts after activation has finished but does not wait for it to succeed, so a guest that uses a vGPU can fail to start until the VFs are up |
-| CLI `geforce-sriov` | Checks the host, installs everything including the driver patch, and brings up the VFs and vGPU types |
-| Identity hook `libgeforce_sriov.so` | Lets `nvidia-vgpud`, NVIDIA's daemon that registers the vGPU types of each GPU, accept your GeForce card as its professional counterpart so it offers vGPU types |
-| Driver patcher `geforce-sriov-patch` | Used by `install` to patch your own copies of NVIDIA's `nv-kernel.o_binary` and `libnvidia-vgpu.so`. The first is the precompiled part of the kernel module and the second is the vGPU plugin. See [Revisions](docs/driver-patch.md#revisions) for each change |
+| `geforce_sriov` kernel module | A livepatch that reveals the card's hidden SR-IOV capability or raises its VF count |
+| `setup`, `install`, `activate` and the boot units | Check the host, install the driver, create the VFs at each boot and give each VF that a VM uses its vGPU type |
+| NVIDIA's vGPU host driver | Your own copy of NVIDIA's module and vGPU plugin, patched by `install` |
+| Identity hook | Shows each selected card to NVIDIA's vGPU daemon as the professional card of its generation |
+| VFs | One VF per vGPU. A VF gets its vGPU type when a VM is attached to it, as in NVIDIA's own vGPU setup |
+| Guest tools disc | Installs NVIDIA's guest driver, writes the setting every guest needs and patches a few bytes in NVIDIA's guest files |
 
-## Boot display GPU
+See [How it works](docs/technical-reference.md#how-it-works) for the details.
 
-The boot display GPU is the card that shows the BIOS/UEFI startup messages and the Linux text console.
-On a single-NVIDIA-GPU host, that card is usually the boot display.
-Check it with:
+## Supported cards
 
-```bash
-cat /sys/bus/pci/devices/0000:01:00.0/boot_vga
-```
-
-Replace `0000:01:00.0` with your GPU's PCI address from `lspci | grep -i nvidia`.
-A value of `1` means the GPU is marked as the boot display.
-
-You select it like any other card.
-`activate` hands the console to NVIDIA's display modules (`nvidia-modeset` and `nvidia-drm`), so the console stays on. It refuses the card unless the installed build of NVIDIA's kernel module includes them.
-`install` builds them when a selected GPU is the boot display.
-That needs the Linux driver package (580.159.03) and NVIDIA's public kernel module source, `open-gpu-kernel-modules` tag 580.159.03. See [Boot display GPU](docs/installation.md#boot-display-gpu).
-On a laptop, see [Display](docs/laptops.md#display) for which display setups make the NVIDIA GPU the boot display.
-
-## Supported cards and driver versions
-
-Ampere and Ada are supported, and so is every card in the device table, laptop GPUs included ([Laptop support](docs/laptops.md)).
-See [Supported cards](docs/devices.md#generations) for the full list and [Ampere](docs/ampere.md) and [Ada](docs/ada.md) for generation-specific details.
+<a id="supported-cards-and-driver-versions"></a>
+See [Supported cards](docs/devices.md#generations) for the Ampere, Ada and Blackwell models, including [laptop GPUs](docs/laptops.md).
 
 ## Documentation
 
 | Page | What it covers |
 |---|---|
-| [Installation](docs/installation.md) | Everything from before you start to uninstall: the checks before installing, install, the cold boot, creating a VM, and what the checks cover |
-| [Supported cards](docs/devices.md) | The supported device table |
-| [Ampere](docs/ampere.md), [Ada](docs/ada.md) | Generation-specific behaviour, host stacks, guest drivers and limits |
-| [Laptop support](docs/laptops.md) | Laptop GPUs: the listed IDs, display wiring, keeping the GPU powered (D3cold), interrupts (MSI-X), PCIe function addressing (ARI) and VF counts |
-| [What install does to NVIDIA's files](docs/driver-patch.md) | The patches `install` makes to your copies of NVIDIA's files, with their digests, the manual path with `--driver=skip`, and what to do after an update |
+| [Getting started](docs/getting-started.md) | The normal path: before you start, `setup`, first boot, a VM, the guest driver and tools |
+| [What geforce-sriov installs and changes](docs/components.md) | Every part on the host and in the VMs, what it changes, and how to remove it |
+| [FAQ](docs/faq.md), <a id="terms"></a>[Glossary](docs/glossary.md) | Common questions, and the terms used in the docs |
+| [VMs and guests](docs/vms.md) | Attaching a vGPU, guest drivers and guest tools |
+| [Host options](docs/host.md) | The boot display GPU, the host desktop, host CUDA and kernel updates |
+| [Removing geforce-sriov](docs/upgrade-uninstall.md) | Removing geforce-sriov, or another version before this one |
 | [Configuration and commands](docs/configuration.md) | Config file keys, commands and exit codes, systemd units, module parameters |
-| [Boot display GPU](docs/installation.md#boot-display-gpu) | Sharing the card that shows the boot screen |
-| [Symptoms](docs/recovery.md#symptoms), [Recovery](docs/recovery.md) | Fixes for common problems, the one rule for when a cold power cycle is needed, the activation lock that blocks activation after an unfinished run, and what not to do |
-| [Glossary](docs/glossary.md), [Technical reference](docs/technical-reference.md), [Identity hook](hook/README.md) | Terms, how each part works, how the hook works, and what the CLI does under the hood |
-| [Compatibility reports](docs/compatibility.md), [Community reports](docs/community-reports.md) | How to report whether your hardware works, and the setups people have reported so far |
+| [Supported cards](docs/devices.md), [Ampere](docs/ampere.md), [Ada](docs/ada.md), [Blackwell](docs/blackwell.md), [Laptop support](docs/laptops.md) | The device table and generation-specific behavior |
+| [Performance](docs/performance.md) | A VM compared with the host |
+| [Recovery](docs/recovery.md) | Fixes for common problems, the one rule for a cold power cycle, and the activation lock |
+| [Technical reference](docs/technical-reference.md), [What install does to NVIDIA's files](docs/driver-patch.md), [Identity hook](hook/README.md) | How each part works, including the kernel module and what changes per generation |
+| [Compatibility reports](docs/compatibility.md), [Community reports](docs/community-reports.md) | How to report whether your hardware works, and the setups people reported |
 | [Changelog](CHANGELOG.md) | The release notes |
 
+<a id="related-projects"></a>
 ## Related projects
 
-geforce-sriov uses SR-IOV virtual functions rather than mdev (mediated devices), and targets Ampere
-and Ada cards. Other projects take different routes:
+geforce-sriov uses SR-IOV virtual functions rather than mdev (mediated devices). Other projects take different routes:
 
-- [polloloco/vgpu-proxmox](https://gitlab.com/polloloco/vgpu-proxmox): an install guide and driver
-  patches for NVIDIA vGPU on Proxmox VE, using mdev. It covers consumer Maxwell 2.0 (except the
-  GTX 970), Pascal and Turing cards. It says RTX 30xx and 40xx cards will not work. Use it for
-  Turing and older cards, which geforce-sriov does not cover.
-- [DualCoder/vgpu_unlock](https://github.com/DualCoder/vgpu_unlock) and
-  [mbilker/vgpu_unlock-rs](https://github.com/mbilker/vgpu_unlock-rs): the original vGPU unlock for
-  consumer cards, which presents a GeForce card to NVIDIA's vGPU software as a supported professional
-  model. Maxwell to Turing, mdev. The identity hook in geforce-sriov follows the same idea.
-- [Nium32/VGPU-MDEV-RTX-3090](https://github.com/Nium32/VGPU-MDEV-RTX-3090): NVIDIA vGPU on a
-  GeForce RTX 3090 through the legacy mdev path, with driver 535.309.01 on Linux 6.1 or 6.5. It
-  documents a scheduler fix and a list of approaches that failed. Same chip family as the Ampere
-  cards here, with a different mechanism.
-- [olealgoritme/blackwell-vgpu-unlock](https://github.com/olealgoritme/blackwell-vgpu-unlock):
-  patches and scripts for one SR-IOV vGPU on a GeForce RTX 5090 with driver 580.159.01. Its README
-  reports compute in a Linux guest and lists graphics, Windows guests and more than one VF as not
-  working.
-- [bird/vgpu-unlock-blackwell](https://github.com/bird/vgpu-unlock-blackwell): a write-up of an
-  RTX 5090 attempt on driver 595.58.03. It reports that the host-side steps work and that the GPU
-  firmware then stops on registers that are missing on consumer silicon.
+- [polloloco/vgpu-proxmox](https://gitlab.com/polloloco/vgpu-proxmox): vGPU on Proxmox VE with mdev, for Maxwell 2.0, Pascal and Turing cards.
+- [DualCoder/vgpu_unlock](https://github.com/DualCoder/vgpu_unlock) and [mbilker/vgpu_unlock-rs](https://github.com/mbilker/vgpu_unlock-rs): the original vGPU unlock for Maxwell to Turing with mdev.
+- [Nium32/VGPU-MDEV-RTX-3090](https://github.com/Nium32/VGPU-MDEV-RTX-3090): vGPU on an RTX 3090 through the legacy mdev path with driver 535.
+- [olealgoritme/blackwell-vgpu-unlock](https://github.com/olealgoritme/blackwell-vgpu-unlock): one SR-IOV vGPU on an RTX 5090, compute in a Linux guest only.
+- [bird/vgpu-unlock-blackwell](https://github.com/bird/vgpu-unlock-blackwell): a write-up of an RTX 5090 attempt that stopped at the GPU firmware.
+
+## Disclaimer
+
+Use at your own risk. This project is provided as is, without warranty of any kind. It is under the MIT license, and the kernel module is under GPL-2.0-only OR MIT. See [LICENSE](LICENSE). The authors are not responsible or liable for any damage, data loss, hardware failure, instability, downtime or voided warranty that results from using it.
 
 ## License
 

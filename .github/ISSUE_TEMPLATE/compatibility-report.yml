@@ -10,7 +10,7 @@ body:
         useful as one that works**: choose *Does not work* or *Partially* under Result and tell us
         where it stopped. Software bugs that do not depend on your hardware go in a bug report.
 
-        The most useful report comes after the power cycle and a first VM that ran with a vGPU.
+        The most useful report comes after the reboot and a first VM that ran with a vGPU.
         A report taken right after the install says "not yet activated" on the `State:` line near its top.
         Keep that one for later.
 
@@ -21,7 +21,7 @@ body:
         ```
 
         The command collects your GPU, host, driver, settings, `status` output and kernel log lines.
-        It removes IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and licence
+        It removes IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and license
         details before it prints. See
         [docs/compatibility.md](https://github.com/noon-at-cgn/geforce-sriov/blob/main/docs/compatibility.md)
         for what it collects. Run it from the build folder as `sudo ./geforce-sriov report` if you
@@ -62,5 +62,5 @@ body:
     attributes:
       label: Private details
       options:
-        - label: I read the report above. It has no private details such as secrets or licence files, and I removed any that I added myself.
+        - label: I read the report above. It has no private details such as secrets or license files, and I removed any that I added myself.
           required: true

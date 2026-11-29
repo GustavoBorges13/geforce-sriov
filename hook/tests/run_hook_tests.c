@@ -34,7 +34,7 @@
 #include "gs_devices.h"
 #include "fixture.h"
 
-#define SUB_A 0x146d10deu /* a board partner subsystem, always kept */
+#define SUB_A 0x146d10deu /* a board partner subsystem: kept for Ampere and Ada, replaced for Blackwell */
 #define OUT_MAX 65536
 #define CLIENT_2 0xc1d00777u
 /* The hook's test-only override of the symbol it looks up as the next ioctl (gs_hook.c). */
@@ -44,14 +44,14 @@ static const char *hook_so, *fake_so, *vgpud, *vgpu_mgr;
 static char tmp[256];
 static int failures;
 
-/* The cards: A is the first Ampere row, B the first Ada row (another target). */
-static const struct gs_device *card_a, *card_b;
+/* The cards: A is the first Ampere row, B the first Ada row, C the first Blackwell row (a target with a subsystem). */
+static const struct gs_device *card_a, *card_b, *card_c;
 static unsigned int unknown_id;
 
 #define WORD(dev, ven) (((uint32_t)(dev) << 16) | (uint32_t)(ven))
 
 /* Device IDs in machine and op descriptions, resolved once the cards are picked. */
-enum { DEV_A = 0x10001, DEV_B, DEV_X, DEV_TA };
+enum { DEV_A = 0x10001, DEV_B, DEV_X, DEV_TA, DEV_C };
 
 static unsigned int devid(unsigned int d)
 {
@@ -60,6 +60,8 @@ static unsigned int devid(unsigned int d)
 		return card_a->device;
 	case DEV_B:
 		return card_b->device;
+	case DEV_C:
+		return card_c->device;
 	case DEV_X:
 		return unknown_id;
 	case DEV_TA:
@@ -233,6 +235,13 @@ static void m_mixed(struct machine *m)
 	gpu(m, "0000:04:00.0", DEV_B);
 }
 
+/* A Blackwell card next to an Ada card: the target subsystem for one, the board's own for the other. */
+static void m_blackwell(struct machine *m)
+{
+	gpu(m, "0000:01:00.0", DEV_C);
+	gpu(m, "0000:02:00.0", DEV_B);
+}
+
 static void m_three(struct machine *m)
 {
 	gpu(m, "0000:01:00.0", DEV_A);
@@ -374,7 +383,7 @@ static void write_sysfs(const char *root, const struct machine *m)
 
 /* A fault injected into one attribution query of one GPU. */
 struct fault {
-	const char *cmd; /* id, pci, num, find */
+	const char *cmd; /* id, pci */
 	const char *gpu;
 	const char *kind;
 	unsigned int value;
@@ -402,13 +411,11 @@ static void write_table(const char *path, const struct machine *m, const struct 
 		if (sscanf(f->bdf, "%x:%x:%x.%x", &dom, &bus, &slot, &fnum) != 4)
 			die("bad bdf %s", f->bdf);
 		T("sub %#x %#x\n", h_sub(i), gpu_id(owner));
-		T("dev %#x 1 %#x\n", h_dev(i), h_sub(i));
 		T("gpu %#x %#x %#x %#x\n", gpu_id(i), dom, bus, slot);
 	}
 	for (const struct fault *f = faults; f && f->cmd; f++) {
 		size_t i = fn_index(m, f->gpu);
-		uint32_t key = strcmp(f->cmd, "pci") == 0 ? gpu_id(i)
-			       : strcmp(f->cmd, "id") == 0 ? h_sub(i) : h_dev(i);
+		uint32_t key = strcmp(f->cmd, "pci") == 0 ? gpu_id(i) : h_sub(i);
 
 		T("fault %s %#x %s %#x\n", f->cmd, key, f->kind, f->value);
 	}
@@ -431,23 +438,26 @@ struct op {
 	uint32_t vendor;   /* p: 0 is NVIDIA */
 	uint32_t size;     /* p, v: 0 is the header size */
 	uint32_t flags;    /* p */
-	uint32_t mode;     /* v */
 	uint32_t client;   /* c */
-	bool change;       /* p, T even: rewritten; v: forced to HOST */
+	bool change;       /* p, T even: rewritten */
+	unsigned short sub; /* p rewritten: the subsystem presented; 0: presented_sub() */
 	bool change2;      /* T odd: rewritten */
 	const char *q;     /* the queries the hook must send, e.g. "id,pci"; NULL: none */
 	const char *q2;    /* T odd threads */
 };
 
-#define VIRT_Q "num,find,id,pci"
+#define VIRT_MODE_NONE 0u /* not HOST (3); the hook passes every mode through */
 #define PCI_Q "id,pci"
 #define THREADS 8u
 #define CALLS 500u
 
-/* Standard ops on the standard machine (A 01:00.0, B 02:00.0, X 04:00.0). */
-static size_t std_ops(struct op *o, bool map_a, bool map_b, bool force, bool virt_q)
+/*
+ * Standard ops on the standard machine (A 01:00.0, B 02:00.0, X 04:00.0). A virtualization-mode
+ * reply is never changed and never queried, mapped card or not.
+ */
+static size_t std_ops(struct op *o, bool map_a, bool map_b)
 {
-	const char *qa = map_a ? PCI_Q : NULL, *qv = virt_q ? VIRT_Q : NULL;
+	const char *qa = map_a ? PCI_Q : NULL;
 	const struct op ops[] = {
 		{ .kind = 'p', .gpu = "0000:01:00.0", .change = map_a, .q = qa },
 		{ .kind = 'p', .gpu = "0000:02:00.0", .change = map_b, .q = map_b ? PCI_Q : NULL },
@@ -458,11 +468,10 @@ static size_t std_ops(struct op *o, bool map_a, bool map_b, bool force, bool vir
 		{ .kind = 'p', .handle = FAKE_FAIL_EIO, .dev = DEV_A }, /* failed ioctl */
 		{ .kind = 'p', .gpu = "0000:01:00.0", .flags = GS_NVOS54_FLAGS_FINN_SERIALIZED },
 		{ .kind = 'p', .gpu = "0000:01:00.0", .vendor = 0x1234 },
-		{ .kind = 'v', .gpu = "0000:01:00.0", .change = force, .q = qv },
+		{ .kind = 'v', .gpu = "0000:01:00.0" },
 		{ .kind = 'v', .gpu = "0000:01:00.0", .size = 4 },
 		{ .kind = 'v', .handle = 0x25 },
-		{ .kind = 'v', .gpu = "0000:01:00.0", .mode = 3 },   /* already HOST */
-		{ .kind = 'v', .gpu = "0000:04:00.0", .q = qv },     /* never forced */
+		{ .kind = 'v', .gpu = "0000:04:00.0" },
 		{ .kind = 'o', .dev = DEV_A },
 		{ .kind = 't' },
 		{ .kind = 'T', .gpu = "0000:01:00.0", .gpu2 = "0000:01:00.0", .change = map_a,
@@ -497,8 +506,7 @@ static void expect_queries(char *out, size_t len, const char *spec, const struct
 	snprintf(copy, sizeof(copy), "%s", spec);
 	out[0] = '\0';
 	for (char *w = strtok_r(copy, ",", &save); w; w = strtok_r(NULL, ",", &save)) {
-		uint32_t obj = strcmp(w, "id") == 0 ? h_sub(i)
-			       : strcmp(w, "pci") == 0 ? client : h_dev(i);
+		uint32_t obj = strcmp(w, "id") == 0 ? h_sub(i) : client;
 
 		n += (size_t)snprintf(out + n, len - n, "%s%s:%x", n ? "," : "", w, obj);
 	}
@@ -507,6 +515,14 @@ static void expect_queries(char *out, size_t len, const char *spec, const struct
 static uint32_t presented_word(unsigned int dev)
 {
 	return WORD(gs_target_of(gs_device_lookup(dev))->device, GS_VENDOR_NVIDIA);
+}
+
+/* The subsystem of a rewritten reply: the target's when it names one, else the board's own. */
+static uint32_t presented_sub(unsigned int dev)
+{
+	unsigned short sub = gs_target_of(gs_device_lookup(dev))->subsystem;
+
+	return sub ? WORD(sub, GS_VENDOR_NVIDIA) : SUB_A;
 }
 
 static uint32_t op_handle(const struct machine *m, const struct op *o)
@@ -579,19 +595,19 @@ static void plan_op(struct plan *p, const struct op *o, const struct machine *m,
 		arg(p, "%#x", o->flags);
 		expect_queries(q, sizeof(q), o->q, m, o->gpu, p->client);
 		want(p, FIX_PCI_LINE, o->change ? presented_word(dev) : word,
-		     SUB_A, FIX_REVISION, word,
+		     o->change ? (o->sub ? WORD(o->sub, GS_VENDOR_NVIDIA) : presented_sub(dev)) : SUB_A,
+		     FIX_REVISION, word,
 		     eio ? -1 : 0, eio ? EIO : ok,
 		     eio ? FIX_STATUS_UNSET : (unsigned int)(h & FAKE_STATUS_MASK), q);
 		break;
 	}
 	case 'v':
 		arg(p, "virt");
-		arg(p, "%u", o->mode);
-		arg(p, "%u", o->size ? o->size : (uint32_t)sizeof(struct gs_virt_mode));
+		arg(p, "%u", VIRT_MODE_NONE);
+		arg(p, "%u", o->size ? o->size : (uint32_t)sizeof(struct fix_virt_mode));
 		arg(p, "%#x", h);
-		expect_queries(q, sizeof(q), o->q, m, o->gpu, p->client);
-		want(p, FIX_VIRT_LINE, o->change ? 3u : o->mode, 1u, 0, ok,
-		     (unsigned int)(h & FAKE_STATUS_MASK), q);
+		want(p, FIX_VIRT_LINE, VIRT_MODE_NONE, 1u, 0, ok,
+		     (unsigned int)(h & FAKE_STATUS_MASK), "-");
 		break;
 	case 'o':
 		arg(p, "other");
@@ -615,9 +631,9 @@ static void plan_op(struct plan *p, const struct op *o, const struct machine *m,
 		arg(p, "%#x", h_sub(fn_index(m, o->gpu)));
 		arg(p, "%#x", h_sub(fn_index(m, o->gpu2)));
 		want(p, FIX_THREADS_LINE, o->change ? presented_word(dev) : word,
-		     SUB_A,
+		     o->change ? presented_sub(dev) : SUB_A,
 		     o->change2 ? presented_word(dev) : word,
-		     SUB_A, THREADS * CALLS, 0u,
+		     o->change2 ? presented_sub(dev) : SUB_A, THREADS * CALLS, 0u,
 		     per_group * (count_queries(o->q) + count_queries(o->q2)), 0u);
 		break;
 	}
@@ -668,12 +684,13 @@ struct scenario {
 	const struct fault *faults;
 	const struct op *ops; /* NULL: the standard ops with the flags below */
 	size_t n_ops;
-	bool map_a, map_b, force, virt_q;
+	bool map_a, map_b;
 	bool manager;        /* run as nvidia-vgpu-mgr */
 	bool no_hook;        /* preload only the fake driver */
 	const char *log_has;  /* substrings the hook's stderr must contain */
 	const char *log_has2;
 	bool no_next_ioctl;  /* the hook's lookup of the next ioctl fails */
+	const char *env[2];  /* extra NAME=VALUE entries in the daemon's environment */
 };
 
 #define OPS(a) .ops = (a), .n_ops = sizeof(a) / sizeof((a)[0])
@@ -700,7 +717,8 @@ static void run(const struct scenario *s)
 	char dir[300], cfg[400], ver[400], sys[400], table[400], out[400], err[400];
 	char preload[1024], env_cfg[512], env_ver[512], env_sys[512], env_pre[1100], env_tab[512];
 	char env_next[64] = NEXT_IOCTL_ENV "=gs_no_such_ioctl";
-	char *envp[] = { env_pre, env_cfg, env_ver, env_sys, env_tab, s->no_next_ioctl ? env_next : NULL, NULL };
+	char *envp[10] = { env_pre, env_cfg, env_ver, env_sys, env_tab };
+	size_t n_env = 5;
 	struct op std[32];
 	const struct op *ops = s->ops;
 	size_t n_ops = s->n_ops;
@@ -730,7 +748,7 @@ static void run(const struct scenario *s)
 	write_sysfs(sys, &m);
 	write_table(table, &m, s->faults, NULL, NULL);
 	if (!ops) {
-		n_ops = std_ops(std, s->map_a, s->map_b, s->force, s->virt_q);
+		n_ops = std_ops(std, s->map_a, s->map_b);
 		ops = std;
 	}
 
@@ -751,6 +769,11 @@ static void run(const struct scenario *s)
 	snprintf(env_ver, sizeof(env_ver), "%s=%s", GS_HOOK_TEST_ENV_DRIVER_VERSION, ver);
 	snprintf(env_sys, sizeof(env_sys), "%s=%s", GS_HOOK_TEST_ENV_SYSFS_ROOT, sys);
 	snprintf(env_tab, sizeof(env_tab), "%s=%s", FAKE_ENV_TABLE, table);
+	if (s->no_next_ioctl)
+		envp[n_env++] = env_next;
+	for (size_t i = 0; i < sizeof(s->env) / sizeof(s->env[0]) && s->env[i]; i++)
+		envp[n_env++] = (char *)s->env[i];
+	envp[n_env] = NULL;
 
 	fflush(NULL);
 	pid = fork();
@@ -775,6 +798,8 @@ static void run(const struct scenario *s)
 		ok = false;
 	if (s->log_has2 && !strstr(log, s->log_has2))
 		ok = false;
+	if (strstr(log, "HOST"))
+		ok = false; /* the hook reports no virtualization mode, and so never HOST */
 	if ((s->manager || s->no_hook) && strstr(log, "geforce-sriov-hook"))
 		ok = false; /* another process, or no hook: not even a log line */
 	printf("%s %s\n", ok ? "PASS" : "FAIL", s->name);
@@ -796,9 +821,11 @@ static void pick_cards(void)
 			card_a = d;
 		if (!card_b && d->generation == GS_ADA)
 			card_b = d;
+		if (!card_c && d->generation == GS_BLACKWELL)
+			card_c = d;
 	}
-	if (!card_a || !card_b)
-		die("the device table needs an Ampere and an Ada row");
+	if (!card_a || !card_b || !card_c)
+		die("the device table needs an Ampere, an Ada and a Blackwell row");
 	for (unknown_id = 0x1e00; gs_device_lookup(unknown_id); unknown_id++)
 		;
 }
@@ -815,95 +842,93 @@ static int rm_entry(const char *path, const struct stat *st, int flag, struct FT
 #define PCI(g, ch) { .kind = 'p', .gpu = (g), .change = (ch), .q = PCI_Q }
 #define PCI_Q_(g, ch, qq) { .kind = 'p', .gpu = (g), .change = (ch), .q = (qq) }
 #define PCI_NOQ(g) { .kind = 'p', .gpu = (g) }
-#define VIRT(g, ch) { .kind = 'v', .gpu = (g), .change = (ch), .q = VIRT_Q }
-#define VIRT_Q_(g, qq) { .kind = 'v', .gpu = (g), .q = (qq) }
+#define PCI_SUB(g, s) { .kind = 'p', .gpu = (g), .change = true, .sub = (s), .q = PCI_Q }
+#define VIRT(g) { .kind = 'v', .gpu = (g) }
 #define SWAP(a, b) { .kind = 's', .gpu = (a), .gpu2 = (b) }
 #define UNSWAP { .kind = 's' }
 
 static const struct op ops_boot[] = {
 	PCI("0000:01:00.0", false), PCI("0000:02:00.0", true),
-	VIRT("0000:01:00.0", false), VIRT("0000:02:00.0", true),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"),
 	{ .kind = 'T', .gpu = "0000:02:00.0", .gpu2 = "0000:01:00.0", .change = true,
 	  .q = PCI_Q, .q2 = PCI_Q },
 };
 
 static const struct op ops_boot_lower[] = {
 	PCI("0000:01:00.0", true), PCI("0000:02:00.0", false),
-	VIRT("0000:01:00.0", true), VIRT("0000:02:00.0", false),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"),
+};
+
+/* Blackwell reply: 2bb5 with subsystem 204e10de; Ada reply: 26b1 with the board's own subsystem. */
+static const struct op ops_blackwell[] = {
+	PCI("0000:01:00.0", true), PCI("0000:02:00.0", true),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"),
 };
 
 /* A1 01 and B2 04 selected, A 03 and B 02 not; the daemon changes client and fd midway. */
 static const struct op ops_mixed[] = {
 	PCI("0000:01:00.0", true), PCI("0000:02:00.0", false),
 	PCI("0000:03:00.0", false), PCI("0000:04:00.0", true),
-	VIRT("0000:01:00.0", true), VIRT("0000:02:00.0", false),
-	VIRT("0000:03:00.0", false), VIRT("0000:04:00.0", true),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"), VIRT("0000:03:00.0"), VIRT("0000:04:00.0"),
 	{ .kind = 'c', .client = CLIENT_2 },
-	PCI("0000:04:00.0", true), VIRT("0000:03:00.0", false),
+	PCI("0000:04:00.0", true), VIRT("0000:03:00.0"),
 	{ .kind = 'd' },
-	PCI("0000:01:00.0", true), PCI("0000:03:00.0", false), VIRT("0000:01:00.0", true),
+	PCI("0000:01:00.0", true), PCI("0000:03:00.0", false), VIRT("0000:01:00.0"),
 };
 
 static const struct op ops_three_two[] = {
 	PCI("0000:01:00.0", true), PCI("0000:02:00.0", false), PCI("0000:03:00.0", true),
 	PCI_NOQ("0000:04:00.0"), /* B is not selected: no card has its ID, nothing to ask */
-	VIRT("0000:01:00.0", true), VIRT("0000:02:00.0", false), VIRT("0000:03:00.0", true),
-	VIRT("0000:04:00.0", false),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"), VIRT("0000:03:00.0"), VIRT("0000:04:00.0"),
 };
 
 static const struct op ops_three_one[] = {
 	PCI("0000:01:00.0", false), PCI("0000:02:00.0", true), PCI("0000:03:00.0", false),
-	VIRT("0000:01:00.0", false), VIRT("0000:02:00.0", true), VIRT("0000:03:00.0", false),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"), VIRT("0000:03:00.0"),
 };
 
 static const struct op ops_domain_0001[] = {
 	PCI("0000:81:00.0", false), PCI("0001:81:00.0", true), PCI("10000:81:00.0", false),
-	VIRT("0000:81:00.0", false), VIRT("0001:81:00.0", true), VIRT("10000:81:00.0", false),
+	VIRT("0000:81:00.0"), VIRT("0001:81:00.0"), VIRT("10000:81:00.0"),
 };
 
 static const struct op ops_domain_10000[] = {
 	PCI("0000:81:00.0", false), PCI("0001:81:00.0", false), PCI("10000:81:00.0", true),
-	VIRT("0000:81:00.0", false), VIRT("0001:81:00.0", false), VIRT("10000:81:00.0", true),
+	VIRT("0000:81:00.0"), VIRT("0001:81:00.0"), VIRT("10000:81:00.0"),
 };
 
 static const struct op ops_switch[] = {
 	PCI("0000:06:00.0", false), PCI("0000:07:00.0", true), PCI("0000:08:00.0", false),
-	VIRT("0000:06:00.0", false), VIRT("0000:07:00.0", true), VIRT("0000:08:00.0", false),
+	VIRT("0000:06:00.0"), VIRT("0000:07:00.0"), VIRT("0000:08:00.0"),
 };
 
 static const struct op ops_slots[] = {
 	PCI("0000:ff:1e.0", false), PCI("0000:ff:1f.0", true),
-	VIRT("0000:ff:1e.0", false), VIRT("0000:ff:1f.0", true),
+	VIRT("0000:ff:1e.0"), VIRT("0000:ff:1f.0"),
 };
 
 static const struct op ops_slot[] = {
 	PCI_NOQ("0000:01:00.0"), PCI("0000:02:00.0", true),
-	VIRT("0000:01:00.0", false), VIRT("0000:02:00.0", true),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"),
 };
 
 static const struct op ops_inert_01[] = {
-	PCI_NOQ("0000:01:00.0"), { .kind = 'v', .gpu = "0000:01:00.0" },
+	PCI_NOQ("0000:01:00.0"), VIRT("0000:01:00.0"),
 };
 
 /* Query failures on the selected card, whose unselected twin rules out the ID fallback. */
 static const struct op ops_fail_id[] = {
-	PCI_Q_("0000:01:00.0", false, "id"), VIRT_Q_("0000:01:00.0", "num,find,id"),
+	PCI_Q_("0000:01:00.0", false, "id"), VIRT("0000:01:00.0"),
 	PCI("0000:03:00.0", false),
 };
 static const struct op ops_fail_pci[] = {
-	PCI_Q_("0000:01:00.0", false, PCI_Q), VIRT_Q_("0000:01:00.0", VIRT_Q),
+	PCI_Q_("0000:01:00.0", false, PCI_Q), VIRT("0000:01:00.0"),
 	PCI("0000:03:00.0", false),
 };
-static const struct op ops_fail_num[] = {
-	PCI("0000:01:00.0", true), VIRT_Q_("0000:01:00.0", "num"),
-};
-static const struct op ops_fail_find[] = {
-	PCI("0000:01:00.0", true), VIRT_Q_("0000:01:00.0", "num,find"),
-};
 
-/* The fallback by device ID: GET_PCI_INFO only, never HOST. */
+/* The fallback by device ID: GET_PCI_INFO only. */
 static const struct op ops_fallback[] = {
-	PCI_Q_("0000:01:00.0", true, "id"), VIRT_Q_("0000:01:00.0", "num,find,id"),
+	PCI_Q_("0000:01:00.0", true, "id"), VIRT("0000:01:00.0"),
 	PCI_NOQ("0000:02:00.0"),
 };
 static const struct op ops_fallback_pair[] = {
@@ -922,13 +947,13 @@ static const struct op ops_mismatch[] = {
 
 /* The same handles answer for another GPU after a table swap: nothing may be cached. */
 static const struct op ops_reuse[] = {
-	PCI("0000:01:00.0", true), VIRT("0000:01:00.0", true), PCI("0000:03:00.0", false),
+	PCI("0000:01:00.0", true), VIRT("0000:01:00.0"), PCI("0000:03:00.0", false),
 	SWAP("0000:01:00.0", "0000:03:00.0"),
 	PCI("0000:01:00.0", false), PCI("0000:03:00.0", true),
-	VIRT("0000:01:00.0", false), VIRT("0000:03:00.0", true),
+	VIRT("0000:01:00.0"), VIRT("0000:03:00.0"),
 	UNSWAP,
 	PCI("0000:01:00.0", true), PCI("0000:03:00.0", false),
-	VIRT("0000:01:00.0", true), VIRT("0000:03:00.0", false),
+	VIRT("0000:01:00.0"), VIRT("0000:03:00.0"),
 };
 
 /*
@@ -967,7 +992,7 @@ static const struct op ops_threads[] = {
 
 /* The selected card is not registered in the driver: its handle is unknown there. */
 static const struct op ops_not_in_driver[] = {
-	PCI("0000:03:00.0", false), VIRT("0000:03:00.0", false),
+	PCI("0000:03:00.0", false), VIRT("0000:03:00.0"),
 };
 
 /* A plain non-RM ioctl: the kernel's answer for /dev/null reaches the daemon. */
@@ -975,23 +1000,62 @@ static const struct op ops_tty[] = {
 	{ .kind = 't' },
 };
 
+/* Per-card subsystems from the daemon's environment (GS_HOOK_ENV_SUBSYSTEM). */
+#define SUB01 "GEFORCE_SRIOV_SUBSYSTEM_0000_01_00_0="
+#define SUB02 "GEFORCE_SRIOV_SUBSYSTEM_0000_02_00_0="
+#define SUB03 "GEFORCE_SRIOV_SUBSYSTEM_0000_03_00_0="
+
+/* m_alone, both selected, the Ada card B at 02:00.0 with its subsystem from the variable. */
+static const struct op ops_subsys_b[] = {
+	PCI("0000:01:00.0", true), PCI_SUB("0000:02:00.0", 0x100c),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"),
+};
+
+/* m_alone, both selected, card B's variable invalid: B is skipped, A still mapped. */
+static const struct op ops_subsys_b_bad[] = {
+	PCI("0000:01:00.0", true), PCI_NOQ("0000:02:00.0"),
+	VIRT("0000:01:00.0"), VIRT("0000:02:00.0"),
+};
+
+/* m_alone, both selected, card B's variable empty: as if unset. */
+static const struct op ops_subsys_b_empty[] = {
+	PCI("0000:01:00.0", true), PCI("0000:02:00.0", true),
+};
+
+/* m_twin, both identical cards selected, each with its own subsystem. */
+static const struct op ops_subsys_twins[] = {
+	PCI_SUB("0000:01:00.0", 0x1018), PCI_SUB("0000:03:00.0", 0x100c),
+	VIRT("0000:01:00.0"), VIRT("0000:03:00.0"),
+	PCI_SUB("0000:03:00.0", 0x100c), PCI_SUB("0000:01:00.0", 0x1018),
+};
+
+/* m_twin, 03:00.0 cannot be attributed: no device-ID fallback when the subsystems differ. */
+static const struct op ops_subsys_fallback_refused[] = {
+	PCI_Q_("0000:03:00.0", false, "id"), PCI_SUB("0000:01:00.0", 0x1018),
+};
+static const struct op ops_subsys_fallback_one_set[] = {
+	PCI_Q_("0000:03:00.0", false, "id"), PCI("0000:01:00.0", true),
+};
+static const struct op ops_subsys_fallback_equal[] = {
+	{ .kind = 'p', .gpu = "0000:03:00.0", .change = true, .sub = 0x100c, .q = "id" },
+	PCI_SUB("0000:01:00.0", 0x100c),
+};
+
 #define F_LIST(...) ((const struct fault[]){ __VA_ARGS__, { 0 } })
 #define G01 "0000:01:00.0"
-
 int main(int argc, char **argv)
 {
 	static char big[GS_HOOK_CONFIG_MAX_BYTES + 64];
 	const char *tmpdir = getenv("TMPDIR");
-	char too_many[600] = "identity=on\nbdfs=";
+	char too_many[600] = "bdfs=";
 
 #define V580 "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.159.01  Fri Apr 24 06:16:47 UTC 2026\nGCC version:  gcc version 14.2.0\n"
 #define V578 "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.178.05  Thu Jun  4 00:00:00 UTC 2026\n"
 #define V595 "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.91.04  Release Build  (builder@host)  Fri Jul 17 18:53:03 UTC 2026\n"
+/* A 580 build this package never saw: any 580.x is active. */
+#define V580NEW "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.222.07  Release Build  (builder@host)  Fri Jul 17 18:53:03 UTC 2026\n"
 #define AB "bdfs=0000:01:00.0,0000:02:00.0\n"
-#define ON "identity=on\n" AB
-#define FORCE "identity=on\nidentity_force_host=on\n"
-#define FORCE_ON FORCE AB
-#define FORCE_01 FORCE "bdfs=0000:01:00.0\n"
+#define B01 "bdfs=0000:01:00.0\n"
 
 	if (argc != 5)
 		die("usage: %s HOOK_SO FAKE_DRIVER_SO NVIDIA_VGPUD NVIDIA_VGPU_MGR", argv[0]);
@@ -1011,243 +1075,264 @@ int main(int argc, char **argv)
 		snprintf(too_many + strlen(too_many), sizeof(too_many) - strlen(too_many), "%s0000:%02x:00.0",
 			 i > 1 ? "," : "", i);
 	memset(big, '#', sizeof(big) - 1);
-	memcpy(big, ON, strlen(ON));
+	memcpy(big, AB, strlen(AB));
 	big[sizeof(big) - 1] = '\0';
 
 	const struct scenario scenarios[] = {
 		/* The fixture itself: what every inert scenario must equal. */
-		{ .name = "baseline_without_hook", .config = ON, .version = V580, .no_hook = true },
+		{ .name = "baseline_without_hook", .config = AB, .version = V580, .no_hook = true },
 
-		/* Active, standard machine. */
-		{ .name = "active_580_159_01", .config = ON, .version = V580, .map_a = true,
-		  .map_b = true, .log_has = "active for driver 580.159.01" },
-		{ .name = "active_595_open_module_force_host",
-		  .config = "# written by geforce-sriov\nari=on\nmsix=on\nvfs=2\n"
-			    "identity=on\nidentity_force_host=on\n\n"
+		/*
+		 * Active, standard machine: every GPU bdfs lists is rewritten; no mode is changed. No
+		 * subsystem variable is set, so the table's subsystem is presented (here: kept).
+		 */
+		{ .name = "active_580_159_01", .config = AB, .version = V580, .map_a = true,
+		  .map_b = true, .log_has = "active for driver 580.159.01",
+		  .log_has2 = "), subsystem kept" },
+		{ .name = "active_unseen_580",
+		  .config = "# written by geforce-sriov\nari=on\nmsix=on\nvfs=2\n\n"
 			    "bdfs=0000:02:00.0,0000:01:00.0\nboot_display_release=0000:01:00.0\n"
 			    "sriov_manage=/usr/lib/nvidia/sriov-manage",
-		  .version = V595, .extra = SYS_FOREIGN_TWIN, .map_a = true, .map_b = true,
-		  .force = true, .virt_q = true, .log_has = "card 0000:01:00.0 reply forced to HOST",
-		  .log_has2 = "GET_VIRTUALIZATION_MODE: reply from GPU 0000:04:00, not a mapped card" },
-		{ .name = "active_580_178_05_only_selected_card",
-		  .config = "identity=on\nbdfs=0000:01:00.0\nidentity_force_host=off\n",
+		  .version = V580NEW, .extra = SYS_FOREIGN_TWIN, .map_a = true, .map_b = true,
+		  .log_has = "GET_PCI_INFO: card 0000:01:00.0 10de:",
+		  .log_has2 = "active for driver 580.222.07" },
+		/* Detects a hook that refuses the whole config (and so stays inactive) when a key it does not use is in it. */
+		{ .name = "active_with_per_card_keys",
+		  .config = B01 "vfs.0000:01:00.0=2\ntype.0000:01:00.0=942\nvfs=3\n",
+		  .version = V580, .map_a = true, .log_has = "active for driver 580.159.01" },
+		{ .name = "invalid_key_character", .config = B01 "vfs;0000=2\n",
+		  .version = V580, .log_has = "invalid" },
+		{ .name = "active_580_178_05_only_selected_card", .config = B01,
 		  .version = V578, .map_a = true, .log_has = "active for driver 580.178.05" },
-		{ .name = "unselected_twin_no_longer_refused", .config = ON, .version = V580,
+		{ .name = "unselected_twin_no_longer_refused", .config = AB, .version = V580,
 		  .extra = SYS_TWIN, .map_a = true, .map_b = true },
-		{ .name = "non_nvidia_same_id_does_not_block", .config = ON, .version = V580,
+		{ .name = "non_nvidia_same_id_does_not_block", .config = AB, .version = V580,
 		  .extra = SYS_FOREIGN_TWIN, .map_a = true, .map_b = true,
 		  .log_has = "active for driver 580.159.01" },
-		{ .name = "incomplete_sysfs_keeps_attribution", .config = ON, .version = V580,
+		{ .name = "incomplete_sysfs_keeps_attribution", .config = AB, .version = V580,
 		  .extra = SYS_BROKEN, .map_a = true, .map_b = true,
 		  .log_has = "cannot scan the PCI devices; no device-ID fallback" },
-		{ .name = "force_host_per_gpu_unselected_not_forced", .config = FORCE_ON,
-		  .version = V580, .map_a = true, .map_b = true, .force = true, .virt_q = true,
-		  .log_has = "forced to HOST for mapped cards only" },
-		{ .name = "force_host_selected_unmapped_gpu_not_forced",
-		  .config = FORCE "bdfs=0000:01:00.0,0000:02:00.0,0000:04:00.0\n",
-		  .version = V580, .map_a = true, .map_b = true, .force = true, .virt_q = true,
+		{ .name = "virt_mode_passes_through_mapped_cards", .config = AB,
+		  .version = V580, .map_a = true, .map_b = true,
+		  .log_has = "replies are matched to cards by bus address. vGPU types" },
+		{ .name = "selected_unmapped_gpu_skipped",
+		  .config = "bdfs=0000:01:00.0,0000:02:00.0,0000:04:00.0\n",
+		  .version = V580, .map_a = true, .map_b = true,
 		  .log_has = "card 0000:04:00.0: 10de:" },
-		{ .name = "force_host_driver_unlisted", .config = FORCE_ON,
-		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.159.03  Fri Apr 24 2026\n",
+		{ .name = "driver_595_refused", .config = AB, .version = V595,
 		  .log_has = "is not supported: every ioctl passes through" },
 		{ .name = "missing_selected_card_skipped",
-		  .config = "identity=on\nbdfs=0000:05:00.0,0000:02:00.0\n", .version = V580,
+		  .config = "bdfs=0000:05:00.0,0000:02:00.0\n", .version = V580,
 		  .map_b = true, .log_has = "cannot read" },
 
 		/* Identical and mixed cards: every reply attributed by bus address. */
-		{ .name = "identical_boot_gpu_unselected", .config = FORCE "bdfs=0000:02:00.0\n",
+		{ .name = "identical_boot_gpu_unselected", .config = "bdfs=0000:02:00.0\n",
 		  .version = V580, .machine = m_boot, OPS(ops_boot),
 		  .log_has = "GET_PCI_INFO: reply from GPU 0000:01:00, not a mapped card" },
-		{ .name = "identical_selected_lower_bus", .config = FORCE_01, .version = V580,
+		{ .name = "identical_selected_lower_bus", .config = B01, .version = V580,
 		  .machine = m_boot, OPS(ops_boot_lower) },
 		{ .name = "mixed_ids_subsets_client_and_fd",
-		  .config = FORCE "bdfs=0000:04:00.0,0000:01:00.0\n", .version = V580,
+		  .config = "bdfs=0000:04:00.0,0000:01:00.0\n", .version = V580,
 		  .machine = m_mixed, OPS(ops_mixed) },
+		{ .name = "blackwell_target_subsystem_ada_keeps_own",
+		  .config = "bdfs=0000:01:00.0,0000:02:00.0\n", .version = V580,
+		  .machine = m_blackwell, OPS(ops_blackwell),
+		  .log_has = "presented as RTX PRO 6000 Blackwell Server Edition (10de:2bb5, subsystem 10de:204e)",
+		  .log_has2 = "presented as 10de:2bb5, subsystem 204e10de" },
 		{ .name = "three_identical_two_selected",
-		  .config = FORCE "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580,
+		  .config = "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580,
 		  .machine = m_three, OPS(ops_three_two) },
-		{ .name = "three_identical_middle_selected", .config = FORCE "bdfs=0000:02:00.0\n",
+		{ .name = "three_identical_middle_selected", .config = "bdfs=0000:02:00.0\n",
 		  .version = V580, .machine = m_three, OPS(ops_three_one) },
-		{ .name = "same_bus_other_domains", .config = FORCE "bdfs=0001:81:00.0\n",
+		{ .name = "same_bus_other_domains", .config = "bdfs=0001:81:00.0\n",
 		  .version = V580, .machine = m_domains, OPS(ops_domain_0001),
 		  .log_has = "card 0001:81:00.0: " },
-		{ .name = "domain_above_ffff_selected", .config = FORCE "bdfs=10000:81:00.0\n",
+		{ .name = "domain_above_ffff_selected", .config = "bdfs=10000:81:00.0\n",
 		  .version = V580, .machine = m_domains, OPS(ops_domain_10000),
-		  .log_has = "card 10000:81:00.0 reply forced to HOST" },
-		{ .name = "switch_downstream_buses", .config = FORCE "bdfs=0000:07:00.0\n",
+		  .log_has = "GET_PCI_INFO: card 10000:81:00.0 10de:" },
+		{ .name = "switch_downstream_buses", .config = "bdfs=0000:07:00.0\n",
 		  .version = V580, .machine = m_switch, OPS(ops_switch) },
-		{ .name = "ambiguous_slot_refused", .config = FORCE AB, .version = V580,
+		{ .name = "ambiguous_slot_refused", .config = AB, .version = V580,
 		  .machine = m_slot, OPS(ops_slot),
 		  .log_has = "card 0000:01:00.0: ambiguous slot, 0000:01:00.1" },
-		{ .name = "ambiguous_slot_only_card_inert", .config = FORCE_01, .version = V580,
+		{ .name = "ambiguous_slot_only_card_inert", .config = B01, .version = V580,
 		  .machine = m_slot, OPS(ops_inert_01), .log_has = "no selected card can be mapped" },
-		{ .name = "selected_card_not_in_driver", .config = FORCE_01, .version = V580,
+		{ .name = "selected_card_not_in_driver", .config = B01, .version = V580,
 		  .machine = m_not_in_driver, OPS(ops_not_in_driver),
 		  .log_has = "reply from GPU 0000:03:00, not a mapped card" },
 
 		/* Every attribution query failing; the twin rules out the device-ID fallback. */
-		{ .name = "query_fail_get_id_status", .config = FORCE_01, .version = V580,
+		{ .name = "query_fail_get_id_status", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_fail_id),
 		  .faults = F_LIST({ "id", G01, "status", FAKE_NV_ERR_OBJECT }),
 		  .log_has = "GET_PCI_INFO: cannot attribute the reply to a GPU (query 20800142: "
-			     "status 0x57); unchanged",
-		  .log_has2 = "GET_VIRTUALIZATION_MODE: cannot attribute the reply to a GPU" },
-		{ .name = "query_fail_get_id_eio", .config = FORCE_01, .version = V580,
+			     "status 0x57); unchanged" },
+		{ .name = "query_fail_get_id_eio", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_fail_id), .faults = F_LIST({ "id", G01, "eio", 0 }),
 		  .log_has = "(query 20800142: ioctl errno 5)" },
-		{ .name = "query_fail_pci_info_status", .config = FORCE_01, .version = V580,
+		{ .name = "query_fail_pci_info_status", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_fail_pci),
 		  .faults = F_LIST({ "pci", G01, "status", FAKE_NV_ERR_ARG }),
 		  .log_has = "(query 0000021b: status 0x1f)" },
-		{ .name = "query_fail_pci_info_eio", .config = FORCE_01, .version = V580,
+		{ .name = "query_fail_pci_info_eio", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_fail_pci), .faults = F_LIST({ "pci", G01, "eio", 0 }),
 		  .log_has = "(query 0000021b: ioctl errno 5)" },
-		{ .name = "query_fail_pci_info_bus_out_of_range", .config = FORCE_01, .version = V580,
+		{ .name = "query_fail_pci_info_bus_out_of_range", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_fail_pci),
 		  .faults = F_LIST({ "pci", G01, "bus", 0x100 }),
 		  .log_has = "(query 0000021b: malformed PCI location)" },
-		{ .name = "query_fail_pci_info_slot_out_of_range", .config = FORCE_01,
+		{ .name = "query_fail_pci_info_slot_out_of_range", .config = B01,
 		  .version = V580, .machine = m_twin, OPS(ops_fail_pci),
 		  .faults = F_LIST({ "pci", G01, "slot", 0x20 }),
 		  .log_has = "malformed PCI location" },
-		{ .name = "query_fail_pci_info_gpu_id_changed", .config = FORCE_01, .version = V580,
+		{ .name = "query_fail_pci_info_gpu_id_changed", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_fail_pci), .faults = F_LIST({ "pci", G01, "echo", 0 }),
 		  .log_has = "malformed PCI location" },
-		{ .name = "query_fail_num_subdevices_status", .config = FORCE_01, .version = V580,
-		  .machine = m_twin, OPS(ops_fail_num),
-		  .faults = F_LIST({ "num", G01, "status", FAKE_NV_ERR_OBJECT }),
-		  .log_has = "(query 00800280: status 0x57); unchanged" },
-		{ .name = "query_fail_num_subdevices_eio", .config = FORCE_01, .version = V580,
-		  .machine = m_twin, OPS(ops_fail_num), .faults = F_LIST({ "num", G01, "eio", 0 }),
-		  .log_has = "(query 00800280: ioctl errno 5)" },
-		{ .name = "query_fail_num_subdevices_two", .config = FORCE_01, .version = V580,
-		  .machine = m_twin, OPS(ops_fail_num), .faults = F_LIST({ "num", G01, "count", 2 }),
-		  .log_has = "(query 00800280: not exactly one subdevice)" },
-		{ .name = "query_fail_num_subdevices_zero", .config = FORCE_01, .version = V580,
-		  .machine = m_twin, OPS(ops_fail_num), .faults = F_LIST({ "num", G01, "count", 0 }),
-		  .log_has = "not exactly one subdevice" },
-		{ .name = "query_fail_find_subdevice_status", .config = FORCE_01, .version = V580,
-		  .machine = m_twin, OPS(ops_fail_find),
-		  .faults = F_LIST({ "find", G01, "status", FAKE_NV_ERR_OBJECT }),
-		  .log_has = "(query 00800293: status 0x57)" },
-		{ .name = "query_fail_find_subdevice_eio", .config = FORCE_01, .version = V580,
-		  .machine = m_twin, OPS(ops_fail_find), .faults = F_LIST({ "find", G01, "eio", 0 }),
-		  .log_has = "(query 00800293: ioctl errno 5)" },
-		{ .name = "query_fail_find_subdevice_null_handle", .config = FORCE_01,
-		  .version = V580, .machine = m_twin, OPS(ops_fail_find),
-		  .faults = F_LIST({ "find", G01, "zero", 0 }),
-		  .log_has = "(query 00800293: null subdevice handle)" },
 
 		/* The device-ID fallback when the driver cannot attribute a GET_PCI_INFO reply. */
-		{ .name = "fallback_id_unique_pci_only", .config = FORCE_01, .version = V580,
+		{ .name = "fallback_id_unique_pci_only", .config = B01, .version = V580,
 		  .machine = m_alone, OPS(ops_fallback), .faults = F_LIST({ "id", G01, "eio", 0 }),
-		  .log_has = "by device ID, which only mapped cards have",
-		  .log_has2 = "GET_VIRTUALIZATION_MODE: cannot attribute the reply to a GPU" },
+		  .log_has = "by device ID, which only mapped cards have" },
 		{ .name = "fallback_two_selected_identical",
-		  .config = "identity=on\nbdfs=0000:01:00.0,0000:03:00.0\n", .version = V580,
+		  .config = "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580,
 		  .machine = m_twin, OPS(ops_fallback_pair),
 		  .faults = F_LIST({ "id", "0000:03:00.0", "status", FAKE_NV_ERR_OBJECT }),
 		  .log_has = "by device ID" },
 		{ .name = "fallback_off_same_id_card_refused",
-		  .config = "identity=on\nbdfs=0000:01:00.0,0000:03:00.0\n", .version = V580,
+		  .config = "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580,
 		  .machine = m_pair_refused, OPS(ops_no_fallback),
 		  .faults = F_LIST({ "id", G01, "eio", 0 }), .log_has = "ambiguous slot" },
-		{ .name = "fallback_off_sysfs_unreadable", .config = FORCE_01, .version = V580,
+		{ .name = "fallback_off_sysfs_unreadable", .config = B01, .version = V580,
 		  .machine = m_alone_broken, OPS(ops_no_fallback),
 		  .faults = F_LIST({ "id", G01, "eio", 0 }),
 		  .log_has = "cannot scan the PCI devices", .log_has2 = "unchanged" },
-		{ .name = "fallback_rechecked_on_hotplug", .config = FORCE_01, .version = V580,
+		{ .name = "fallback_rechecked_on_hotplug", .config = B01, .version = V580,
 		  .machine = m_late_twin, OPS(ops_hotplug), .faults = F_LIST({ "id", G01, "eio", 0 }),
 		  .log_has = "by device ID, which only mapped cards have" },
-		{ .name = "fallback_rescan_unreadable_entry", .config = FORCE_01, .version = V580,
+		{ .name = "fallback_rescan_unreadable_entry", .config = B01, .version = V580,
 		  .machine = m_late_broken, OPS(ops_late_broken),
 		  .faults = F_LIST({ "id", G01, "eio", 0 }),
 		  .log_has = "by device ID, which only mapped cards have",
 		  .log_has2 = "device-ID fallback refused: cannot scan the PCI devices" },
 
+		/* Per-card subsystems (GS_HOOK_ENV_SUBSYSTEM) and the device-ID fallback. */
+		{ .name = "subsystem_variable_presented", .config = AB, .version = V580,
+		  .machine = m_alone, OPS(ops_subsys_b), .env = { SUB02 "0x100c" },
+		  .log_has = "subsystem 10de:100c from GEFORCE_SRIOV_SUBSYSTEM_0000_02_00_0)",
+		  .log_has2 = "subsystem 100c10de" },
+		{ .name = "subsystem_variable_empty_is_unset", .config = AB, .version = V580,
+		  .machine = m_alone, OPS(ops_subsys_b_empty), .env = { SUB02 },
+		  .log_has = "), subsystem kept" },
+		{ .name = "subsystem_variables_per_card", .config = "bdfs=0000:01:00.0,0000:03:00.0\n",
+		  .version = V580, .machine = m_twin, OPS(ops_subsys_twins),
+		  .env = { SUB01 "0x1018", SUB03 "0X100C" },
+		  .log_has = "subsystem 10de:100c from GEFORCE_SRIOV_SUBSYSTEM_0000_03_00_0)",
+		  .log_has2 = "subsystem 10de:1018 from GEFORCE_SRIOV_SUBSYSTEM_0000_01_00_0)" },
+		{ .name = "subsystem_fallback_refused_when_different",
+		  .config = "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580, .machine = m_twin,
+		  OPS(ops_subsys_fallback_refused), .env = { SUB01 "0x1018", SUB03 "0x100c" },
+		  .faults = F_LIST({ "id", "0000:03:00.0", "eio", 0 }),
+		  .log_has = "no device-ID fallback, the cards of 10de:",
+		  .log_has2 = "cannot attribute the reply to a GPU (query 20800142: ioctl errno 5); unchanged" },
+		{ .name = "subsystem_fallback_refused_one_variable",
+		  .config = "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580, .machine = m_twin,
+		  OPS(ops_subsys_fallback_one_set), .env = { SUB03 "0x100c" },
+		  .faults = F_LIST({ "id", "0000:03:00.0", "eio", 0 }),
+		  .log_has = "card 0000:01:00.0: no device-ID fallback, the cards of 10de:" },
+		{ .name = "subsystem_fallback_kept_when_equal",
+		  .config = "bdfs=0000:01:00.0,0000:03:00.0\n", .version = V580, .machine = m_twin,
+		  OPS(ops_subsys_fallback_equal), .env = { SUB01 "0x100c", SUB03 "0x100c" },
+		  .faults = F_LIST({ "id", "0000:03:00.0", "eio", 0 }),
+		  .log_has = "by device ID, which only mapped cards have" },
+#define BAD_SUB(nm, val)                                                                        \
+	{ .name = "subsystem_invalid_" nm, .config = AB, .version = V580, .machine = m_alone,   \
+	  OPS(ops_subsys_b_bad), .env = { SUB02 val },                                         \
+	  .log_has = "card 0000:02:00.0: GEFORCE_SRIOV_SUBSYSTEM_0000_02_00_0=" val " is not", \
+	  .log_has2 = "active for driver 580.159.01" }
+		BAD_SUB("no_digits", "0x"),
+		BAD_SUB("five_digits", "0x10000"),
+		BAD_SUB("zero_no_prefix", "0"),
+		BAD_SUB("no_prefix", "100c"),
+		BAD_SUB("zero", "0x0"),
+		BAD_SUB("not_hex", "0x1g"),
+#undef BAD_SUB
+
 		/* Attribution details. */
-		{ .name = "unmapped_gpu_no_fallback", .config = FORCE_01, .version = V580,
+		{ .name = "unmapped_gpu_no_fallback", .config = B01, .version = V580,
 		  .machine = m_alone, OPS(ops_unmapped_with_fallback),
 		  .log_has = "reply from GPU 0000:02:00, not a mapped card" },
-		{ .name = "adjacent_slots_highest_bus", .config = FORCE "bdfs=0000:ff:1f.0\n",
+		{ .name = "adjacent_slots_highest_bus", .config = "bdfs=0000:ff:1f.0\n",
 		  .version = V580, .machine = m_slots, OPS(ops_slots),
-		  .log_has = "card 0000:ff:1f.0 reply forced to HOST" },
-		{ .name = "device_id_mismatch_unchanged", .config = FORCE AB, .version = V580,
+		  .log_has = "GET_PCI_INFO: card 0000:ff:1f.0 10de:" },
+		{ .name = "device_id_mismatch_unchanged", .config = AB, .version = V580,
 		  .machine = m_alone, OPS(ops_mismatch),
 		  .log_has = "GET_PCI_INFO: reply from card 0000:01:00.0 has device word" },
-		{ .name = "handle_reuse_not_cached", .config = FORCE_01, .version = V580,
+		{ .name = "handle_reuse_not_cached", .config = B01, .version = V580,
 		  .machine = m_twin, OPS(ops_reuse) },
-		{ .name = "threads_selected_and_unselected_identical", .config = FORCE_01,
+		{ .name = "threads_selected_and_unselected_identical", .config = B01,
 		  .version = V580, .machine = m_twin, OPS(ops_threads) },
 
 		/* Inert: config. */
 		{ .name = "config_absent", .version = V580, .log_has = "no config" },
-		{ .name = "identity_off", .config = "identity=off\n" AB, .version = V580,
-		  .log_has = "identity is not on" },
-		{ .name = "identity_missing", .config = AB, .version = V580,
-		  .log_has = "identity is not on" },
-		{ .name = "identity_without_bdfs", .config = "identity=on\n", .version = V580,
-		  .log_has = "without bdfs" },
-		{ .name = "bdfs_unlisted_card", .config = "identity=on\nbdfs=0000:04:00.0\n",
+		{ .name = "no_bdfs", .config = "vfs=2\n", .version = V580, .log_has = "no bdfs" },
+		{ .name = "bdfs_unlisted_card", .config = "bdfs=0000:04:00.0\n",
 		  .version = V580, .log_has = "not in the device table" },
-		{ .name = "bdfs_virtual_function", .config = "identity=on\nbdfs=0000:05:00.0\n",
+		{ .name = "bdfs_virtual_function", .config = "bdfs=0000:05:00.0\n",
 		  .version = V580, .machine = m_vf_fn0, OPS(ops_inert_01),
 		  .log_has = "card 0000:05:00.0: is a virtual function; skipped" },
-		{ .name = "bdfs_not_display_class", .config = FORCE_01, .version = V580,
+		{ .name = "bdfs_not_display_class", .config = B01, .version = V580,
 		  .machine = m_not_display, OPS(ops_inert_01),
 		  .log_has = "PCI base class 06 is not display" },
-		{ .name = "invalid_leading_space", .config = " identity=on\n" AB, .version = V580,
+		{ .name = "invalid_leading_space", .config = " vfs=2\n" AB, .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_space_around_equals", .config = "identity = on\n" AB,
+		{ .name = "invalid_space_around_equals", .config = "vfs = 2\n" AB,
 		  .version = V580, .log_has = "invalid" },
-		{ .name = "invalid_crlf", .config = "identity=on\r\n" AB, .version = V580,
+		{ .name = "invalid_crlf", .config = "vfs=2\r\n" AB, .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_value", .config = "identity=yes\n" AB, .version = V580,
+		{ .name = "invalid_duplicate_key", .config = "vfs=2\nvfs=3\n" AB, .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_duplicate_key", .config = ON "identity=on\n", .version = V580,
+		{ .name = "invalid_key_case", .config = "Vfs=2\n" AB, .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_key_case", .config = "Identity=on\n" AB, .version = V580,
+		{ .name = "invalid_no_equals", .config = "vfs\n" AB, .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_no_equals", .config = "identity\n" AB, .version = V580,
+		{ .name = "invalid_empty_value", .config = "bdfs=\n", .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_empty_value", .config = "identity=on\nbdfs=\n", .version = V580,
-		  .log_has = "invalid" },
-		{ .name = "invalid_bdf_function", .config = "identity=on\nbdfs=0000:01:00.1\n",
+		{ .name = "invalid_bdf_function", .config = "bdfs=0000:01:00.1\n",
 		  .version = V580, .log_has = "invalid" },
-		{ .name = "invalid_bdf_uppercase", .config = "identity=on\nbdfs=0000:0A:00.0\n",
+		{ .name = "invalid_bdf_uppercase", .config = "bdfs=0000:0A:00.0\n",
 		  .version = V580, .log_has = "invalid" },
 		{ .name = "invalid_bdf_domain_leading_zero",
-		  .config = "identity=on\nbdfs=00000:01:00.0\n", .version = V580,
+		  .config = "bdfs=00000:01:00.0\n", .version = V580,
 		  .log_has = "invalid" },
 		{ .name = "invalid_bdf_duplicate",
-		  .config = "identity=on\nbdfs=0000:01:00.0,0000:01:00.0\n", .version = V580,
+		  .config = "bdfs=0000:01:00.0,0000:01:00.0\n", .version = V580,
 		  .log_has = "invalid" },
-		{ .name = "invalid_bdf_trailing_comma", .config = "identity=on\nbdfs=0000:01:00.0,\n",
+		{ .name = "invalid_bdf_trailing_comma", .config = "bdfs=0000:01:00.0,\n",
 		  .version = V580, .log_has = "invalid" },
 		{ .name = "invalid_too_many_bdfs", .config = too_many, .version = V580, .log_has = "invalid" },
 		{ .name = "invalid_too_large", .config = big, .version = V580,
 		  .log_has = "larger than 65536 bytes" },
-		{ .name = "invalid_group_writable", .config = ON, .config_mode = 0664,
+		{ .name = "invalid_group_writable", .config = AB, .config_mode = 0664,
 		  .version = V580, .log_has = "writable by group/others" },
 		{ .name = "invalid_config_is_directory", .config_is_dir = true, .version = V580,
 		  .log_has = "not a regular file" },
 
 		/* Inert: driver. */
-		{ .name = "driver_unlisted_build", .config = ON,
-		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.159.03  Fri Apr 24 2026\n",
-		  .log_has = "driver 580.159.03 is not supported" },
-		{ .name = "driver_version_extra_component", .config = ON,
+		{ .name = "driver_other_major", .config = AB,
+		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  575.57.08  Fri Apr 24 2026\n",
+		  .log_has = "driver 575.57.08 is not supported" },
+		{ .name = "driver_version_extra_component", .config = AB,
 		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.159.01.1  x\n",
 		  .log_has = "driver version unknown" },
-		{ .name = "driver_version_garbage", .config = ON, .version = "580.159.01\n",
+		{ .name = "driver_version_garbage", .config = AB, .version = "580.159.01\n",
 		  .log_has = "driver version unknown" },
-		{ .name = "driver_version_missing", .config = ON, .log_has = "driver version unknown" },
+		{ .name = "driver_version_missing", .config = AB, .log_has = "driver version unknown" },
 		/* No next ioctl: the hook forwards every call to the kernel instead of failing it. */
-		{ .name = "next_ioctl_missing_forwards_to_kernel", .config = ON, .version = V580,
+		{ .name = "next_ioctl_missing_forwards_to_kernel", .config = AB, .version = V580,
 		  .no_next_ioctl = true, OPS(ops_tty), .log_has = "every ioctl goes straight to the kernel" },
 
 		/* Inert: process. */
-		{ .name = "manager_process", .config = FORCE_ON, .version = V580, .manager = true },
+		{ .name = "manager_process", .config = AB, .version = V580, .manager = true },
 	};
 
 	for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++)

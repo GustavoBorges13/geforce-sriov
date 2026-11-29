@@ -12,7 +12,7 @@ body:
         instead.
 
         **This issue is public.** Remove IP and MAC addresses, serial numbers, GPU UUIDs, host and
-        user names and licence details before you paste anything.
+        user names and license details before you paste anything.
   - type: textarea
     id: what-happened
     attributes:
@@ -35,7 +35,7 @@ body:
     attributes:
       label: Versions
       description: "`geforce-sriov --version`, `uname -r`, `modinfo -F version nvidia`"
-      placeholder: "geforce-sriov 0.4.4, kernel <kernel release>, NVIDIA 580.159.01"
+      placeholder: "geforce-sriov 0.5.0, kernel <kernel release>, NVIDIA 580.159.01"
     validations:
       required: true
   - type: checkboxes
@@ -43,5 +43,5 @@ body:
     attributes:
       label: Private details
       options:
-        - label: I removed IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and licence details from this report.
+        - label: I removed IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and license details from this report.
           required: true

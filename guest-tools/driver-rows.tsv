@@ -1,0 +1,14 @@
+# file_glob	version	pattern_hex	at	old_hex	new_hex	count
+nvidia-gridd	580	45 31 e4 eb 2d 0f 1f 44 00 00 81 3b 7f 01 00 00 ?? 04 c6 45 04 01 41 83 c4 01 48 81 c3 20 04 00 00	16	76	eb	1
+nvidia-gridd	580	48 c1 e0 05 41 81 bc 06 18 04 00 00 7f 01 00 00 ?? 0b 48 8d 05 ?? ?? 7f 00 c6 04 28 01 4c 8b 74 24	16	76	eb	1
+libcuda.so.*	580	b5 54 f7 ff ff 48 89 da 4c 89 ff e8 ?? ?? de ff ?? ?? 0f 85 e9 fe ff ff 49 c7 84 24 68 0d 00 00 00 00	16	84 c0	0c 01	1
+libcuda.so.*	580	54 f7 ff ff e8 ?? ?? ?? ff 44 8b 85 54 f7 ff ff ?? ?? 75 0f 41 c7 06 00 00 00 00 41 c7 45 00 00 00 00	16	84 c0	0c 01	1
+nvxdapix.dll	58x	c3 cc cc cc cc cc cc cc cc cc cc cc cc cc cc cc ?? ?? ?? 8d ac 24 d0 eb ff ff b8 30 15 00 00 e8 ?? ?? 07	16	40 55 48	32 c0 c3	1
+nvidia_drv.so	580	49 8d bc 24 a0 01 00 00 e8 d6 12 00 00 41 89 c6 ?? ?? 0f 84 8b 00 00 00 4c 89 ff e8 ?? ?? f8 ff 0f b6	16	84 c0	0c 01	1
+nvidia_drv.so	580	fe 49 8d be a0 01 00 00 e8 a7 10 00 00 41 89 c5 ?? ?? 0f 84 8d 01 00 00 4c 89 ff e8 ?? ?? f8 ff 44 8b	16	84 c0	0c 01	1
+nvidia_drv.so	580	29 4c 89 ee 48 8d bb a0 01 00 00 e8 c9 0d 00 00 ?? ?? 0f 84 21 03 00 00 4c 89 ef e8 ?? ?? f8 ff 8b 44	16	84 c0	0c 01	1
+libnvidia-opencl.so.*	580	b5 54 f7 ff ff 48 89 da 4c 89 ff e8 ?? ?? dd ff ?? ?? 0f 85 e9 fe ff ff 49 c7 84 24 68 0d 00 00 00 00	16	84 c0	0c 01	1
+libcuda.so.*	580	8d 88 f7 ff ff 8d 85 e8 f7 ff ff e8 ?? ?? dd ff ?? ?? 0f 85 dc 02 00 00 c7 83 60 0d 00 00 00 00 00 00	16	84 c0	0c 01	1
+libcuda.so.*	580	13 74 2b 8b 54 24 14 89 f1 89 e8 e8 ?? ?? dd ff ?? ?? 75 1a 8b 84 24 a4 08 00 00 c7 00 00 00 00 00 8b	16	84 c0	0c 01	1
+libnvidia-opencl.so.*	580	8d 88 f7 ff ff 8d 85 e8 f7 ff ff e8 ?? ?? dd ff ?? ?? 0f 85 05 ff ff ff c7 83 60 0d 00 00 00 00 00 00	16	84 c0	0c 01	1
+libnvidia-opencl.so.*	580	13 74 2b 8b 54 24 14 89 f1 89 e8 e8 ?? ?? dc ff ?? ?? 75 1a 8b 84 24 a4 08 00 00 c7 00 00 00 00 00 8b	16	84 c0	0c 01	1

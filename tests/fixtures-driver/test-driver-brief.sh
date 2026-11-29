@@ -5,17 +5,15 @@
 # and stub build tools are used; no NVIDIA file, no root, no network, no sysfs
 # and no module is loaded.
 #
-# What this fixture covers: argument and refusal behaviour, --dry-run mutating
+# What this fixture covers: argument and refusal behavior, --dry-run mutating
 # nothing, refusal before any installed-file change, the plain transaction
 # (install, backup, record, plugin link, modprobe file), rollback after
 # installation starts, restore of a plain install, restore of the modules a
 # feature tier added (reverse order, ownership by digest), foreign-file
 # preservation, and the host-CUDA ABI refusal path.
 #
-# What it cannot prove: real ELF internals (symbol correspondence, idx 39
-# relocation handling), a real kernel build, NVIDIA's recorded digests, the
-# confirmed-input short path (it needs the recorded package digests), or any
-# runtime behaviour.
+# What it cannot prove: real ELF internals (symbol correspondence), a real
+# kernel build, or any runtime behavior.
 set -eu
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -29,7 +27,6 @@ failed=0
 
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/gs-driver-brief.XXXXXX")
 trap 'rm -rf "$ROOT"' EXIT HUP INT TERM
-REAL_SHA=$(command -v sha256sum)
 
 check() {
     description=$1
@@ -112,7 +109,7 @@ fx_init() {
     # The installed payload carries the source patches; the host-CUDA route only
     # requires them to be present.
     printf 'fixture\n' >"$FX/bin/driver-patches/gpu-allow.patch"
-    printf 'fixture\n' >"$FX/bin/driver-patches/allocation-threshold.patch"
+    printf 'fixture\n' >"$FX/bin/driver-patches/client-accept.patch"
 
     # Host source tree.
     printf -- '-DNV_VERSION_STRING="580.159.01"\n' >"$FX/src/Kbuild"
@@ -136,35 +133,7 @@ fx_init() {
         >"$FX/root/lib/modules/$kernel/build/Module.symvers"
 
     # Stub tools. They are the only way a build is simulated; nothing is compiled.
-    # The sha256sum stub can answer the recorded identities for marker files, so
-    # the known-input path is reachable without an NVIDIA artifact.
-    printf 'unknown\n' >"$FX/sha-mode"
     fx_layout
-    cat >"$FX/bin/sha256sum" <<EOF
-#!/bin/sh
-mode=\$(cat "\$FXDIR/sha-mode" 2>/dev/null || true)
-[ "\$mode" = known ] || exec "$REAL_SHA" "\$@"
-[ "\${1:-}" != -- ] || shift
-for o in stock:4e3abe645b6873ed478adea6a06c6955352ff06186849edeea536c9630596449 \\
-    scheduler:ce8a485bfaeebca3a9609f9415a6df81c160a0a53509aec093bc3361a6d12701 \\
-    gate:f5b788cdb3e06aed18860cc6cf950dcc13143bd831d90d8e9c4bf9e744426f12 \\
-    patched:946b27b8bcf0f08285335f47904516860c65b726619e5a36d89785981c70ba29 \\
-    placed:20eaebcac4f5220d21f64bcd5145143abe8f806a25cb9e249088a1b98df7d157; do
-    if cmp -s "\$1" "$FX/obj/\${o%%:*}" 2>/dev/null; then
-        printf '%s  %s\n' "\${o#*:}" "\$1"
-        exit 0
-    fi
-done
-key=\$(sed -n '1p' "\$1" 2>/dev/null || true)
-case \$key in
-    patched39-object) d=83ce12abba0441812aa135d4f099636513d709090c3da8999cda9243bd3b67ff ;;
-    stock-plugin) d=7e52b76dc7ca8490e7ffbc1fd724f5db07f3791a3a2ec07f2d595bf05abdcaa7 ;;
-    mixed-plugin) d=7ddfad458bbfdb0c4d6902a9e045bd15c84f63aea19314f3d3a60967224b73c6 ;;
-    patched-plugin-fixture) d=aa4fdeb5288b5e56e7d4972466813d78e10cfb428fcf62fb53b84fec718cf07c ;;
-    *) exec "$REAL_SHA" "\$@" ;;
-esac
-printf '%s  %s\n' "\$d" "\$1"
-EOF
     cat >"$FX/bin/modinfo" <<'EOF'
 #!/bin/sh
 kernel=
@@ -270,8 +239,9 @@ for module in $modules; do
 done
 exit 0
 EOF
-    # The patcher follows the documented CLI and key=value report. Its revision
-    # id is the stage name the driver wrote into the output path.
+    # The patcher follows the documented CLI and key=value report (revision, patched, input_sha256, output_sha256,
+    # file_offset and where it has them function and function_offset). Its revision id is the stage name the driver
+    # wrote into the output path. The plugin row plugin-gr-caps writes gr-caps-plugin, which inspect reports as patched=1.
     cat >"$FX/bin/geforce-sriov-patch" <<'EOF'
 #!/bin/sh
 set -eu
@@ -282,25 +252,18 @@ shift
 case $command in
     apply) stage=scheduler ;;
     ada)
+        if [ "$1" = inspect ]; then
+            case "${4:-}:$(sed -n '1p' "$2" 2>/dev/null || true)" in
+                plugin-gr-caps:gr-caps-plugin) patched=1 ;;
+                *) patched=0 ;;
+            esac
+            printf 'revision=%s\npatched=%s\n' "${4:-}" "$patched"
+            exit 0
+        fi
         [ "$1" = apply ] || exit 2
         shift
         stage=
         ;;
-    display)
-        shift
-        case $1 in
-            inspect)
-                printf 'admission=anchor\nstate=confirmed\nrevision=display-idx39\n'
-                printf 'function=%s\nfunction_offset=%s\nfile_offset=0x49bf2f\n' \
-                    "$(cat "$fx/idx39-function" 2>/dev/null || printf '_nv045867rm')" \
-                    "$(cat "$fx/idx39-offset" 2>/dev/null || printf '0x4f')"
-                printf 'relocation_section=.rela.text\nrelocation_offset=0x1\n'
-                exit 0
-                ;;
-            apply) shift ;;
-            *) exit 2 ;;
-        esac
-        stage= ;;
     abi-check)
         if [ -f "$fx/abi-fail" ]; then
             printf 'abi-check: vermagic of nvidia-uvm.ko is foreign SMP; the core has %s SMP\n' "${FX_KERNEL:-the target kernel}" >&2
@@ -321,9 +284,9 @@ if [ -z "${stage:-}" ]; then
         gate|module-gate) stage=module-gate ;;
         patched|vf-count) stage=vf-count ;;
         placed|ada-placement) stage=ada-placement ;;
-        patched39|display-idx39) stage=display-idx39 ;;
-        patched-plugin.mixed|plugin-mixed) stage=plugin-mixed ;;
-        patched-plugin|plugin-div4) stage=plugin-div4 ;;
+        slotted|ada-slot) stage=ada-slot ;;
+        type-table-accept) stage=type-table-accept ;;
+        patched-plugin|plugin-gr-caps) stage=plugin-gr-caps ;;
         *) stage=scheduler ;;
     esac
 fi
@@ -336,25 +299,15 @@ if [ "$(sed -n '1p' "$input" 2>/dev/null || true)" = 'REFUSE' ]; then
     exit 3
 fi
 case $stage in
-    scheduler|module-gate|vf-count|ada-placement)
+    scheduler|module-gate|vf-count|ada-placement|ada-slot|type-table-accept)
         cp "$input" "$output"
         for at in $(awk -v want="$stage" '$1 == want { for (i = 2; i <= NF; i++) print $i }' "$fx/stage-bytes"); do
             printf 'P' | dd of="$output" bs=1 seek="$at" conv=notrunc 2>/dev/null
         done ;;
-    display-idx39) printf 'patched39-object\n' >"$output" ;;
-    plugin-mixed) printf 'mixed-plugin\n' >"$output" ;;
-    plugin-div4) printf 'patched-plugin-fixture\n' >"$output" ;;
+    plugin-gr-caps) printf 'gr-caps-plugin\n' >"$output" ;;
     *) cp "$input" "$output" ;;
 esac
-# A driver the table records is admitted by its digests, any other by its anchors.
-admission=anchor state=unconfirmed:unknown
-if [ "$(cat "$fx/sha-mode" 2>/dev/null)" = known ]; then
-    for recorded in "$fx"/obj/*; do
-        if cmp -s "$input" "$recorded"; then admission=digest state=confirmed; fi
-    done
-    case $(sed -n '1p' "$input" 2>/dev/null || true) in stock-plugin|mixed-plugin) admission=digest state=confirmed ;; esac
-fi
-printf 'admission=%s\nstate=%s\nrevision=%s\nrecipe=fixture\n' "$admission" "$state" "$stage"
+printf 'revision=%s\npatched=1\n' "$stage"
 printf 'input_sha256=%s\noutput_sha256=%s\n' "$(sha "$input")" "$(sha "$output")"
 if awk -v want="$stage" '$1 == want { found = 1 } END { exit !found }' "$fx/stage-functions"; then
     awk -v want="$stage" '$1 == want { printf "function=%s\nfunction_offset=%s\nfile_offset=%s\n", $2, $3, $4 }' "$fx/stage-functions"
@@ -386,7 +339,7 @@ fx_run() {
     rc=0
     (
         cd "$FX"
-        env -i PATH="$FX/bin:/usr/sbin:/usr/bin:/sbin:/bin" TMPDIR="$FX/tmp" HOME="$FX" \
+        /usr/bin/env -i PATH="$FX/bin:/usr/sbin:/usr/bin:/sbin:/bin" TMPDIR="$FX/tmp" HOME="$FX" \
             FXDIR="$FX" FX_KERNEL="$kernel" \
             GS_DRIVER_PATCH_DIR="$FX/bin/driver-patches" \
             sh "$FX/bin/geforce-sriov-driver" --root "$FX/root" --kernel "$kernel" \
@@ -410,10 +363,47 @@ case_dry_run() {
     fx_run --dry-run
     check "dry-run plain: exits 0" test "$rc" -eq 0
     check "dry-run plain: mutates nothing" test "$before" = "$(snapshot "$FX/root")"
-    check "dry-run plain: names the classification" contains "$out" 'classification'
-    # shellcheck disable=SC2016 # the check runs in a fresh shell with the output as $1
-    check "dry-run plain: states a classification term" sh -c \
-        'case $1 in *confirmed-inputs*|*unconfirmed*) exit 0 ;; *) exit 1 ;; esac' sh "$out"
+    check "dry-run plain: names no version classification" not_contains "$out" 'classification'
+    check "dry-run plain: finds each patch by its code window" contains "$out" 'every byte patch is found by its code window'
+    # Without --gr-caps no plugin row is applied, and the copy is the stock plugin's bytes. Without an Ada card neither Ada row is.
+    check "dry-run plain, no --gr-caps: a copy of the stock plugin" contains "$out" "+ cp -p '<stock plugin>' '<temporary directory>/patched-plugin' # no --gr-caps"
+    check "dry-run plain, no Ada card: no ada-slot step" not_contains "$out" ada-slot
+    check "dry-run plain, no Ada card: no ada-placement step" not_contains "$out" ada-placement
+    # An Ada card selected: the ada-slot row by name onto the plain chain, and no ada-placement row without host use (D183).
+    fx_run --dry-run --ada-selected
+    check "dry-run, Ada card: exits 0" test "$rc" -eq 0
+    check "dry-run, Ada card: ada-slot onto the plain chain" contains "$out" \
+        "+ geforce-sriov-patch ada apply '<temporary directory>/patched' '<temporary directory>/slotted' --row ada-slot # with an Ada card selected"
+    check "dry-run, Ada card without host use: no ada-placement step" not_contains "$out" ada-placement
+    # With host use the ada-placement row comes first and ada-slot goes onto its output.
+    fx_run --dry-run --ada-selected --ada-host-use
+    check "dry-run, Ada host use: exits 0" test "$rc" -eq 0
+    check "dry-run, Ada host use: the ada-placement step" contains "$out" \
+        "+ geforce-sriov-patch ada apply '<temporary directory>/patched' '<temporary directory>/placed' # ada-placement, with host use of an Ada card"
+    check "dry-run, Ada host use: ada-slot onto the placed object" contains "$out" \
+        "+ geforce-sriov-patch ada apply '<temporary directory>/placed' '<temporary directory>/slotted' --row ada-slot # with an Ada card selected"
+    # Host use is the use of a selected Ada card: alone it is a usage error.
+    fx_run --dry-run --ada-host-use
+    check "dry-run, --ada-host-use without --ada-selected: refused with exit 2" test "$rc" -eq 2
+    check "dry-run, --ada-host-use without --ada-selected: says why" contains "$out" '--ada-host-use needs --ada-selected'
+    # The removed options are unknown arguments.
+    fx_run --dry-run --ada-vfs 2
+    check "dry-run, --ada-vfs: refused with exit 2" test "$rc" -eq 2
+    fx_run --dry-run --type-table filtered
+    check "dry-run, --type-table: refused with exit 2" test "$rc" -eq 2
+    # plugin-gr-caps (--gr-caps, which the CLI always passes) is the one plugin row, made from the stock plugin. Detects the row
+    # left out of the plan.
+    fx_run --dry-run --gr-caps
+    check "dry-run --gr-caps: the row is made from the stock plugin" contains "$out" \
+        "+ geforce-sriov-patch ada apply '<stock plugin>' '<temporary directory>/patched-plugin' --row plugin-gr-caps"
+    check "dry-run --gr-caps: no plain copy" not_contains "$out" "+ cp -p '<stock plugin>'"
+    # The Blackwell rows go onto the last Ada object, and the type-table row (D160) comes after the object chain.
+    fx_run --dry-run --ada-selected --blackwell-vfs 2 --type-table-row type-table-accept
+    check "dry-run Ada, Blackwell and the row: exits 0" test "$rc" -eq 0
+    check "dry-run Ada and Blackwell: blackwell-vf-count-1 onto the slotted object" contains "$out" \
+        "'<temporary directory>/slotted' '<temporary directory>/bw1' --row blackwell-vf-count-1"
+    check "dry-run with the row: the row is applied last" contains "$out" \
+        "'<temporary directory>/bw2' '<temporary directory>/type-table-accept' --row type-table-accept # the scaled type table"
 
     before=$(snapshot "$FX/root")
     fx_run --dry-run --host-cuda --companion-source "$FX/companion"
@@ -432,16 +422,16 @@ case_dry_run() {
     check "dry-run both: exits 0" test "$rc" -eq 0
     check "dry-run both: mutates nothing" test "$before" = "$(snapshot "$FX/root")"
 
-    # The plan names the end of the display chain: the one after idx 39 on the ada-placement object with
-    # an Ada card selected, the default display one otherwise.
-    printf 'known\n' >"$FX/sha-mode"
-    fx_run --dry-run --display --ada-selected --companion-source "$FX/companion" --nvkms-source "$FX/nvkms"
+    # The plan carries the ada-placement step only with host use of an Ada card, the ada-slot step with an Ada card, and names no digest.
+    fx_run --dry-run --display --ada-selected --ada-host-use --companion-source "$FX/companion" --nvkms-source "$FX/nvkms"
     check "dry-run display, Ada: exits 0" test "$rc" -eq 0
-    check "dry-run display, Ada: names the ada-placement chain end" contains "$out" 'object chain digest 48fd6ddd'
-    check "dry-run display, Ada: names the ada-placement step" contains "$out" "# ada-placement, with an Ada card selected"
+    check "dry-run display, Ada: names the ada-placement step" contains "$out" "# ada-placement, with host use of an Ada card"
+    check "dry-run display, Ada: names the ada-slot step" contains "$out" \
+        "'<temporary directory>/placed' '<temporary directory>/slotted' --row ada-slot # with an Ada card selected"
+    check "dry-run display, Ada: names no object chain digest" not_contains "$out" 'chain digest'
     fx_run --dry-run --display --companion-source "$FX/companion" --nvkms-source "$FX/nvkms"
-    check "dry-run display, no Ada card: names the default chain end" contains "$out" 'object chain digest 83ce12ab'
     check "dry-run display, no Ada card: no ada-placement step" not_contains "$out" 'ada-placement'
+    check "dry-run display, no Ada card: no ada-slot step" not_contains "$out" 'ada-slot'
 }
 
 # Every refusal happens before the first installed-file change.
@@ -472,9 +462,10 @@ case_refusals() {
     printf 'scheduler\n' >"$FX/refuse-stage"
     held=$(snapshot "$FX/root")
     fx_run
-    check "a missing patch anchor: refused" test "$rc" -eq 3
-    check "a missing patch anchor: names the anchor" contains "$out" 'anchor scheduler'
-    check "a missing patch anchor: nothing installed" test "$held" = "$(snapshot "$FX/root")"
+    check "a missing patch site: refused" test "$rc" -eq 3
+    check "a missing patch site: names the site" contains "$out" 'anchor scheduler'
+    check "a missing patch site: names no version to use" not_contains "$out" 'recommended'
+    check "a missing patch site: nothing installed" test "$held" = "$(snapshot "$FX/root")"
     rm -f "$FX/refuse-stage"
 }
 
@@ -491,7 +482,7 @@ case_plain() {
     check "plain: record written" exists "$FX/root/var/lib/geforce-sriov/driver-build"
     check "plain: record kernel" test "$(record_field kernel)" = "$kernel"
     check "plain: record feature flags" test "$(record_field display)/$(record_field host_cuda)" = 0/0
-    check "plain: record confirmation" test "$(record_field confirmation)" = unconfirmed
+    check "plain: the record states no version verdict" test -z "$(sed -n '/confirm\|evidence\|^patch_/p' "$FX/root/var/lib/geforce-sriov/driver-build")"
     check "plain: record driver version" test "$(record_field driver_version)" = 580.159.01
     check "plain: record policy" test -n "$(record_field driver_version_policy)"
     check "plain: record module stamp" test "$(record_field module_nvidia_stamp)" = 580.159.01
@@ -608,9 +599,9 @@ case_restore_added() {
         printf 'module_sha256=%s\n' "$(sha256sum "$(installed_module nvidia)" | cut -d' ' -f1)"
         printf 'module_build_id=installed-id\n'
         printf 'stock_sha256=%s\n' "$(sha256sum "$state/stock/$kernel/nvidia.ko" | cut -d' ' -f1)"
-        printf 'driver_version=580.159.01\ndriver_version_confirmed=0\n'
-        printf 'driver_version_policy=0.3.0\n'
-        printf 'display=1\nhost_cuda=1\nconfirmation=unconfirmed\nevidence_profile=none\n'
+        printf 'driver_version=580.159.01\n'
+        printf 'driver_version_policy=0.5.0\n'
+        printf 'display=1\nhost_cuda=1\n'
         printf 'plugin_sha256=%s\n' "$(sha256sum "$(plugin_copy)" | cut -d' ' -f1)"
         printf 'module_nvidia_path=%s\n' "$(installed_module nvidia)"
         printf 'module_nvidia_sha256=%s\n' "$(sha256sum "$(installed_module nvidia)" | cut -d' ' -f1)"
@@ -631,7 +622,6 @@ case_restore_added() {
                 printf 'module_%s_backup_sha256=none\n' "$flat"
             fi
         done
-        printf 'idx39_function=_nv045867rm\nidx39_function_offset=79\n'
     } >"$state/driver-build"
 
     fx_run --restore
@@ -757,7 +747,6 @@ case_foreign_symlink() {
 case_cuda_on_patched() {
     fx_init cuda-patched
     fx_plain_files
-    printf 'known\n' >"$FX/sha-mode"
     fx_run
     check "host CUDA on a patched core: the plain install exits 0" test "$rc" -eq 0
     printf 'built-uvm\nversion=580.159.01\ndepends=nvidia\n' >"$FX/built/nvidia-uvm.ko"
@@ -766,8 +755,8 @@ case_cuda_on_patched() {
     fx_run --host-cuda --companion-source "$FX/companion"
     check "host CUDA on a patched core: the ABI refusal is reached" test "$rc" -eq 3
     check "host CUDA on a patched core: no UVM is installed" test ! -e "$(installed_module nvidia-uvm)"
-    check "host CUDA on a patched core: the record keeps its classification" test \
-        -n "$(record_field confirmation)"
+    check "host CUDA on a patched core: the record keeps its driver version" test \
+        "$(record_field driver_version)" = 580.159.01
     check "host CUDA on a patched core: the record still says plain" test \
         "$(record_field display)/$(record_field host_cuda)" = 0/0
 
@@ -815,9 +804,8 @@ case_retire() {
         printf 'kernel=%s\n' "$kernel"
         printf 'module_sha256=%s\n' "$(sha256sum "$(installed_module nvidia)" | cut -d' ' -f1)"
         printf 'stock_sha256=%s\n' "$(sha256sum "$state/stock/$kernel/nvidia.ko" | cut -d' ' -f1)"
-        printf 'driver_version=580.159.01\ndriver_version_confirmed=0\n'
-        printf 'driver_version_policy=0.3.0\ndisplay=1\nhost_cuda=1\n'
-        printf 'confirmation=unconfirmed\nevidence_profile=none\n'
+        printf 'driver_version=580.159.01\n'
+        printf 'driver_version_policy=0.5.0\ndisplay=1\nhost_cuda=1\n'
         printf 'module_nvidia_path=%s\n' "$(installed_module nvidia)"
         printf 'module_nvidia_sha256=%s\n' "$(sha256sum "$(installed_module nvidia)" | cut -d' ' -f1)"
         printf 'module_nvidia_previous=present\n'

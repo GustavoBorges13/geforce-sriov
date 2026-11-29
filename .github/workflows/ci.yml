@@ -39,21 +39,18 @@ jobs:
           make CC=${{ matrix.cc }} install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr DEVICES=0000:01:00.0
           find "$RUNNER_TEMP/stage" -type f | sort
           test -x "$RUNNER_TEMP/stage/usr/bin/geforce-sriov"
-          # The driver step finds its libraries and the table of confirmed versions beside itself.
+          # The driver step finds its libraries beside itself.
           test -x "$RUNNER_TEMP/stage/usr/bin/geforce-sriov-driver"
           test -f "$RUNNER_TEMP/stage/usr/bin/gs-driver-version.sh"
-          test -f "$RUNNER_TEMP/stage/usr/bin/gs-driver-versions.tbl"
           sh "$RUNNER_TEMP/stage/usr/bin/geforce-sriov-driver" --dry-run --kernel ci --source /nonexistent >"$RUNNER_TEMP/plan"
-          grep -q 'version classification: unconfirmed' "$RUNNER_TEMP/plan"
-          # From the installed copy, install names rebuild and never asks for the build tree.
+          test -s "$RUNNER_TEMP/plan"
+          # From the installed copy, install as a user is refused up front with the root command, never with the build tree.
           "$RUNNER_TEMP/stage/usr/bin/geforce-sriov" install >"$RUNNER_TEMP/again" 2>&1 || true
-          grep -q 'After a kernel update, run `sudo geforce-sriov rebuild`' "$RUNNER_TEMP/again"
+          grep -q 'install needs root. Run: sudo geforce-sriov install' "$RUNNER_TEMP/again"
           ! grep -q 'run make first' "$RUNNER_TEMP/again"
-          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.4.4/dkms.conf"
-          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.4.4/include/gs_devices.h"
+          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.0/dkms.conf"
+          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.0/include/gs_devices.h"
           grep -qx 'bdfs=0000:01:00.0' "$RUNNER_TEMP/stage/etc/geforce-sriov/config"
-          grep -qx 'identity=on' "$RUNNER_TEMP/stage/etc/geforce-sriov/config"
-          grep -qx 'identity_force_host=on' "$RUNNER_TEMP/stage/etc/geforce-sriov/config"
           ./geforce-sriov --version
 
   # The C tests under AddressSanitizer and UndefinedBehaviorSanitizer. The hook library is
@@ -65,7 +62,7 @@ jobs:
       SAN: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
       TESTS: >-
         tests/test_lifecycle tests/test_devices tests/test_contracts tests/test_patch
-        tests/test_patch_ada tests/test_patch_display tests/test_modcheck tests/test_insn_find
+        tests/test_patch_ada tests/test_modcheck tests/test_insn_find tests/test_verify
     steps:
       - uses: actions/checkout@v5
       - name: Allow unprivileged user namespaces
@@ -118,6 +115,7 @@ jobs:
           done
           test -f "$RUNNER_TEMP/units/geforce-sriov-livepatch.service"
           test -f "$RUNNER_TEMP/units/geforce-sriov-activate.service"
+          test -f "$RUNNER_TEMP/units/geforce-sriov-activate-finish.service"
           systemd-analyze verify "$RUNNER_TEMP"/units/*.service
 
   kernel-module:
@@ -129,3 +127,38 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y "linux-headers-$(uname -r)"
       - name: Build module
         run: make module KDIR="/lib/modules/$(uname -r)/build"
+
+  # The release tarball carries the guest tools ISO, built from files in git; `make dist` refuses
+  # an ISO that does not match guest-tools/iso.sha256. A tag push attaches the tarball to the
+  # release of that tag (a draft is created if the release does not exist yet).
+  guest-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y xorriso shellcheck
+      - name: shellcheck and POSIX sh syntax
+        run: |
+          shellcheck -S warning scripts/build-guest-tools-iso.sh
+          dash -n scripts/build-guest-tools-iso.sh
+      - name: Build the tarball (and the ISO, checked against its pin)
+        run: |
+          make dist
+          echo "VERSION=$(sed -n 's/^VERSION := //p' Makefile)" >>"$GITHUB_ENV"
+      - name: The tarball carries the pinned ISO
+        run: |
+          tar -xzOf "dist/geforce-sriov-$VERSION.tar.gz" "geforce-sriov-$VERSION/geforce-sriov-guest-tools-$VERSION.iso" | sha256sum | cut -d' ' -f1 | cmp - guest-tools/iso.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: geforce-sriov-${{ env.VERSION }}
+          path: dist/geforce-sriov-${{ env.VERSION }}.tar.gz
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes ""
+          gh release upload "$GITHUB_REF_NAME" "dist/geforce-sriov-$VERSION.tar.gz" --clobber

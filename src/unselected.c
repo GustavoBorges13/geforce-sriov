@@ -72,7 +72,7 @@ unsigned int gs_unselected_scan(const char *sysroot, const struct gs_addr *sel, 
 static void entry_head(const struct gs_unselected *u, char *out, size_t len)
 {
 	int n = snprintf(out, len, "%s: 10de:%04x %s driver %s", u->pf.str, u->device,
-			 u->entry ? u->entry->name : "(not in device table)", u->driver[0] ? u->driver : "none");
+			 u->entry ? u->entry->name : "(not supported)", u->driver[0] ? u->driver : "none");
 
 	if (n > 0 && (size_t)n < len && u->override[0])
 		n += snprintf(out + n, len - (size_t)n, ", driver_override=%s", u->override);
@@ -85,10 +85,9 @@ static void entry_meaning(const struct gs_unselected *u, char *out, size_t len, 
 {
 	if (strcmp(u->driver, "nvidia") == 0) {
 		if (u->entry)
-			snprintf(out, len, "Bound by NVIDIA's driver and not activated. `sudo geforce-sriov install --device %s` selects it.",
-				 u->pf.str);
+			snprintf(out, len, "Bound by NVIDIA's driver and not set up for VMs. To use it for VMs, run: " GS_NEXT_SETUP);
 		else
-			snprintf(out, len, "Bound by NVIDIA's driver and not activated.");
+			snprintf(out, len, "Bound by NVIDIA's driver and not set up for VMs.");
 	} else if (u->driver[0]) {
 		snprintf(out, len, "Kept by %s (your configuration). geforce-sriov does not touch it.", u->driver);
 	} else if (strcmp(u->override, GS_UNSELECTED_RELEASED) == 0) {
@@ -98,7 +97,7 @@ static void entry_meaning(const struct gs_unselected *u, char *out, size_t len, 
 			snprintf(out, len,
 				 "NVIDIA's driver could not start this GPU, so geforce-sriov released it. No driver binds it.\n"
 				 "  To ask NVIDIA's driver to bind it again until the next boot, run: `echo > /sys/bus/pci/devices/%s/driver_override && echo %s > /sys/bus/pci/drivers_probe`\n"
-				 "  A card that driver still cannot start stays without a driver. With VFs on the host, run `geforce-sriov check` afterwards. If it says NOT READY, stop the VMs and run `geforce-sriov activate`.\n"
+				 "  A card that driver still cannot start stays without a driver. With VFs on the host, run sudo geforce-sriov check afterwards. If it says NOT READY, stop the VMs and run: sudo geforce-sriov activate\n"
 				 "  To keep it on NVIDIA's driver at every boot, write `nvidia` to its driver_override with a udev rule.",
 				 u->pf.str, u->pf.str);
 	} else if (u->override[0]) {
@@ -306,15 +305,11 @@ void gs_unselected_release(const struct gs_host *h, const struct gs_addr *sel, u
 	int have_mark;
 
 	for (unsigned int i = 0; i < n; i++) {
+		/* A candidate is a card that NVIDIA's driver may not be able to start: one that is not in the device table. */
 		int candidate = strcmp(u[i].driver, "nvidia") == 0 && !u[i].override[0] && !u[i].entry;
 
 		if (!candidate) {
 			gs_unselected_print(&u[i], 1);
-			continue;
-		}
-		if (u[i].boot_vga == 1) {
-			printf("NVIDIA GPU not selected, %s (10de:%04x): not tested; it is the boot display GPU. Left on nvidia\n",
-			       u[i].pf.str, u[i].device);
 			continue;
 		}
 		/*

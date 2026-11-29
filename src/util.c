@@ -385,6 +385,28 @@ int gs_run(const char *const argv[])
 	return -ECHILD;
 }
 
+static sigset_t held_signals;
+
+/*
+ * A window that stops something the user needs back (the display manager) holds SIGINT, SIGTERM and SIGHUP: a signal that arrives
+ * waits, the window closes (the thing is started again), and on gs_signals_release() the signal takes its normal effect.
+ */
+void gs_signals_hold(void)
+{
+	sigset_t block;
+
+	sigemptyset(&block);
+	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGTERM);
+	sigaddset(&block, SIGHUP);
+	sigprocmask(SIG_BLOCK, &block, &held_signals);
+}
+
+void gs_signals_release(void)
+{
+	sigprocmask(SIG_SETMASK, &held_signals, NULL);
+}
+
 /* Milliseconds left until GS_CAPTURE_TIMEOUT_MS after t0; 0 once it has passed. */
 static int capture_left(const struct timespec *t0)
 {
@@ -456,7 +478,7 @@ int gs_run_capture(const char *const argv[], char *out, size_t len)
 		for (unsigned int i = 0; i < 25 && waitpid(pid, &status, WNOHANG) == 0; i++)
 			gs_sleep_ms(20);
 		out[0] = '\0';
-		return -1;
+		return -ETIMEDOUT;
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
@@ -520,7 +542,8 @@ int gs_lock(void)
 		return GS_EXIT_FAIL;
 	}
 	if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-		fprintf(stderr, "geforce-sriov: another geforce-sriov process holds %s\n", GS_LOCK_PATH);
+		fprintf(stderr, "geforce-sriov: another geforce-sriov process holds %s; wait for it to finish, then run the command again\n",
+			GS_LOCK_PATH);
 		close(fd);
 		return GS_EXIT_LOCKED;
 	}
@@ -549,7 +572,7 @@ static long mono_ms(void)
  * and the whole group is killed, so the programs a command started do not outlive the timeout.
  * Returns 1 when it was reaped into st, 0 on timeout, and -1 when it cannot be waited for (the
  * kernel reaped it already, as it does while SIGCHLD is ignored). In that last case the child is
- * gone and nothing is signalled: its PID may belong to another process by now.
+ * gone and nothing is signaled: its PID may belong to another process by now.
  */
 static int reap_bounded(pid_t pid, int *st, long deadline, int group)
 {

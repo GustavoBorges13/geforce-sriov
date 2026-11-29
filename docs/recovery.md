@@ -1,34 +1,50 @@
 # Recovery
 
-This page helps you get a host working again when a card disappears, `activate` stops, or a VM does not start.
-Terms such as PF, VF, livepatch, the activation lock and cold power cycle are explained in the [Glossary](glossary.md).
-You need SSH or a console on the host.
-You also need a way to power the machine off and on, such as IPMI, a smart plug or the power button.
-Recovery never needs a reinstall of the operating system.
+This page helps you recover the host when something goes wrong.
+See the [Glossary](glossary.md) for terms such as PF, VF, livepatch, the activation lock and cold power cycle.
+
+You need:
+
+- SSH or a console on the host.
+- A way to power the machine off and on, such as IPMI, a smart plug or the power button.
+
 The package gives you three ways back:
 
-- Runtime changes end with a power cycle.
-- [Turn features off](#turn-features-off) switches single features off.
-- [`uninstall`](#remove-geforce-sriov) removes the package and restores NVIDIA's original driver module from its backup.
+- A reboot. Most changes end with one. Only a GPU that stopped answering or an unfinished activation needs a full power-off.
+- [Turn features off](#turn-features-off), which switches single features off.
+- [`uninstall`](#remove-geforce-sriov), which removes the package and restores NVIDIA's original driver module from its backup.
 
 Read this page before you need it.
 Set up SSH access so you can read logs when the screen is dead.
 Also set up netconsole, which sends the kernel log over the network, or a serial console if you have one.
 Before installing, run `geforce-sriov install --dry-run`.
 
+## Contents
+
+- [If something goes wrong](#if-something-goes-wrong)
+- [Where to start](#where-to-start)
+- [The one rule](#the-one-rule)
+- [Symptoms](#symptoms)
+- [activate and check](#activate-and-check)
+- [The activation lock](#the-activation-lock)
+- [The screen goes blank](#the-screen-goes-blank)
+- [Logs](#logs)
+- [Turn features off](#turn-features-off)
+- [What not to do](#what-not-to-do)
+
 ## If something goes wrong
 
-The most common problems and the first thing to try.
-Each links to the full explanation. See the [Symptoms](#symptoms) table below for many more.
+These are the most common problems and the first thing to try.
+Each row links to the full explanation. The [Symptoms](#symptoms) section below covers many more.
 
 | Problem | First fix |
 |---|---|
 | A card is missing from `lspci`, or the host does not answer | Power the machine fully off and on. Do **not** reboot or rescan the bus. See [the one rule](#the-one-rule) |
-| `activate` or the boot unit exits 5, or `status` says the activation lock is set | After a cold power cycle, run `geforce-sriov status`, then `sudo geforce-sriov activate --clear-lock` and `sudo geforce-sriov activate`. See [The activation lock](#the-activation-lock) |
-| After a kernel update, `status` shows a `kernel hook:` line, or `activate` refuses because `nvidia.ko` is not the build geforce-sriov installed | Run `sudo geforce-sriov rebuild --kernel <release>`, then power-cycle. See [After a kernel update](installation.md#after-a-kernel-update) |
+| `activate` or the boot unit exits 5, or `status` reports that the activation lock is set | After a cold power cycle, run `geforce-sriov status`, then `sudo geforce-sriov activate --clear-lock` and `sudo geforce-sriov activate`. See [The activation lock](#the-activation-lock) |
+| After a kernel update, `status` reports a failed kernel-hook build, or `activate` refuses because `nvidia.ko` is not the build geforce-sriov installed | Run `sudo geforce-sriov rebuild --kernel <release>`, then reboot. See [After a kernel update](host.md#after-a-kernel-update) |
 | A VM does not start, or the start fails with an error about the vGPU type | Run `geforce-sriov check`. Put the VM on a lower VF or pick a smaller vGPU type. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) |
-| The guest driver fails (`RmInitAdapter failed` on Linux, Code 43 on Windows) | Install the vGPU guest driver for your card and set `RMSetVgpuGspPluginOffloadMode=0` in the guest. See [Guests](installation.md#guests) |
-| The screen stays blank after `activate` on the boot display GPU | Log in over SSH and follow the one rule. Do **not** rebind the display by hand. See [The console of the boot display GPU](#the-console-of-the-boot-display-gpu) |
+| The guest driver fails (an `RmInitAdapter` error on Linux, Code 43 on Windows) | Install NVIDIA's vGPU guest driver from the same vGPU software release as the host driver and run the guest tools, which set `RMSetVgpuGspPluginOffloadMode=0` in the guest. See [Guests](vms.md#guests) |
+| The monitor of the boot display GPU goes dark after `activate` | With the host display off, the default, this is expected: reach the host over SSH or the Proxmox VE web interface ([With the host display off](host.md#with-the-host-display-off)). With the host display on, log in over SSH and run `sudo geforce-sriov status`. If the monitor stays dark, power the machine fully off and on. See [The screen goes blank](#the-screen-goes-blank) |
 
 ## Where to start
 
@@ -37,108 +53,161 @@ It names each card's next step and ends with the host checks.
 If the host is unreachable or a card is missing from `lspci`, you cannot run it yet.
 Do a cold power cycle first.
 
+The diagram follows the first questions to ask. The rest of this page holds the details for each branch.
+
 ```mermaid
 flowchart TD
-    A["Something is wrong"] --> B{"Is the host reachable?"}
-    B -->|No| C["Do not rescan the bus.<br/>Cold power cycle"]
-    B -->|Yes| B2{"Is the card listed by lspci?"}
-    B2 -->|No| C
-    B2 -->|Yes| D["Run status"]
-    C --> D
-    D --> E{"Is the activation lock set (exit 5)?"}
-    E -->|Yes| F["Cold power cycle,<br/>then clear the activation lock"]
-    E -->|No| G["Find the message in Symptoms,<br/>fix it, run activate again"]
-    F --> G
+    start["Something is wrong"] --> reach{"Host reachable and<br/>every card in lspci?"}
+    reach -->|No| cold["Cold power cycle.<br/>No rescan, no rebind"]
+    reach -->|Yes| status["Run status"]
+    cold --> status
+    status --> lock{"Activation lock set<br/>(exit 5)?"}
+    lock -->|Yes| clear["Cold power cycle,<br/>then activate --clear-lock"]
+    lock -->|No| dark{"Monitor dark<br/>after activate?"}
+    dark -->|Yes| blank["See The screen goes blank"]
+    dark -->|No| refused{"activate stopped before<br/>changing a card (exit 3)?"}
+    refused -->|Yes| fix["Fix what it names,<br/>run activate again"]
+    refused -->|No| symptoms["Find the symptom<br/>in Symptoms"]
+    clear --> symptoms
 ```
 
 ### Reboot or power-off
 
-A reboot restarts the operating system without necessarily removing power from the card.
+A reboot restarts the operating system. After `install` and after most setting changes, a reboot is enough. The GPUs start their VFs at boot. Then run `sudo geforce-sriov check`.
 A cold power cycle switches the machine off, so the card loses power and starts from a clean state.
-Several failures leave a card in a state that only a power loss clears, which is why this page keeps asking for one:
+A reboot does not clear every failure, and one setting change needs a power cycle too. The table shows what each situation needs:
 
 | Situation | What you need | Why |
 |---|---|---|
 | A card is missing from `lspci`, or the host cannot be reached | Full power-off, then on | A GPU that stops answering PCI config reads comes back only after a full power-off |
 | `activate` or the boot unit exits 5, or the activation lock is set | Full power-off, then on | The earlier activation stopped partway, so the state of the card is unknown |
-| You changed `vfs`, `ari` or `msix`, or `install` put a new patched NVIDIA module in place | Full power-off, then on | The `geforce_sriov` module fixes its parameters when it loads, and it must load before `nvidia` |
-| After `uninstall` | Full power-off, then on | The loaded modules and the cards keep their state until then |
-| `activate` refused or stopped before it removed a card (exit 3): a program holds the GPU, a VM still has a vGPU, or a display manager is in the way | No power cycle: fix it and run `activate` again | Nothing was changed for that card |
+| You turned the host console of a selected boot display GPU on or off | Full power-off, then on | `setup` builds NVIDIA's modules again, and its plan asks for a power-off, not a reboot, for the boot display GPU |
+| You changed `vfs`, `ari` or `msix`, or `install` put a new patched NVIDIA module in place | Reboot | The `geforce_sriov` module fixes its parameters when it loads |
+| After `uninstall` | Reboot | The loaded modules stay in use until then |
+| `activate` refused or stopped before it removed a card (exit 3): a program holds the GPU, a VM still has a vGPU, or a display manager is in the way | No reboot: fix it and run `activate` again | Nothing was changed for that card |
 
 ## The one rule
 
 If a card disappears from `lspci` after activation, or the host cannot be reached, power the machine fully off and on.
-This requires a cold power cycle, not a reboot.
-Do not rescan the PCI bus or warm-reboot repeatedly.
-Rescanning a bus whose GPU has left it can take the kernel down.
-A GPU that stops answering PCI config reads comes back only after a full power-off.
+This takes a cold power cycle, not a reboot.
 
-```mermaid
-flowchart TD
-    fault{"GPU missing<br/>or host unreachable?"} -->|Yes| cold["No rescan<br/>Cold power cycle"]
-    cold --> status["Run status after boot"]
-    fault -->|No| symptoms["Read symptom tables"]
-```
+Do not:
+
+- Rescan the PCI bus by hand.
+- Rebind a card by hand.
+- Reboot again and again.
+
+Let geforce-sriov bind and unbind your selected cards. A manual rebind or a rescan can leave the card in a state that only a power cycle clears.
+A GPU that stops answering PCI config reads comes back only after a full power-off. Rescanning a bus whose GPU has left it can take the kernel down.
 
 Keep SSH access, and netconsole or a serial console if available, so you can read logs remotely.
 
 ## Symptoms
 
-| Symptom | Cause | What to do |
-|---|---|---|
-| `activate` or the boot unit exits with status 5: `activation lock … is set` | An earlier activation did not finish | Power the machine off and on, run `geforce-sriov status`, then `sudo geforce-sriov activate --clear-lock`. See [The activation lock](#the-activation-lock) |
-| `activate`: `… is bound to driver '<driver>', not nvidia; activation removes only an NVIDIA-bound card` | A driver other than `nvidia` holds the card, for example `vfio-pci` | Unbind the card from that driver or remove what binds it, then run `activate` again |
-| `activate`: `refused, nothing changed: modprobe geforce_sriov exited with … while NVIDIA's driver … was already bound`, or `status` warns that `nvidia` loads from `modules-load.d` or the initramfs | Something loads `nvidia` before the livepatch unit, so the livepatch cannot reveal MSI-X on that boot | Remove `nvidia` from those lists, rebuild the initramfs, then power the machine off and on |
-| `status`, `check` or `activate`: `NVIDIA's driver … is not guaranteed to work; confirmed versions: 580.159.01.` (`activate` adds `geforce-sriov: ` before it and `; continuing` after it), or `install`: `NVIDIA's driver … is not guaranteed to work. Confirmed versions: 580.159.01. Continuing uses best effort; input and safety checks still apply.` | The host driver version is not 580.159.01, the only confirmed version. Other versions are **not guaranteed to work** | `status` prints an ordinary `driver:` line and its exit status does not change. `check` and `activate` continue. `install` builds best effort when it finds the code it patches. `setup` asks first, default no, and `--allow-unsupported-driver` answers yes. `install --dry-run` prints nothing about the version. For a confirmed host, use 580.159.01. See [Supported software stack](installation.md#supported-software-stack) |
-| `status`: `NVIDIA driver … the identity hook passes this version through unchanged` | A host driver version other than 580.159.01 that the hook does not know. It is **not guaranteed to work** | Install a host driver version the hook acts on. 580.159.01 is the confirmed one. On this version the hook changes nothing, so no vGPU types appear |
-| `install`: `refused: module .text differences are not the patch sites of this build; first unexpected offset: …`, or `module .text sizes differ; first unexpected offset: …` | The module the driver step built differs from the installed stock module somewhere other than the patch sites, or at a patch site in a byte other than the patched one. A tree for another driver version, another compiler or other module options compile differently | The driver step changed none of NVIDIA's files. Keep the stock module, or use `--driver=skip` and follow [The manual path](driver-patch.md#the-manual-path). See [Compare with a stock build](driver-patch.md#compare-with-a-stock-build) |
-| `install`: `refused: the installed module … is already this build, but … is missing or wrong. Reinstall the stock module first, or install with --driver=skip to keep this module as it is` | The installed `nvidia.ko` already has this build's `.text`, but the modprobe option, the patched plugin copy or this kernel's backup of the stock module is missing or wrong. A missing record, or one written for another kernel, is repaired once those are in place. A plugin copy from an earlier install with only the plugin placement change is replaced | Put NVIDIA's stock `nvidia.ko` back, then run `install` again. See [Reverting](driver-patch.md#reverting). For a module you patched by hand, run `install --driver=skip` |
-| `activate` refuses, or `status` warns: ``… is an earlier copy without the Ada framebuffer change. Run `sudo geforce-sriov install` again …`` | The plugin copy is the one an earlier version of geforce-sriov made. It has only the plugin placement change, `7ddfad45…` | Run `sudo geforce-sriov install` again. It replaces the copy with the patched plugin copy, `aa4fdeb5…`. Then run `sudo geforce-sriov activate` with no VM running |
-| `status` shows `SR-IOV: not presented` (exit 1) | Not activated this boot, or activation failed. Expected after `install` until the first boot that activates the card | Follow the next step `status` prints, and read `journalctl -b -u geforce-sriov-livepatch.service -u geforce-sriov-activate.service` |
-| One of several selected cards is refused, and nothing is changed | `activate` checks every selected card first and changes nothing when one fails | Fix that card, or run `install --device` without it to activate the others |
-| `status` or `activate` reports BAR0 unassigned, or a card came back from the rescan without BAR0 | The bridge windows above the card are too small | Follow [the one rule](#the-one-rule). Enable *Above 4G decoding* in the firmware or boot with `pci=realloc`. Skip activation (`geforce_sriov.skip`) until BAR0 is assigned again |
-| `activate`: `not enough MMIO resources for SR-IOV`, or `status` reports no VF BAR assigned | The bridge window above the card is too small for the VF BARs. geforce-sriov never resizes the windows of a switch or of bridges further up | Enable *Above 4G decoding* in firmware, or boot with `pci=realloc` |
-| Kernel log `geforce_sriov: first VF offset … ; refusing` (module not loaded), or `VF layout for … requested VFs … SR-IOV is not set up on this PF` | The card's VF layout does not fit its own slot, or its NumVFs register does not take the kernel's value | If `vfs` is above the default of 4, set it to 4 or lower or remove the line, then power the machine off and on. Otherwise no setting helps, so remove the card from `bdfs` |
-| Kernel log `unexpected VF layout after SR-IOV setup` | The card reported another layout at VF enable than at setup | Disable the VFs, power the machine off and on, and do not rely on that card's VFs |
-| VF enable fails after a vendor livepatch service, such as Ubuntu Livepatch, applied a cumulative "replace" livepatch | Such a patch silently disables `geforce_sriov` | Disable the vendor livepatch service, then power the machine off and on |
-| `<BDF> (10de:<id>) is not in the device table` from `install --dry-run`, `install --device`, `setup`, `activate` or `check` | The card's ID is not listed | Select only cards that `geforce-sriov devices` lists. See [Supported cards](devices.md) |
-| `/etc/geforce-sriov/config: line N: unknown key 'KEY'` (a key that contains `vf`, such as `experimental_vfs`, adds `; the VF count key is vfs (vfs=1..16, default 4)`) | The config holds a key geforce-sriov does not have | Delete or correct that line in `/etc/geforce-sriov/config`, then run the command again |
-| Ada card: NVIDIA's stock proprietary host module does not take the card | NVIDIA's stock module refuses Ada cards on a vGPU host | Run `install` without `--driver=skip`. It makes the three host-object revisions and, with an Ada card selected, the VM video memory change. Then it rebuilds `nvidia.ko`, loaded with `NVreg_EnableGpuFirmware=0`. See [What install does](driver-patch.md#what-install-does). With `--driver=skip`, do it by hand: see [The manual path](driver-patch.md#the-manual-path) and [Ada host stack](ada.md#host-stack) |
-| Ada card: Linux shows 4 VFs, but a vGPU on any VF after the first fails with `NV_ERR_OUT_OF_RANGE` (`0x5B`) | The loaded `nvidia.ko` lacks the VF-count revision | Run `install` again. On the manual path, build the module from an object that carries all three revisions, then install it. With an Ada card selected, the object also needs the VM video memory change. See [Revisions](driver-patch.md#revisions). Then power the machine off and on |
-| `install --dry-run` or `status`: `[WARN]` that the selection mixes Ada with another generation | The host module forces every card bound to it to 4 VFs. See [Combining generations](devices.md#combining-generations) | Nothing to fix. The warning does not stop `install` or `activate`. Select cards of one generation to avoid it |
-| `activate` reports that a selected card is not bound to `nvidia` | NVIDIA's host driver is not loaded | `modprobe nvidia`, wait, and run `activate` again |
-| `modprobe nvidia` fails or loads nothing | A modprobe.d rule such as `install nvidia /bin/false` blocks it | `modprobe --ignore-install nvidia`, or remove the rule |
-| `Unit nvidia-vgpud.service not found` (or `nvidia-vgpu-mgr.service`) | NVIDIA's unit files are not installed | See [NVIDIA's vGPU daemon units](installation.md#nvidias-vgpu-daemon-units) |
-| VFs exist but no vGPU types appear | `nvidia-vgpud` started before the VFs, or the hook is off | Run `activate`, which restarts both daemons in order. If the patched plugin copy is not installed, run `sudo geforce-sriov install` first. Then check `identity=on` and the hook log lines |
-| `status`: `<file> sets LD_PRELOAD for nvidia-vgpud and overrides the geforce-sriov identity hook. …` (or `nvidia-vgpu-mgr`) | Another drop-in of that unit preloads its own library, and systemd keeps the last `LD_PRELOAD`, so the identity hook is not loaded | Remove that drop-in, or point its `LD_PRELOAD` at the hook path `status` names, then run `systemctl daemon-reload` and `activate` with no VM running |
-| VM does not start, or the start fails with an error about the vGPU type | The type does not fit the free memory, or the VFs or daemons are not ready. On an Ada card whose loaded module lacks the VM video memory change, with a large type, the VF's fixed range of video memory ends near the top of the card's memory. `activate` names such VFs after it sets the types | Run `geforce-sriov check`, put the VM on a lower VF or pick a smaller type, and make the daemons ready with `activate`. Install the patched plugin copy first with `sudo geforce-sriov install`. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) |
-| `check` reports `NOT READY … type=<old> expected=<new>` after `type_ada` or `type_ampere` changed | The config names a new type and the VFs still carry the old one | Stop the VMs on that card, write `0` to `nvidia/current_vgpu_type` of each of its VFs while `nvidia-vgpu-mgr` runs, then run `activate` |
-| Windows guest shows Code 43 | The guest has a bare-metal or Data Center driver instead of the vGPU guest build, or lacks `RMSetVgpuGspPluginOffloadMode=0` | Install the vGPU guest driver listed for your card and set the DWORD. See [Guests](installation.md#guests) |
-| `activate` refuses: `nvidia.ko for … is not the driver step's build …`, or `nvidia.ko for … is not known to be the driver step's build: … records kernel …` | The record does not name the installed `nvidia.ko` for the running kernel. DKMS may have rebuilt the stock module after a kernel update, or the record was made on another kernel | Run `sudo geforce-sriov install` on this kernel. It rewrites the record when the installed module is this build. Then power the machine off and on. See [After a kernel or NVIDIA driver update](driver-patch.md#after-a-kernel-or-nvidia-driver-update). With no record at all (`--driver=skip`), `activate` only warns |
-| `status`, `check` or `activate`: `the running nvidia module (build-id …) is not the installed one (…); power the machine off and on to load it` | The installed `nvidia.ko` is the driver step's build, and the running `nvidia` module is not. This happens, for example, when `install` or the driver step puts a new build in place without a power cycle | Power the machine off and on, so the installed build is loaded. Until then `status` exits 1, and `activate` warns and continues on the loaded module |
-| `activate`: `type <N> is not in nvidia/creatable_vgpu_types …; nothing written. The driver keeps the vGPU types it registered first after a boot, so after a change of identity or professional counterpart, power the machine off and on` | NVIDIA's `nvidia_vgpu_vfio` keeps the type table of each GPU's first registration until the next boot. Neither a PF re-probe nor a daemon restart refreshes it, so after a change of identity or target the old table stays | Power the machine off and on, then run `activate` again |
-| `uninstall` exits 1 and prints `NVIDIA's module was not restored: …` | Restoring NVIDIA's `nvidia.ko`, plugin link or modprobe file did not complete, or `uninstall` refused to run `geforce-sriov-driver` because it changed since install | `uninstall` kept `geforce-sriov-driver` and every backup in `/var/lib/geforce-sriov/stock/`. The message gives the reason and two ways to finish. Fix the reason, then run `geforce-sriov-driver --restore`. Or copy `/var/lib/geforce-sriov/stock/<kernel release>/nvidia.ko` over the installed `nvidia.ko` and run `depmod -a <kernel release>`. See [Reverting](driver-patch.md#reverting) for the plugin link and the modprobe file, and [Remove geforce-sriov](#remove-geforce-sriov) |
-| Guest GPU work stalls | The stock `nvidia.ko` is loaded. DKMS rebuilt it after an update | Run `sudo geforce-sriov rebuild --kernel RELEASE` for this kernel. See [After a kernel update](installation.md#after-a-kernel-update). On the manual path, re-apply the [driver patch](driver-patch.md#after-a-kernel-or-nvidia-driver-update) |
-| `rebuild` or `install`: `refused: NVIDIA's own module for <release> is not built yet (modinfo -k <release> -n nvidia finds none). Install the headers of that kernel, build NVIDIA's module with `dkms install nvidia/<version> -k <release>` …` | DKMS did not build NVIDIA's own module for that kernel, for example because its headers were missing. geforce-sriov patches NVIDIA's module, so that module must exist first. Nothing was changed | Install that kernel's headers. Run `sudo dkms install nvidia/<version> -k <kernel>` or `dkms autoinstall -k <kernel>`. Then run `sudo geforce-sriov rebuild --kernel <kernel>` |
-| `rebuild`: `refused: the Linux driver package that an earlier install kept is missing: <path>. NVIDIA's files are as they were. …`, or the same for `NVIDIA's public kernel module source`, or `… that an earlier install kept was changed since: …` | The kept copy of the Linux driver package or of the public kernel module source was deleted or altered. A kept file that was altered is **not** used or run. Nothing was changed (exit 3) | Run `sudo ./geforce-sriov install` in the source folder with the option the message names: `--companion-file PATH` or `--companion-source DIR` for the Linux driver package, or `--nvkms-source PATH`. That keeps the input again, and `rebuild` works afterwards |
-| `rebuild`: `refused: this build needs the Linux driver package, and no earlier install kept one …` | The config asks for the display or host CUDA build, but the install that built NVIDIA's module kept no Linux driver package. Nothing was changed | Run `sudo ./geforce-sriov install` in the source folder with `--companion-file PATH` or `--companion-source DIR` |
-| `install`: `refused, nothing changed: <bindir>/geforce-sriov is the installed copy, and install runs from the source folder it was built in. …` | `install` needs the source tree, which the installed copy does not carry | After a kernel update, run `sudo geforce-sriov rebuild`. To change the installation, run `sudo ./geforce-sriov install` in the source folder |
-| `install` or `rebuild`: `geforce-sriov-driver: refused: <module> is a module geforce-sriov built for <kernel> earlier, and … holds no backup of NVIDIA's own module, so there is nothing to put back at an uninstall. …` | The installed `nvidia.ko` is one geforce-sriov built, and its backup of NVIDIA's own module is missing, so a later `uninstall` could not restore it. Nothing was changed (exit 3) | Run the `dkms install --force nvidia/<version> -k <kernel>` command the message prints, then the command again |
-| `install`: `geforce-sriov-driver: refused: an earlier run was interrupted while it installed its files, and it can be neither completed nor undone: <reason>. Nothing was changed, and <journal> is kept. …` | A power loss or kill stopped the commit of `nvidia.ko`, the plugin copy and the record. The next run finishes or undoes it, but it refuses when a file was changed in the meantime, because it cannot tell which state is right | Check the file the reason names, or reinstall NVIDIA's vGPU host driver so that NVIDIA's own files are back. Then delete `/var/lib/geforce-sriov/driver-build.gs-new`, the journal the message names and the install's record of its file changes, and run `install` again |
-| `nvidia-vgpud` fails its start check | `check --daemon-ready` refused: the activation lock is set, a selected card is missing, its VFs are not all enabled and bound to `nvidia`, or a BAR is unassigned | Run `geforce-sriov check --daemon-ready` to read the reason, then `geforce-sriov activate` with no VM running |
-| No NVIDIA driver is loaded after a boot with `geforce_sriov.skip` | That switch skips both boot units, and the package stops udev from loading `nvidia` | Run `modprobe nvidia` if you need the driver, or boot without the switch. See [Turn features off](#turn-features-off) |
-| The desktop or login screen does not start on the boot display GPU while the host desktop is off. The X server log says it failed to load the `nvidia` module | An old `/etc/X11/xorg.conf`, such as one left by a desktop NVIDIA driver, names `Driver "nvidia"`. NVIDIA's vGPU host package has no X driver, so X cannot start | Move the old `/etc/X11/xorg.conf` away and start the display manager again. X then picks its generic `modesetting` driver on its own and needs no configuration |
-| `<bdf> is not the GPU that was selected` (from `activate`, `check`, `check --daemon-ready` or the early boot unit; nothing was written to any GPU) | A different card sits at the address `install` recorded in `/var/lib/geforce-sriov/selection`, for example after a card was moved or replaced | Run the command the message prints to select the cards that are there now. Two identical boards cannot be told apart |
-| `<bdf> is the boot display GPU, and the installed build of NVIDIA's module has no display modules` (from `activate`) | The boot display GPU is selected, but the installed build was made without the display modules, so releasing the console would leave the host with none | Run one of the commands the message prints: the build again with the display modules, or `sudo geforce-sriov rebuild`. Then power the machine off and on. Or select another GPU instead |
-| The first VM on a card that is not the boot display GPU does not start. The vGPU manager log has `NVOS status 0x51` | The display modules drive a monitor on that card, and its first VF can fail to start | Set `display=boot` in `/etc/geforce-sriov/config`, run `sudo geforce-sriov rebuild`, then power the machine off and on. Only the boot display GPU then has KMS |
-| An Ada VM does not start. The vGPU manager log has `Failed to alloc guest FB memory`, `NVOS status 0x51` and `vmiope_process_configuration failed with 0x1a`, and the kernel `start failed. status: 0x1` | An Ada VM needs one contiguous free piece of video memory of its size, and the card has none because it is full or fragmented. With 2112 MiB free in one piece a 2 GiB VM starts. Split into two pieces of 1056 MiB, it does not. See [VM video memory](ada.md#vm-video-memory) | Stop or close the host programs that use that card's video memory, then start the VM again. It starts once memory is freed |
-| `install`: `refused: the VMs of an Ada card cannot be placed from free video memory with driver <version>: <reason>. Install NVIDIA's vGPU host driver 580.159.01, the recommended confirmed version, and run this again; nothing was installed` (exit 3) | An Ada card is selected, and `install` cannot make the VM video memory change on this host driver version | Install driver 580.159.01, then run `install` again. No option skips the check. `install` does not build a module without the change. See [VM video memory](ada.md#vm-video-memory) |
-| `status`: ``kernel hook: the automatic build for kernel … failed (…); run `sudo geforce-sriov rebuild --kernel …` `` | The build that the kernel hook ran after a kernel update did not finish | Run the command the line prints. A successful `rebuild` for that kernel clears the report; the log is in `/var/lib/geforce-sriov/kernel-hook-logs/` |
-| `refused, nothing changed: another version of geforce-sriov than 0.4.4 is installed on this host` (exit 3) from `install`, `setup` or `uninstall` | Another version of geforce-sriov is installed, and every version change is an uninstall, a power cycle and an install | Follow the commands the message prints. See [Upgrading](installation.md#upgrading) |
-| The login screen does not appear after an install with the host desktop | NVIDIA's graphics driver could not start the display server | Log in on a text console or over SSH, run `sudo ./geforce-sriov install --no-host-desktop` from the source folder, then restart the display manager. See [Host desktop](installation.md#host-desktop) |
+Find your symptom in the groups below. Each row gives the fix first, then the cause.
+The symptom column describes what the command or log reports. It does not repeat the exact wording, which changes between versions.
 
-`activate` and `check` act on every selected Ada or Ampere card.
-After a manager restart or a re-probe of any card's PF, do this:
+### Activation, cards and boot
+
+| Symptom | What to do | Why |
+|---|---|---|
+| `activate` or the boot unit exits with status 5 because the activation lock is set | Power the machine off and on, run `geforce-sriov status`, then `sudo geforce-sriov activate --clear-lock`. See [The activation lock](#the-activation-lock) | An earlier activation did not finish |
+| `status` reports `SR-IOV: off`, and exits 1 | Follow the next step `status` prints, and read `journalctl -b -u geforce-sriov-livepatch.service -u geforce-sriov-activate.service -u geforce-sriov-activate-finish.service` | The card was not activated this boot, or activation failed. This is expected after `install` until the first boot that activates the card |
+| One of several selected cards is refused, and nothing is changed | Fix that card, or run `sudo geforce-sriov setup` and leave that card out of the selection to activate the others | `activate` checks every selected card first and changes nothing when one fails |
+| `activate` refuses a selected card because another driver than `nvidia` holds it. `activate` removes only a card that is bound to NVIDIA's driver | Unbind the card from that driver or remove what binds it, then run `activate` again | A driver other than `nvidia` holds the card, for example `vfio-pci` |
+| `activate` reports that a selected card is not bound to `nvidia` | Run `modprobe nvidia`, wait, and run `activate` again | NVIDIA's host driver is not loaded |
+| `status` or `check` reports a VF as not ready because `vfio-pci` holds it | Stop the VM and run `sudo geforce-sriov vm attach VM` to correct a Proxmox attachment without `mdev=`. See [Create a VM](vms.md#create-a-vm). Power the machine fully off and on, then run `sudo geforce-sriov activate` before starting the VM again | A plain Proxmox `hostpciN: <VF>` line binds the VF to `vfio-pci`. NVIDIA's driver cannot take the VF back from another driver until the machine is powered off and on |
+| `status` or `activate` reports BAR0 unassigned, or a card came back from the rescan without BAR0 | Follow [the one rule](#the-one-rule). Enable *Above 4G decoding* in the firmware or boot with `pci=realloc`. Skip activation (`geforce_sriov.skip`) until BAR0 is assigned again | The bridge windows above the card are too small |
+| `activate` refuses because the MMIO resources are not enough for SR-IOV, or `status` reports that no VF BAR is assigned and enabling VFs would fail | Enable *Above 4G decoding* in firmware, or boot with `pci=realloc`. On a Blackwell card, a lower `vfs.ADDRESS` needs less window space: set it, then reboot the machine | The bridge window above the card cannot hold the VF BARs. On a Blackwell card, `activate` grows the window with one rescan of the card's bus. It refuses only when the grown window still does not hold the VFs, and it names the window before and after the rescan. geforce-sriov does not resize the windows of a switch or of bridges further up, and it does not remove a root port |
+| The kernel log reports that the `geforce_sriov` module refuses a card because its first VF offset does not fit (the module is not loaded), or reports a requested VF layout while SR-IOV is not set up on the PF | If `vfs` is above the default of 4, set it to 4 or lower or remove the line, then reboot the machine. Otherwise no setting helps, so remove the card from `bdfs` | The card's VF layout does not fit its own slot, or its NumVFs register does not take the kernel's value |
+| The kernel log reports an unexpected VF layout after SR-IOV setup | Disable the VFs, power the machine off and on, and do not rely on that card's VFs | The card reported another layout at VF enable than at setup |
+| VF enable fails after a vendor livepatch service, such as Ubuntu Livepatch, applied a cumulative replace livepatch | Disable the vendor livepatch service, then reboot the machine | Such a patch silently disables `geforce_sriov` |
+| `install --dry-run`, `install --device`, `setup`, `activate` or `check` reports that a card's PCI ID (`10de:<id>`) is not in the device table | Select only cards that [Supported cards](devices.md) lists | The card's ID is not listed |
+| A command reports a line of `/etc/geforce-sriov/config` as an unknown key. For a key that contains `vf`, such as `experimental_vfs`, the report also names the VF count key: `vfs` (1 to 16, default 4; Ampere and Ada at most 4) | Delete or correct that line in `/etc/geforce-sriov/config`, then run the command again | The config holds a key geforce-sriov does not have |
+| `activate`, `check`, `check --daemon-ready` or the early boot unit reports that the card at an address is not the GPU that was selected, and nothing was written to any GPU | Run the command the report prints to select the cards that are there now. Two identical boards cannot be told apart | A different card sits at the address `install` recorded in `/var/lib/geforce-sriov/selection`, for example after a card was moved or replaced |
+| `activate` refuses and changes nothing because `modprobe geforce_sriov` failed while NVIDIA's driver was already bound, or `status` warns that `nvidia` loads from `modules-load.d` or the initramfs | Remove `nvidia` from those lists, rebuild the initramfs, then reboot the machine | Something loads `nvidia` before the livepatch unit, so the livepatch cannot reveal MSI-X on that boot |
+| No NVIDIA driver is loaded after a boot with `geforce_sriov.skip`, and `check` reports `NOT READY` and names the switch | Run `modprobe nvidia` if you need the driver, or remove the switch and reboot. See [Turn features off](#turn-features-off) | That switch skips both boot units and `nvidia-vgpud`, the package stops udev from loading `nvidia`, and `check` runs no NVIDIA tool on such a boot |
+| `install --dry-run` or `status` notes (INFO) that the selection holds two generations | Nothing to fix. The note does not stop `install` or `activate` | One host driver build and one vGPU plugin copy serve every selected generation. See [Combining generations](devices.md#combining-generations) |
+
+### Driver version and patched module
+
+| Symptom | What to do | Why |
+|---|---|---|
+| `install` or `setup` refuses, changes nothing and exits 3, and names a host driver of another major than R580, or a patch site that it did not find exactly once in NVIDIA's file | Use a vGPU host driver of the R580 major. [Supported versions](getting-started.md#supported-versions) lists the versions this release supports. For a site that is not found, see [Supported inputs](driver-patch.md#supported-inputs). Do not patch the file by hand | `install` admits any 580.x host driver, but it finds each place it patches by its code and stops with the reason when a place is missing or ambiguous |
+| `status` reports that the identity hook passes the host driver version through unchanged | Install a vGPU host driver of the R580 major ([hook/README.md](../hook/README.md#when-it-stays-inactive)). On another major the hook changes nothing, so no vGPU types appear | The hook acts on builds of the R580 major only |
+| Ada card: NVIDIA's stock host module does not take the card | Run `setup` without `--skip-driver`. It makes the host-object revisions and, with an Ada card selected, the VM video memory changes. Then it rebuilds `nvidia.ko`, loaded with `NVreg_EnableGpuFirmware=0`. See [What install does](driver-patch.md#what-install-does). With `--skip-driver`, do it by hand: see [The manual path](driver-patch.md#the-manual-path) | NVIDIA's stock module refuses Ada cards on a vGPU host |
+| Ada card: Linux shows 4 VFs, but a vGPU on any VF after the first fails with `NV_ERR_OUT_OF_RANGE` (`0x5B`) | Run `sudo geforce-sriov rebuild`. On the manual path, build the module from an object that carries every revision the build needs ([Which revisions to make](driver-patch.md#which-revisions-to-make)), then install it. Then reboot the machine | The loaded `nvidia.ko` lacks the VF-count revision |
+| `install` refuses because the `.text` differences of the module it built are not the patch sites of this build, or because the `.text` sizes differ. In both cases the report gives the first unexpected offset | The driver step changed none of NVIDIA's files. Keep the stock module, or use `--skip-driver` and follow [The manual path](driver-patch.md#the-manual-path). See [Compare with a stock build](driver-patch.md#compare-with-a-stock-build) | The module the driver step built differs from the installed stock module somewhere other than the patch sites, or at a patch site in a byte other than the patched one. A tree for another driver version, another compiler or other module options compile differently |
+| `install` refuses because the installed module is already this build, but the modprobe option, the patched plugin copy or this kernel's backup of the stock module is missing or wrong. The report offers a reinstall of the stock module or `--skip-driver` | Put NVIDIA's stock `nvidia.ko` back, then run `install` again. See [Reverting](driver-patch.md#reverting). For a module you patched by hand, run `sudo ./geforce-sriov setup --skip-driver` in the source folder | The installed `nvidia.ko` already has this build's `.text`, but the modprobe option, the patched plugin copy or this kernel's backup of the stock module is missing or wrong. Once those are in place, `install` repairs a missing record, or one written for another kernel. It replaces any plugin copy that is not the patched one |
+| `activate` refuses, or `status` warns, that the vGPU plugin is not the patched plugin copy that the driver step recorded, and tells you to run `rebuild` | Run `sudo geforce-sriov rebuild`. It puts the patched plugin copy in place. Then run `sudo geforce-sriov activate` with no VM running | `libnvidia-vgpu.so` points at another file, for example NVIDIA's stock plugin, or no build record names the patched plugin copy |
+| `install` or `rebuild` refuses and names other `libnvidia-vgpu.so.*` files next to NVIDIA's plugin | Move each named file out of that folder, then run the same command again | `ldconfig` may point `libnvidia-vgpu.so` at one of them instead of the patched plugin copy, and `activate` then refuses the plugin |
+| `activate` refuses because `nvidia.ko` for the running kernel is not the driver step's build, or is not known to be it because the record names another kernel | Run `sudo geforce-sriov rebuild` on this kernel. Then reboot the machine. See [After a kernel or NVIDIA driver update](driver-patch.md#after-a-kernel-or-nvidia-driver-update). With no record at all (`--skip-driver`), `activate` only warns | The record does not name the installed `nvidia.ko` for the running kernel. DKMS may have rebuilt the stock module after a kernel update, or the record was made on another kernel |
+| `status`, `check` or `activate` reports that the running `nvidia` module (identified by its build ID) is not the installed one, and says to reboot | Reboot the machine, so the installed build is loaded. Until then `status` exits 1, and `activate` warns and continues on the loaded module | The installed `nvidia.ko` is the driver step's build, and the running `nvidia` module is not. This happens, for example, when `install` or the driver step puts a new build in place and the machine has not rebooted |
+| `activate` refuses a vGPU type because it is not in `nvidia/creatable_vgpu_types`, and writes nothing | Reboot the machine, then run `activate` again | NVIDIA's `nvidia_vgpu_vfio` keeps the type table of each GPU's first registration until the next boot. Neither a PF re-probe nor a daemon restart refreshes it, so after a change of identity or professional counterpart the old table stays |
+| Guest GPU work stalls | Run `sudo geforce-sriov rebuild --kernel RELEASE` for this kernel. See [After a kernel update](host.md#after-a-kernel-update). On the manual path, re-apply the [driver patch](driver-patch.md#after-a-kernel-or-nvidia-driver-update) | The stock `nvidia.ko` is loaded. DKMS rebuilt it after an update |
+
+### install, rebuild and uninstall refusals
+
+| Symptom | What to do | Why |
+|---|---|---|
+| `install`, `setup` or `uninstall` refuses, changes nothing and exits 3 because another version of geforce-sriov than 0.5.0 is installed | Run the installed version's `sudo geforce-sriov uninstall`, reboot the machine, then install again. If the installed copy is gone, run what the report names. See [Another version installed](upgrade-uninstall.md#another-version-installed) | Only the version that installed a host removes what it installed |
+| `install` refuses and changes nothing, and says that `install` is the step `setup` runs | To change settings, run `sudo geforce-sriov setup`. After a kernel update, run `sudo geforce-sriov rebuild` | From you, the installed copy's `install` takes only the `--device` form that a refusal prints, or `--guest-tools-iso FILE`. Every other change goes through `setup` |
+| `install` refuses with exit 3 because the code window of an Ada change (`ada-slot`, or `ada-placement` with host use) is not found exactly once in this host driver version. The report names the version, the row and the reason | Install a host driver of the R580 major that `install` accepts, for example one from [Supported versions](getting-started.md#supported-versions), then run `install` again. No option skips the check. `install` does not build a module without the change. See [VM video memory](ada.md#vm-video-memory) | An Ada card is selected, and `install` cannot find the place of a VM video memory change in this host driver |
+| `rebuild` or `install` refuses because NVIDIA's own module for the kernel release is not built yet (`modinfo -k <release> -n nvidia` finds none). The report names the headers and the `dkms install` step | Install that kernel's headers. Run `sudo dkms install nvidia/<version> -k <kernel>` or `dkms autoinstall -k <kernel>`. Then run `sudo geforce-sriov rebuild --kernel <kernel>` | DKMS did not build NVIDIA's own module for that kernel, for example because its headers were missing. geforce-sriov patches NVIDIA's module, so that module must exist first. Nothing was changed |
+| `rebuild` refuses because the Linux driver package that an earlier install kept is missing, because the kept copy of NVIDIA's public kernel module source is missing, or because a kept file changed since. NVIDIA's files are as they were | Run `sudo ./geforce-sriov setup` in the source folder with the option the report names: `--vgpu-bundle PATH` for the Linux driver package, or `--nvkms-source PATH`. That keeps the input again, and `rebuild` works afterwards | The kept copy of the Linux driver package or of the public kernel module source was deleted or altered. A kept file that was altered is **not** used or run. Nothing was changed (exit 3) |
+| `rebuild` refuses because this build needs the Linux driver package and no earlier install kept one | Run `sudo ./geforce-sriov setup --vgpu-bundle PATH` in the source folder | The config asks for the host console or host CUDA, but the install that built NVIDIA's module kept no Linux driver package. Nothing was changed |
+| `install` or `rebuild` refuses (the `geforce-sriov-driver` step) because the installed module is one geforce-sriov built for the kernel earlier, and it holds no backup of NVIDIA's own module, so an uninstall would have nothing to put back | Run the `dkms install --force nvidia/<version> -k <kernel>` command the report prints, then the command again | The installed `nvidia.ko` is one geforce-sriov built, and its backup of NVIDIA's own module is missing, so a later `uninstall` could not restore it. Nothing was changed (exit 3) |
+| `install` refuses (the `geforce-sriov-driver` step) because an earlier run was interrupted while it installed its files and can be neither completed nor undone. The report gives the reason, says that nothing was changed and names the journal it kept | Check the file the reason names, or reinstall NVIDIA's vGPU host driver so that NVIDIA's own files are back. Then delete `/var/lib/geforce-sriov/driver-build.gs-new`, the journal the report names and the install's record of its file changes, and run `install` again | A power loss or kill stopped the commit of `nvidia.ko`, the plugin copy and the record. The next run finishes or undoes it, but it refuses when a file was changed in the meantime, because it cannot tell which state is right |
+| `uninstall` exits 1 and reports that NVIDIA's module was not restored, with a reason | Fix the reason the report gives, then run `geforce-sriov-driver --restore`. Or copy `/var/lib/geforce-sriov/stock/<kernel release>/nvidia.ko` over the installed `nvidia.ko` and run `depmod -a <kernel release>`. See [Reverting](driver-patch.md#reverting) for the plugin link and the modprobe file, and [Remove geforce-sriov](#remove-geforce-sriov) | Restoring NVIDIA's `nvidia.ko`, plugin link or modprobe file did not complete, or `uninstall` refused to run `geforce-sriov-driver` because it changed since install. `uninstall` kept `geforce-sriov-driver` and every backup in `/var/lib/geforce-sriov/stock/`. The report gives the reason and two ways to finish |
+| `status` reports that the automatic build of the kernel hook failed for a kernel, and names the `rebuild --kernel` command to run | Run the command `status` prints. A successful `rebuild` for that kernel clears the report. The log is in `/var/lib/geforce-sriov/kernel-hook-logs/` | The build that the kernel hook ran after a kernel update did not finish |
+
+### NVIDIA daemons and vGPU types
+
+| Symptom | What to do | Why |
+|---|---|---|
+| `modprobe nvidia` fails or loads nothing | Run `modprobe --ignore-install nvidia`, or remove the rule | A modprobe.d rule such as `install nvidia /bin/false` blocks it |
+| systemd reports that the unit `nvidia-vgpud.service` (or `nvidia-vgpu-mgr.service`) is not found | See [NVIDIA's vGPU daemon units](technical-reference.md#nvidias-vgpu-daemon-units) | NVIDIA's unit files are not installed |
+| `nvidia-vgpud` fails its start check | Run `geforce-sriov check --daemon-ready` to read the reason, then `geforce-sriov activate` with no VM running | `check --daemon-ready` refused: the activation lock is set, a selected card is missing, its VFs are not all enabled and bound to `nvidia`, or a BAR is unassigned |
+| VFs exist but no vGPU types appear | Run `activate`, which restarts both daemons in order. If the patched plugin copy is not installed, run `sudo geforce-sriov rebuild` first. Then check that `bdfs` lists the card and read the hook lines of the journal | `nvidia-vgpud` or `nvidia-vgpu-mgr` did not start at boot (`journalctl -b -u nvidia-vgpud -u nvidia-vgpu-mgr`; the finish unit does not start them again), `nvidia-vgpud` started before the VFs, or the hook skipped the card |
+| `status` reports that a drop-in file sets `LD_PRELOAD` for `nvidia-vgpud` (or `nvidia-vgpu-mgr`) and overrides the geforce-sriov identity hook | Remove that drop-in, or point its `LD_PRELOAD` at the hook path `status` names, then run `systemctl daemon-reload` and `activate` with no VM running | Another drop-in of that unit preloads its own library, and systemd keeps the last `LD_PRELOAD`, so the identity hook is not loaded |
+| `check` reports that a VF still has its old type after a change to the GPU's configured type | Stop the VMs on the GPU. Run `activate` to update types for libvirt, plain QEMU or a Proxmox keeper card. On Proxmox, also make sure the VM's `mdev=` field names the new type before starting the VM | The config names a new type. Proxmox uses the type named in the VM's `mdev=` field |
+| The VF of a stopped Proxmox VM stays at type 0 even though its GPU has its frame-rate cap off (`frame_rate_cap.ADDRESS=off`) | Check `systemctl status geforce-sriov-retype.path` and `journalctl -u geforce-sriov-retype.service`. Run `sudo geforce-sriov retype` to retry the keeper or `sudo geforce-sriov activate` to apply the card's settings again | Proxmox clears the type at stop. Type 0 is normal with NVIDIA's default cap. With the cap off, the keeper restores the type and cap on the idle VF ([Frame-rate cap on Proxmox VE](vms.md#frame-rate-cap-on-proxmox-ve)) |
+| `check` warns that the generated vGPU type table is not the one activation writes now | Reboot: the boot's activation writes the table again before NVIDIA's daemon reads it. `sudo geforce-sriov activate` writes it at once, and NVIDIA's driver reads it at the next boot | A card was swapped or its memory reads differently, the selection changed, NVIDIA's `vgpuConfig.xml` changed, or the installed build gained or lost the `type-table-accept` row. Such a table can offer types that do not start on the card |
+| `check` or `status` fails: the identity hook presents a GPU to nvidia-vgpud with a subsystem the vGPU type table has no section for, or the environment file gives the hook a subsystem it refuses | Reboot, or run `sudo geforce-sriov activate` with no VM running and then reboot: activation writes the table and the environment file again, in one step, before NVIDIA's daemon reads them | The table (`/var/lib/geforce-sriov/vgpuConfig.xml`) or the environment file (`vgpud-type-table.env`) was changed by hand, so the two no longer agree. NVIDIA's daemon picks a GPU's types by the subsystem the hook shows, so it offers that GPU no type |
+| `check` (or the activation log) says that NVIDIA's daemon refused N type entries for a GPU, or that it publishes fewer of the generated table's types than the table holds | When the line says the build record does not list the `type-table-accept` row, run `sudo geforce-sriov rebuild`, then reboot. When it says the record lists the row, run `sudo geforce-sriov report` and paste the report into a [compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml) | NVIDIA's daemon checks each entry of the type table and drops the type of an entry it refuses (its journal logs `failed to set vGPU config information: 25`); it keeps going, so the list is shorter, or empty. The `type-table-accept` row of the driver build lets it accept the generated entries. `check` compares the types `nvidia-smi vgpu -s -v` reports for the GPU with the entries of its section in the table NVIDIA's driver registered at this boot |
+| `check` warns that nvidia-smi could not read a GPU and that Proxmox VM starts fail for the same reason, naming `libnvidia-ml.so.1` | Read the reason in the line. A `Driver/library version mismatch` means the library is of another version than the loaded driver: reboot after an update, or install NVIDIA's vGPU host package again so that its own `libnvidia-ml` is in place | Proxmox checks the vGPU type through NVIDIA's management library (NVML), the same library `nvidia-smi` loads, so a library that cannot read the GPU stops every VM start |
+
+### VMs and guests
+
+| Symptom | What to do | Why |
+|---|---|---|
+| VM does not start, or the start fails with an error about the vGPU type | Run `geforce-sriov check`, put the VM on a lower VF or pick a smaller type, and make the daemons ready with `activate`. If the patched plugin copy is not installed, run `sudo geforce-sriov rebuild` first. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) | The type does not fit the free memory, or the VFs or daemons are not ready |
+| A VM on one VF fails to attach. The guest reports that it cannot attach the GPU, with the `RmInitAdapter` error `0x22:0x65` | Stop the VM, then run `sudo geforce-sriov retype VF`. It sets the VF's vGPU type to 0 and then to its type again while `nvidia-vgpu-mgr` runs, and reads it back. Start the VM again. It refuses while a running VM holds the VF | That VF is in a state NVIDIA's driver cannot start a guest on. The other VFs are fine |
+| A Linux guest fails to initialize the adapter with `RmInitAdapter failed! (0x22:0x65:776)`, after `Communication setup with GSP plugin failed`. `/proc/driver/nvidia/version` names the `Open Kernel Module` | Run the guest tools from a disc that carries NVIDIA's guest driver: `sudo sh /mnt/linux/install.sh --existing=replace`. Without such a disc, remove the driver (`nvidia-uninstall`) and install it with `sh NVIDIA-Linux-x86_64-<version>-grid.run --dkms --kernel-module-type=proprietary`. Restart the VM | NVIDIA's installer picked its open kernel module, which has no `RMSetVgpuGspPluginOffloadMode` and so waits for a GSP plugin this host does not run. The guest needs NVIDIA's proprietary kernel module |
+| NVIDIA's installer stops in a Linux guest with `linux/of_gpio.h: No such file or directory` (in `/var/log/nvidia-installer.log`); the guest tools say it needs the kernel header `linux/of_gpio.h`, which this kernel does not have | Start the guest with a kernel of 7.0 or older, for example the LTS kernel of the distribution, and run the guest tools again | NVIDIA's guest driver 580.159.03 includes a kernel header that Linux 7.1 removed |
+| A kernel update in a Linux guest stops with `pahole.sh: Permission denied` in NVIDIA's DKMS rebuild, and the kernel package stays half configured (`dpkg -l` shows `iF`) | Run as root: `chmod +x /usr/src/nvidia-<version>/pahole.sh && dpkg --configure -a`. A newer pahole does not help | NVIDIA's .run guest driver installs `/usr/src/nvidia-<version>/pahole.sh` without its execute bit, and guest kernels whose headers build module BTF (6.12 and newer, for example Debian bookworm-backports and Debian 13) run it. The guest tools of this version set the bit when they run |
+| An Ada VM on a card the host uses (host display or host CUDA) does not start. The vGPU manager log reports a failed allocation of guest framebuffer memory, NVOS status `0x51` and a failed configuration step with `0x1a`, and the kernel reports a failed start with status `0x1` | Stop or close the host programs that use that card's video memory, then start the VM again. It starts once memory is freed | On an Ada card with host use, a VM needs one contiguous free piece of video memory of its size, and the card has none because it is full or fragmented. See [VM video memory](ada.md#vm-video-memory) |
+| A command stops with `line N: display must be boot-gpu or off` | Change the line in `/etc/geforce-sriov/config` to `display=boot-gpu` or `display=off`, then run `sudo geforce-sriov setup` | The config file holds a value that 0.5.0 refuses, such as `display=auto`, `display=on` or `display=boot` from 0.4.x, with no alias. `boot-gpu` shows the console and desktop on the boot display GPU only, as `display=boot` did. `auto` and `on` were removed: NVIDIA's display module hangs the host GPU setup when it takes a GPU that is not the boot display |
+| A command stops with `line N: host_desktop must be on or off` | Change the line in `/etc/geforce-sriov/config` to `host_desktop=on` or `host_desktop=off`, then run `sudo geforce-sriov setup` | The config file holds a value that 0.5.0 refuses, such as `host_desktop=auto` from an older version. `auto` was removed |
+| A command stops with `host_desktop=on needs display=boot-gpu` | Set `display=boot-gpu` in `/etc/geforce-sriov/config`, or set `host_desktop=off`, then run `sudo geforce-sriov setup` | The desktop draws on the host console of the boot display GPU, so it needs the host console on |
+| A VM with a large vGPU type does not start on the GPU that draws the host desktop. The vGPU manager log reports `Failed to alloc guest FB memory` | Stop the desktop (`sudo systemctl stop display-manager`), start the VM, then start the desktop again. Or choose a smaller type | The host desktop uses video memory on that GPU. See [The host display and NVIDIA's defaults](host.md#the-host-display-and-nvidias-defaults) |
+| Windows guest shows Code 43 | Install NVIDIA's vGPU guest driver from the same vGPU software release as the host driver and run `install.cmd` from the guest tools. See [Guests](vms.md#guests). After you change the VF or the attach form of the VM, run `install.cmd` again: the new device has a new display-class key without the value | The guest has a bare-metal or Data Center driver instead of the vGPU guest build, or lacks `RMSetVgpuGspPluginOffloadMode=0` |
+| Windows guest shows Code 43 after a change to the VM's hardware, such as turning the Proxmox VE Display option on or off | Run `install.cmd` from the guest tools CD again. It writes the driver setting into the new device's display class key and restarts the adapter. Or undo the hardware change. See [Windows guest](vms.md#windows-guest) | The change moved the vGPU to another PCI slot, so Windows sees it as a new device whose display class key lacks `RMSetVgpuGspPluginOffloadMode=0` |
+| Windows guest shows Code 43 after the VM's attachment of the VF changed (a different VF, or a root port added or removed; `vm check` reports it once after the change), with the guest driver and its setting correct | Do this before changing anything else:<br>1. In the guest, remove the stale device. In Device Manager, choose View, Show hidden devices, then Uninstall device on the NVIDIA display adapter (and on a greyed-out copy of it). Or in an administrator prompt, run `pnputil /remove-device <InstanceId>` (`Get-PnpDevice -Class Display` lists it).<br>2. Scan again. In Device Manager, choose Action, Scan for hardware changes. Or run `pnputil /scan-devices`. Windows installs the driver again from its store. When the guest tools blocked driver installs for the vGPU device, run `install.cmd` instead: it lifts the block, scans and sets the block again.<br>3. Restart the guest | Windows keeps the failed device instance of the earlier attachment |
+
+### Display and desktop
+
+| Symptom | What to do | Why |
+|---|---|---|
+| The desktop or login screen does not start on the boot display GPU while the host desktop is off. The X server log says it failed to load the `nvidia` module | Move the old `/etc/X11/xorg.conf` away and start the display manager again. X then picks its generic `modesetting` driver on its own and needs no configuration | An old `/etc/X11/xorg.conf`, such as one left by a desktop NVIDIA driver, names `Driver "nvidia"`. NVIDIA's vGPU host package has no X driver, so X cannot start |
+| `activate` reports that the boot display GPU is selected and that the installed build of NVIDIA's module has no display modules | Run one of the commands the report prints: the build again with the display modules, or `sudo geforce-sriov rebuild`. Then power the machine off and on. Or turn the host display off with `sudo geforce-sriov setup --display=off`, or select another GPU instead | The host display is on for the boot display GPU, but the installed build was made without the display modules, so releasing the console would leave the host with none |
+| The login screen does not appear after an install with the host desktop | Log in on a text console or over SSH, run `sudo ./geforce-sriov setup --host-desktop=off` in the source folder, then restart the display manager. See [Host desktop](host.md#host-desktop) | NVIDIA's graphics driver could not start the display server |
+| The login screen does not come back on the card that draws the host desktop after VMs started on it. `systemctl status display-manager` says `Start request repeated too quickly`, and the X server log says `AddScreen/ScreenInit failed for driver 0` | Stop a VM on that card, then run `sudo systemctl reset-failed display-manager` and `sudo systemctl start display-manager`. To keep it from happening again, choose a smaller type or fewer VMs for the card, or turn the host desktop off (`sudo geforce-sriov check` names the numbers). If `nvidia-smi` then takes many seconds or VMs on the card fail to start with `status: 0x65`, power the machine off and on | The VMs took the video memory the display server needs, so it fails at start. The package's display-manager drop-in stops the restarts after 5 starts in 2 minutes. Without that limit the display manager starts it again every few seconds, which can leave NVIDIA's driver on the card degraded until a power cycle. See [The host display's video memory](configuration.md#the-host-displays-video-memory) |
+
+## activate and check
+
+`activate` and `check` act on every selected card.
+After a manager restart or a re-probe of any card's PF outside `activate`, do this:
 
 1. Stop the VMs on every card.
 2. Set their VFs' types to `0`.
@@ -148,54 +217,55 @@ A udev rule or a service that writes `on` to the VFs is no replacement.
 
 Running `activate` on a host that is already active does not disturb running VMs.
 It changes nothing when every VF is ready.
-Otherwise it only sets the missing types and VF power state, or loads a missing display or CUDA module, without restarting the daemons or re-probing a GPU.
+Otherwise it only sets the missing types and VF power state, or loads a missing display or CUDA module. It does not restart the daemons.
 After a run that stopped halfway, the leftover `/run/geforce-sriov/activating` file makes `activate` take the full path again.
 
-`activate` sets the activation lock before it removes a card and around each PF re-probe.
+`activate` sets the activation lock before it removes a card.
 If a PF does not come back to `nvidia`, it exits 5, leaves the lock set and powers none of that card's VFs.
 See [The activation lock](#the-activation-lock) for recovery.
 Any other stop after it has restarted NVIDIA's daemons exits 1.
+
 To undo the VF power and type settings, see [Turn features off](#turn-features-off).
-To change the selected GPUs or the display setting, run `sudo geforce-sriov install` from the installed copy.
-Use `--device BDF ...` and name every GPU, or use `--disable-d3cold`, `--display` or `--no-display`.
+To change the selected GPUs or the display setting, run `sudo geforce-sriov setup`.
 
-The supported generations are Ampere and Ada. See [Ampere](ampere.md) and [Ada](ada.md).
+The supported generations are Ampere, Ada and Blackwell. See [Ampere](ampere.md), [Ada](ada.md) and [Blackwell](blackwell.md).
 
-## activate and check
-
-| Situation | Cause | What to do |
+| Situation | What to do | Why |
 |---|---|---|
-| `activate` exits with status 3 | A check failed and nothing was changed | Fix what the message names and run `activate` again |
-| `activate` exits with status 5 | The activation lock was set, or the PF did not come back to `nvidia` after the re-probe | Power the machine off and on, run `geforce-sriov status`, then `sudo geforce-sriov activate --clear-lock`. See [The activation lock](#the-activation-lock) |
-| `activate` refuses: `each VF below has a vGPU type set, and restarting NVIDIA's vGPU daemons would clear it and end any VM that uses it:`, one line per VF | A vGPU type is set on a VF, and the manager restart would clear it and end any VM that uses it | Stop the VMs that use those VFs and run the `for f in …; do echo 0 > /sys/bus/pci/devices/$f/nvidia/current_vgpu_type; done` line the refusal prints. It names every such VF, also those past the eighth that the list only counts. Then run `activate` again |
-| `activate` refuses because a GPU that is not selected has VFs enabled | The daemon restart is host-wide | Stop the VMs on that GPU and disable its VFs with NVIDIA's `sriov-manage -d <PF>`, then run `activate` again |
-| A leftover `/run/geforce-sriov/activating` marker: `status` prints `activate: /run/geforce-sriov/activating exists (activate is running or did not finish)` and exits 1, and `check` reports NOT READY until `activate` succeeds | An earlier `activate` did not finish, or one is running | When no `activate` is running: stop every VM that uses a vGPU and run `activate` again. The leftover file does not block it, and a successful run removes it. Start no VM until `check` passes |
-| `activate` refuses because of `driver_override` on a PF | A `driver_override` is set on the PF | `echo > /sys/bus/pci/devices/<PF>/driver_override`, then run `activate` again |
-| `status`: a card under `NVIDIA GPUs that are not selected` shows `driver none, driver_override=geforce-sriov-released` | NVIDIA's driver could not start that card at boot, so geforce-sriov released it. No driver binds it | Nothing is needed. To ask `nvidia` to bind it again until the next boot: `echo > /sys/bus/pci/devices/<BDF>/driver_override`, then `echo <BDF> > /sys/bus/pci/drivers_probe`. A card the driver still cannot start stays without a driver. With VFs on the host, run `geforce-sriov check` afterwards. See [A GPU that NVIDIA's driver cannot start](installation.md#a-gpu-that-nvidias-driver-cannot-start) |
-| `activate` exits with status 1, `unbindLock` not granted (`activate stopped at <PF> …`) | A program still holds the GPU, such as `nvidia-smi` loops, `nvidia-persistenced` or a CUDA program. The cards before it were already re-probed and powered, but `check` reports `NOT READY` for every card until `activate` succeeds | Stop it. Then read `nvidia/current_vgpu_type` of every VF and write `0` to any that is not `0`, because `activate` sets a type on every VF and refuses while one is set. Run `activate` again |
-| `check` reports `NOT READY` with `power/control=auto` or `runtime_status=suspended` | A manager restart or a PF re-probe put VFs back to `auto`, and a re-probe on one card did so for the other cards' VFs too | Start no VM. Stop the VMs on every card, set every VF's type to `0`, and run `activate` again |
+| `activate` exits with status 3 | Fix what the report names, then run `activate` again | A check failed and nothing was changed |
+| `activate` exits with status 5 | Power the machine off and on, run `geforce-sriov status`, then `sudo geforce-sriov activate --clear-lock`. See [The activation lock](#the-activation-lock) | The activation lock was set, or the PF did not come back to `nvidia` after the rescan |
+| `activate` refuses because VFs have a vGPU type set, and restarting NVIDIA's vGPU daemons would clear it and end any VM that uses it. The report lists one line per VF | Stop the VMs that use those VFs. Run the `for f in …; do echo 0 > /sys/bus/pci/devices/$f/nvidia/current_vgpu_type; done` line the refusal prints, then run `activate` again. The line names every such VF, including those past the eighth that the list only counts | A vGPU type is set on a VF, and the manager restart would clear it and end any VM that uses it |
+| `activate` refuses because a GPU that is not selected has VFs enabled | Stop the VMs on that GPU and disable its VFs with NVIDIA's `sriov-manage -d <PF>`, then run `activate` again | The daemon restart is host-wide |
+| A leftover `/run/geforce-sriov/activating` marker: `status` reports that the file exists (`activate` is running or did not finish) and exits 1, and `check` reports not ready until `activate` succeeds | When no `activate` is running, stop every VM that uses a vGPU and run `activate` again. The leftover file does not block it, and a successful run removes it. Start no VM until `check` passes | An earlier `activate` did not finish, or one is running |
+| `activate` refuses because of `driver_override` on a PF | Run `echo > /sys/bus/pci/devices/<PF>/driver_override`, then run `activate` again | A `driver_override` is set on the PF |
+| `status` lists a card among the NVIDIA GPUs that are not selected, with no driver and `driver_override` set to `geforce-sriov-released` | Nothing is needed. To ask `nvidia` to bind the card again until the next boot, run `echo > /sys/bus/pci/devices/<BDF>/driver_override`, then `echo <BDF> > /sys/bus/pci/drivers_probe`. A card the driver still cannot start stays without a driver. With VFs on the host, run `geforce-sriov check` afterwards. See [A GPU that NVIDIA's driver cannot start](host.md#a-gpu-that-nvidias-driver-cannot-start) | NVIDIA's driver could not start that card at boot, so geforce-sriov released it. No driver binds it |
+| `activate` exits with status 1 because NVIDIA's driver does not grant the unbind lock (`unbindLock`), and reports where it stopped | Stop the program that holds the GPU. Then read `nvidia/current_vgpu_type` of every VF and write `0` to any that is not `0`, because `activate` sets a type on every VF and refuses while one is set. Run `activate` again | A program still holds the GPU, such as `nvidia-smi` loops, `nvidia-persistenced` or a CUDA program. The cards before it may already have their VFs, but `check` reports every card as not ready until `activate` succeeds |
+| `check` reports a VF as not ready with `power/control=auto` or `runtime_status=suspended` | Start no VM. Stop the VMs on every card, set every VF's type to `0`, and run `activate` again | A manager restart or a PF re-probe put VFs back to `auto`, and a re-probe on one card did so for the other cards' VFs too |
 
 ## The activation lock
 
-The activation lock prevents activation from running again after an unfinished attempt until you have done a cold power cycle and cleared it.
-`geforce-sriov activate` writes `/var/lib/geforce-sriov/prepare-attempt` before it changes a card's bus state and removes it once every selected card is back in a known state.
+The activation lock stops activation from running again after an unfinished attempt, until you do a cold power cycle and clear the lock.
+`geforce-sriov activate` writes `/var/lib/geforce-sriov/prepare-attempt` before it changes a card's bus state. It removes the file once every selected card is back in a known state.
 The file stays if activation is interrupted, for example by a reset or power loss, or if a card does not come back.
-While it exists:
+A stop with every card in a known state removes it. If `sriov-manage -e` fails because a program holds the GPU, the PF stays on `nvidia` with no VF. `activate` then names that program and leaves no lock, so it runs again in the same boot once the program is gone. That case needs no power cycle.
+While the file exists:
 
-- the boot unit and `geforce-sriov activate` refuse to run and exit with status 5.
-- `geforce-sriov livepatch --boot` refuses to load when the lock is from this boot or has an unknown boot ID. A lock from an earlier boot does not block that early load.
+- The boot unit and `geforce-sriov activate` refuse to run and exit with status 5.
+- `geforce-sriov livepatch` refuses to load when the lock is from this boot or has an unknown boot ID. A lock from an earlier boot does not block that early load.
 - `geforce-sriov status` reports it as a failure.
+
+`install` and the boot unit's `activate --boot` remove a lock whose recorded boot ID is not this boot's, and report that they did.
+A lock of this boot, and a lock with no readable boot ID, stay and keep refusing. Run by hand, `activate` refuses on any lock, so clear it as below.
 
 To clear the lock:
 
-1. Power the machine off and on.
+1. Power the machine fully off and on.
 2. Boot and run `geforce-sriov status`.
    Check that every selected card is present.
-3. Run `geforce-sriov activate --clear-lock`.
+3. Run `sudo geforce-sriov activate --clear-lock`.
    It refuses with status 5 if the unfinished attempt was made in the current boot.
-   It can only detect a changed boot ID, not whether the reboot was a full power-off.
-   You must ensure the machine was powered fully off.
-4. Decide what to change, then run `geforce-sriov activate`. See [Turn features off](#turn-features-off).
+   It can only detect a changed boot ID, not whether the reboot was a full power-off. Make sure you powered the machine fully off.
+4. Decide what to change, then run `sudo geforce-sriov activate`. See [Turn features off](#turn-features-off).
 
 ```mermaid
 flowchart TD
@@ -205,31 +275,48 @@ flowchart TD
     clear --> change["Choose changes, then run activate"]
 ```
 
-If activation is refused after it had already unbound the card's HDMI audio function, it rebinds that function to `snd_hda_intel`, but only if the function is still present, unbound and the same device.
-Otherwise it prints `residual state: …` and leaves the function alone.
+If activation is refused after it had already unbound the card's HDMI audio function, it gives that function back through the kernel's generic probe (`/sys/bus/pci/drivers_probe`), which binds `snd_hda_intel` again, but only if the function is still present, unbound and the same device. The same probe gives the audio back after `sriov-manage -e` left it without a driver.
+Otherwise it reports the residual state and leaves the function alone.
 
-## The console of the boot display GPU
+<a id="the-console-of-the-boot-display-gpu"></a>
+
+## The screen goes blank
 
 The boot display GPU is the card that shows the startup screen and the text console.
-If it is selected, `activate` hands the firmware framebuffer to NVIDIA's display modules before it removes the card.
-It refuses the card, with nothing changed, when the installed build of NVIDIA's module has no display modules.
-A failure can leave the console released:
 
-- If `activate` stops before the removal is attempted, it prints why, for example `<BDF>: its console is in use: …`, and removes nothing.
-- After the removal is attempted, `activate` never rebinds the framebuffer, because the BARs may have moved.
-  The console stays released until the next boot.
-  Do not rebind it by hand.
+With the host display off, the default, a dark monitor after activation is expected. The startup screen and the kernel messages appear as usual, and then the monitor goes dark or stays on the startup text. When activation removes the card, the monitor stays dark until the next boot. Just before it releases the screen, `activate` writes a short note there that says how to reach the host and how to turn the display on, so a screen that keeps its last image shows that note. The host keeps running:
 
-While `activate` works on the boot display GPU, the monitor can go blank. After a failure it can stay blank until the next boot.
-SSH and the journal keep working, so run `geforce-sriov status` and read the journal from another machine.
-Stopping the display manager ends the running desktop session, so save your work first. The boot unit never stops it.
-Do not rebind the console or rescan the bus by hand.
+1. Log in over SSH, or open the Proxmox VE web interface at `https://<this host's address>:8006`.
+2. Run `sudo geforce-sriov status`. Its host display lines say the same.
+3. To show the host console on that monitor again, run `sudo geforce-sriov setup --display=boot-gpu` ([With the host display on](host.md#with-the-host-display-on)).
 
-A card that does not come back follows [the one rule](#the-one-rule): cold power cycle, and do not rescan again.
+Without network access to the host, add `geforce_sriov.skip` to the kernel command line in the boot menu. That boot skips both boot units, so the monitor keeps the text console. See [Turn features off](#turn-features-off) for the steps.
+
+With the host display on, `activate` gives the console of a selected boot display GPU to NVIDIA's display modules. See [The boot display GPU](technical-reference.md#the-boot-display-gpu).
+
+While `activate` works on the boot display GPU, the monitor can go dark for a short time. If it stays dark after `activate` ends, the card lost the console:
+
+1. Log in over SSH. SSH and the journal keep working, so you can read the journal from another machine.
+2. Run `sudo geforce-sriov status` and follow its line for the display.
+3. If the monitor is still dark, power the machine fully off and on, then run `sudo geforce-sriov status` again.
+
+What to know:
+
+- If `activate` stops before it removes the card, it says why (for example, that the card's console is in use) and removes nothing. It leaves no activation lock.
+- When the boot unit stops that way, with nothing changed, or after it removed its lock because the GPU state is known (for example, a program held the GPU in every `sriov-manage` run), the display manager starts. The unit may show as failed, and the journal has the reason. The VFs do not exist, and `check` says so. Fix the reason, then run `activate`. A stop that left the activation lock or an unknown state keeps the display manager off. A successful `activate` resets the unit and starts the display manager.
+- When `activate` stopped the display manager and the unit skips its start because the activation lock is still set, `activate` says so plainly. The console stays dark until you power the machine fully off and on and run `sudo geforce-sriov activate --clear-lock`, then `sudo systemctl start` the display manager unit. `activate` does not start it past that condition, because starting a display server on cards in an unknown state is what the condition prevents.
+- `activate` fails at once, naming the card and pointing to `geforce-sriov report`, when NVIDIA's vGPU manager reports that card as not supported by vGPU. `check` shows the same line while a VF of that card is not ready. Run `sudo geforce-sriov report` and see [Compatibility reports](compatibility.md).
+- After it tries the removal, `activate` does not give the console back, because the BARs may have moved. With the host display on, the console stays with the display modules until the next boot. With it off, the monitor stays dark until the next boot. Leave the framebuffer and the PCI bus to `activate`.
+- Stopping the display manager ends the running desktop session, so save your work first. The boot unit does not stop it.
+- When the installed build has no display modules, `activate` stops and nothing changes. See the row about the boot display GPU and the missing display modules in [Display and desktop](#display-and-desktop).
+
+A card that does not come back follows [the one rule](#the-one-rule): cold power cycle, and no second rescan.
 
 ## Logs
 
-- Boot units, also printed on the console: `journalctl -b -u geforce-sriov-livepatch.service -u geforce-sriov-activate.service`
+Read these to find out why something failed:
+
+- Boot units, also printed on the console: `journalctl -b -u geforce-sriov-livepatch.service -u geforce-sriov-activate.service -u geforce-sriov-activate-finish.service`
 - Driver step of `install`, including NVIDIA's build: `/var/lib/geforce-sriov/driver-step.log`
 - Kernel module: `journalctl -k -b | grep geforce_sriov`
 - Identity hook: `journalctl -b -u nvidia-vgpud.service | grep geforce-sriov-hook`
@@ -238,53 +325,56 @@ A card that does not come back follows [the one rule](#the-one-rule): cold power
 
 ### Expected messages
 
-These messages can appear during normal operation and do not indicate a failure.
-The wording of NVIDIA's and QEMU's messages can differ on other versions.
+These messages can appear during normal operation. They do not mean a failure.
+The messages of NVIDIA and QEMU can change between versions, so the table describes them instead of quoting them.
 
-| When | Message | What it means |
+| When | What you see | What it means |
 |---|---|---|
-| `install --dry-run` before `install` | `[INFO] config: … absent` and `[WARN] livepatch module geforce_sriov for the running kernel not found …` | Nothing is installed |
-| `install` | DKMS `Sign command:`, `Signing key:` and `Public certificate (MOK):` lines | DKMS signs the module with its own key |
-| `activate` (kernel log) | `VF BAR … can't assign` | Transient during the rescan. `status` reports the final state |
-| [`activate`](installation.md#activate), creating the VFs | `sriov-manage: … echo: write error: No such device`, once per card | Printed by NVIDIA's script. `activate` judges the result from sysfs |
-| `activate`, creating the VFs (kernel log) | `pci-pf-stub <PF>: driver left SR-IOV enabled after remove` | `sriov-manage` moves the card through `pci-pf-stub` on its way to `nvidia` |
-| `activate`, creating the VFs (kernel log) | `snd_hda_intel <PF audio function>: GPU sound probed, but not operational: please add a quirk to driver_denylist` | The card's HDMI audio function is left without a driver. vGPU does not use it |
-| `activate`, creating the VFs | `/dev/nvidia0`, `/dev/nvidiactl` … appear | `sriov-manage` runs `nvidia-smi -pm 1`, which turns on persistence mode |
-| [`activate`](installation.md#activate) | `nvidia-vgpud` shows `inactive (dead)` with `status=0/SUCCESS`, and the hook lines appear twice | NVIDIA's unit is one-shot, and starting `nvidia-vgpu-mgr` runs `nvidia-vgpud` again |
-| VM start | `kvm: -device vfio-pci,host=<VF>,…: warning: vfio <VF>: Could not enable error recovery for the device` | Printed by QEMU for each VF. On Proxmox, `qm start` prints it |
-| VM start | `kvm: -device vfio-pci,host=<VF>,…: warning: VFIO dma-buf not supported in kernel: PCI BAR IOMMU mappings may fail` | Printed by QEMU for each VF. On Proxmox, `qm start` prints it |
-| A guest driver loads | `nvidia-vgpu-mgr` journal: a few `error: vmiop_log: …` lines ending in `Failed to set guest license state in host` | Logged by NVIDIA's manager. Licensing is outside this project |
+| `install --dry-run` before `install` | An informational line that the config file is absent, and a warning that the livepatch module `geforce_sriov` for the running kernel was not found | Nothing is installed |
+| `install` | DKMS prints its signing details: the sign command, the signing key and the public certificate (MOK) | DKMS signs the module with its own key |
+| `activate` (kernel log) | The kernel reports that it cannot assign a VF BAR | Transient during the rescan. `status` reports the final state |
+| [`activate`](technical-reference.md#activate), creating the VFs | A write error that says no such device, from an `echo` in `sriov-manage` (`line 148`), once per card | Printed by NVIDIA's script when it offers the card's HDMI audio function to `nvidia`, which refuses it. `activate` judges the result from sysfs and then binds the audio function to `snd_hda_intel` again (`audio function bound to snd_hda_intel again`) |
+| `activate`, creating the VFs (kernel log) | `pci-pf-stub` reports for the PF that the driver left SR-IOV enabled after remove | `sriov-manage` moves the card through `pci-pf-stub` on its way to `nvidia` |
+| `activate`, creating the VFs (kernel log) | `snd_hda_intel` reports for the card's audio function that the GPU sound was probed but is not operational, and suggests a quirk for `driver_denylist` | Printed when `snd_hda_intel` probes the card's HDMI audio function, after the rescan and again when activation gives the function back after the enable. vGPU does not use it |
+| `activate`, creating the VFs | The device nodes `/dev/nvidia0` and `/dev/nvidiactl` appear | `sriov-manage` runs `nvidia-smi -pm 1`, which turns on persistence mode |
+| [`activate`](technical-reference.md#activate) | `nvidia-vgpud` exits successfully without staying active, and the hook logs its entries twice | NVIDIA's unit is one-shot, and starting `nvidia-vgpu-mgr` runs `nvidia-vgpud` again |
+| VM start | QEMU warns for each VF that it could not enable error recovery for the device | Printed by QEMU. On Proxmox, `qm start` prints it |
+| VM start | QEMU warns for each VF that VFIO dma-buf is not supported in the kernel, so PCI BAR IOMMU mappings may fail | Printed by QEMU. On Proxmox, `qm start` prints it |
+| A guest driver loads | The `nvidia-vgpu-mgr` journal has a few error lines from the manager's log, the last one about a failure to set the guest license state in the host | Logged by NVIDIA's manager. License each guest with your own NVIDIA license |
 
 ## Turn features off
 
-To skip both boot units for one boot, add `geforce_sriov.skip` to the kernel command line for that boot.
-In GRUB, press `e` on the entry and append it to the `linux` line.
-Neither unit runs.
-That boot has no NVIDIA driver at all, for every NVIDIA GPU, because the package keeps udev from loading it. Run `modprobe nvidia` if you need it.
+To skip both boot units for one boot:
 
-Each switch below lives in `/etc/geforce-sriov/config` and is read by the next `livepatch` and `activate` run:
+1. In GRUB, press `e` on the boot entry.
+2. Append `geforce_sriov.skip` to the `linux` line and boot.
+
+Neither unit runs on that boot, and `nvidia-vgpud` does not start.
+That boot has no NVIDIA driver at all, for every NVIDIA GPU, because the package keeps udev from loading it. `check` runs no NVIDIA tool there: it reports `NOT READY` and names the switch. Run `modprobe nvidia` if you need the driver.
+
+For longer-lasting changes, use the switches below. Most are keys in `/etc/geforce-sriov/config`, read by the next `livepatch` and `activate` run. A few rows give a command, an install option or a kernel command-line setting instead.
 
 | Symptom or wish | Change |
 |---|---|
-| VF enable or `nvidia-vgpu-mgr` start does not complete on your host | `ari=off` turns off the revealed ARI capability. Try it first |
+| VF enable or `nvidia-vgpu-mgr` start does not complete on your host | Set `ari=off` to turn off the revealed ARI capability. Try this first |
 | `pci=noari` is on the kernel command line | Nothing. The CLI notices it and loads the module with `ari=0` |
 | The kernel scans every slot below the port, with `pci=pcie_scan_all` or an x86 platform quirk | Nothing. ARI stays off automatically, and SR-IOV and the VF count are unaffected |
-| PF interrupts misbehave, or after any PF reset or AER recovery | `msix=off`. A PF reset re-hides MSI-X and silently stops its interrupts until the next cold boot |
-| Ada card misbehaves with more than 1 VF | `vfs=1` or `geforce-sriov install --vfs 1`, then power the machine off and on |
-| You want fewer VFs per card | Set `vfs=N` below the default of 4, or run `geforce-sriov install --vfs N`, then power the machine off and on. `activate` creates the configured count |
-| Stop the identity rewrite | `identity=off`. Every ioctl then passes through unchanged |
-| Undo the VF power setting | `echo auto > /sys/bus/pci/devices/<VF>/power/control`. No reboot needed. On Ada, re-attaching a VM after a stop then fails again in the guest with `RmInitAdapter failed! (0x11:0x45)` |
-| Undo the VF type | With the VM stopped: `echo 0 > /sys/bus/pci/devices/<VF>/nvidia/current_vgpu_type` |
-| Draw the host desktop on the CPU again | Run `sudo ./geforce-sriov install --no-host-desktop` from the source folder. This also sets `host_desktop=off` and removes the graphics libraries it installed, with no rebuild and no power cycle. Restart the display manager afterwards. See [Host desktop](installation.md#host-desktop) |
-| Remove NVIDIA's CUDA libraries and `nvidia-uvm` from the host | Run `sudo ./geforce-sriov install --no-host-cuda` from the source folder. It builds the module without `nvidia-uvm` and removes the CUDA library and its loader and modprobe files. `rebuild` does **not** remove them. See [Host CUDA](installation.md#host-cuda) |
-| Leave the display build out | Set `display=off` and run `sudo geforce-sriov rebuild`, or run `sudo geforce-sriov install --no-display`. This builds NVIDIA's module again, and the console of the boot display GPU is no longer handed over |
-| Get fixed Ada VM slots back | geforce-sriov has no setting for it. Run `sudo geforce-sriov uninstall`, power the machine off and on, then install the previous release, 0.3.0. With fixed slots, a host program in the slot of a stopped VM keeps that VM from starting, even when it holds only a little memory there. See [VM video memory](ada.md#vm-video-memory) |
-| Back to NVIDIA's stock files | Point `libnvidia-vgpu.so` back at `libnvidia-vgpu.so.580.159.01` and put back your stock `nvidia.ko`, then power the machine off and on. See [Reverting](driver-patch.md#reverting). The stock module refuses the Ada card on a vGPU host |
+| PF interrupts misbehave, or after any PF reset or AER recovery | Set `msix=off`. A PF reset re-hides MSI-X and silently stops its interrupts until the next cold boot |
+| You want fewer VFs per card | Run `sudo geforce-sriov setup` and choose "Change the VFs and vGPU types of one card", or set `vfs.ADDRESS=N` in the config. Then reboot the machine. `activate` creates the configured count. A lower count needs only the reboot, on every generation. A higher Blackwell count set in the config by hand also needs `sudo geforce-sriov rebuild` before the reboot; `setup` does it itself |
+| Stop the identity rewrite for a card | Run `sudo geforce-sriov setup` and leave the card out of the selection. The hook rewrites only the GPUs that `bdfs` lists, and it has no switch of its own |
+| Undo the VF power setting | Run `echo auto > /sys/bus/pci/devices/<VF>/power/control`. No reboot needed. On Ada, re-attaching a VM after a stop then fails again in the guest with the `RmInitAdapter` error `0x11:0x45` |
+| Undo the VF type | With the VM stopped, run `echo 0 > /sys/bus/pci/devices/<VF>/nvidia/current_vgpu_type` |
+| Draw the host desktop on the CPU again | Run `sudo ./geforce-sriov setup --host-desktop=off` in the source folder. It sets `host_desktop=off`, removes the graphics libraries and programs it installed and puts back the files it set aside, with no rebuild and no reboot. Then restart the display manager. See [Host desktop](host.md#host-desktop) |
+| Remove NVIDIA's CUDA libraries and `nvidia-uvm` from the host | Run `sudo ./geforce-sriov setup --host-cuda=off` in the source folder. It builds the module without `nvidia-uvm`, removes the CUDA libraries and the programs, and puts back the files it set aside. `rebuild` does **not** remove them. See [Host CUDA](host.md#host-cuda) |
+| Leave the host console out | This is the default. On a host where it is on, run `sudo geforce-sriov setup --display=off`, or set `display=off` and run `sudo geforce-sriov rebuild`. This builds NVIDIA's module again, and the console of the boot display GPU is no longer handed over |
+| Back to NVIDIA's stock files | Point `libnvidia-vgpu.so` back at `libnvidia-vgpu.so.<version>` of your host driver and put back your stock `nvidia.ko`, then reboot the machine. See [Reverting](driver-patch.md#reverting). The stock module refuses the Ada card on a vGPU host |
 
-You can record the two kernel switches at install time with `geforce-sriov install --ari=off --msix=off`, which also takes `--vfs N`.
-Module parameters are fixed when the module loads, so to change them, power the machine off and on.
+`setup` takes the two kernel switches too. Run `sudo ./geforce-sriov setup --ari=off --msix=off` in the source folder. They apply to Ampere and Ada cards, which hide ARI and MSI-X on their VFs. A Blackwell card shows both itself, so they do not change it.
+The module fixes its parameters when it loads, so reboot the machine after you change them.
 
 ### Remove geforce-sriov
+
+Run:
 
 ```sh
 sudo geforce-sriov uninstall
@@ -292,55 +382,54 @@ sudo geforce-sriov uninstall
 
 `uninstall` works in this order:
 
-1. With `--unload`, the module is unloaded first: the livepatch is disabled, its transition is awaited, then `rmmod geforce_sriov` runs.
-   Nothing is removed if any of the following conditions holds. Powering the machine off and on is the alternative:
-   - a GPU on the host has active VFs;
-   - an activation was interrupted, so the card state is unknown.
+1. With `--unload`, it first disables the VFs of the selected cards (`sriov-manage -d`, the same step `activate` uses). It then disables the livepatch, waits for its transition and runs `rmmod geforce_sriov`.
+   Nothing is removed if either of these is true:
+   - A running VM holds a VF. Stop the VM, then run `uninstall --unload` again.
+   - An activation was interrupted, so the card state is unknown. Power the machine off and on instead.
 
    Without `--unload`, the livepatch stays loaded until the next boot, which is then an ordinary boot.
-2. `geforce-sriov-livepatch.service` and `geforce-sriov-activate.service` are disabled and the DKMS
-   module removed.
-3. The driver step is undone. See [Reverting](driver-patch.md#reverting).
-   - The stock `nvidia.ko` is restored while the installed module is still the one `install` wrote.
-   - `libnvidia-vgpu.so` points back at `libnvidia-vgpu.so.580.159.01`.
-   - `/etc/modprobe.d/geforce-sriov-nvidia.conf` is removed.
+2. It disables `geforce-sriov-livepatch.service` and `geforce-sriov-activate.service` and removes the DKMS module.
+3. It undoes the driver step. See [Reverting](driver-patch.md#reverting).
+   NVIDIA's own `nvidia.ko` is restored, `libnvidia-vgpu.so` points back at `libnvidia-vgpu.so.<version>` of your host driver, and `/etc/modprobe.d/geforce-sriov-nvidia.conf` and `/etc/modprobe.d/geforce-sriov-registry.conf` are removed.
 
-   Once the stock module is back, the running kernel's backup in `/var/lib/geforce-sriov/stock/` is removed.
-   `/var/lib/geforce-sriov/build/` and `/var/lib/geforce-sriov/stock/` are also removed when empty.
-   Other kernels' backups stay.
-   Each is named with a `restore <kernel release>: cp … && depmod -a <kernel release>` line that puts NVIDIA's module back for that kernel.
+   Once the stock module is back, `uninstall` removes the running kernel's backup in `/var/lib/geforce-sriov/stock/`. It also removes `/var/lib/geforce-sriov/build/` and `/var/lib/geforce-sriov/stock/` when they are empty.
+   Other kernels' backups stay. For each one, `uninstall` prints a restore line for that kernel release. The line is a `cp … && depmod -a <kernel release>` command that puts NVIDIA's module back for that kernel.
 
-   If restoration fails, `uninstall` removes the other installed files but keeps `geforce-sriov-driver` and every backup in `/var/lib/geforce-sriov/stock/`.
-   It prints `NVIDIA's module was not restored: <reason>`, gives two ways to finish by hand, and exits 1.
+   If the restore fails, `uninstall` removes the other installed files but keeps `geforce-sriov-driver` and every backup in `/var/lib/geforce-sriov/stock/`.
+   It reports that NVIDIA's module was not restored and why, gives two ways to finish by hand, and exits 1.
 
    `uninstall` runs `geforce-sriov-driver --restore` only if the script is unchanged since install.
-   If the script changed, `uninstall` keeps it but does not run it.
-   The message tells you to check the script, or restore the installed copy with `geforce-sriov install` and run `uninstall` again.
-4. Only installed files whose SHA-256 is unchanged are deleted.
-   That list includes:
+   If the script changed, `uninstall` keeps it and does not run it.
+   The report then tells you to check the script, or to put the installed copy back with `sudo ./geforce-sriov install` in the source folder, and run `uninstall` again.
+4. It deletes installed files only when their SHA-256 is unchanged. These files are:
    - the kernel hook in `/etc/kernel/postinst.d` and `/etc/kernel/header_postinst.d`
    - the apt snippet `/etc/apt/apt.conf.d/99geforce-sriov`
    - the `kernel-install` plugin
    - the pacman hook and the hook script
-   - NVIDIA's CUDA and graphics libraries and their loader files, and the X output-class file
+   - NVIDIA's CUDA and graphics libraries and programs, and the X output-class file. Each file that `install` set aside for them is put back: a diverted file of a Debian package through `dpkg-divert --remove`, any other file from `/var/lib/geforce-sriov/backup/`
    - the other modprobe files
    - the card selection record `/var/lib/geforce-sriov/selection`
 
-   For the others, including an edited `/etc/geforce-sriov/config`, it prints `kept … (changed since install)`.
-   It also removes the driver step's log `/var/lib/geforce-sriov/driver-step.log`, the kernel hook's logs and failure reports, and `/var/lib/geforce-sriov/` itself when nothing is left in it.
-5. The activation lock `/var/lib/geforce-sriov/prepare-attempt`, if set, is kept, because an unfinished
-   activation still needs a cold power cycle. `geforce-sriov activate --clear-lock` clears it
-   afterwards, and a later `install` warns while it is set.
-6. The version stamp `/var/lib/geforce-sriov/format` goes last, and only when every step above succeeded.
-   When a step failed, the stamp stays, so run `uninstall` again after you fix the cause. A stamp that stayed does not make `install` of the same version refuse.
+   For the other files, including an edited `/etc/geforce-sriov/config`, it reports each one as kept because it changed since install.
+   It also removes the driver step's log `/var/lib/geforce-sriov/driver-step.log`, the kernel hook's logs and failure reports, the record `/var/lib/geforce-sriov/vm-seen`, and `/var/lib/geforce-sriov/` itself when nothing is left in it.
+   A previous copy of an installed file (`*.gs-prev`) never outlives an `install` run. `uninstall` removes one that a killed run left.
+
+   Two directories in `/var/lib/geforce-sriov/` stay. When `uninstall` ends, it names each with its `rm -r` command:
+   - `/var/lib/geforce-sriov/nvidia`, NVIDIA's host driver package as `install` extracted it.
+   - `/var/lib/geforce-sriov/vm-backups`, the copies of VM definitions that `vm attach` and `vm detach` saved. You can put back a VM that still names a GPU from them.
+
+   Delete both with `rm -r /var/lib/geforce-sriov/nvidia /var/lib/geforce-sriov/vm-backups` when you do not need them.
+
+   The module that `uninstall` puts back is NVIDIA's own, and it refuses GeForce cards. After the reboot, those cards have no NVIDIA driver until you install one that supports them. `modprobe nvidia` does not change that.
+5. It keeps the activation lock `/var/lib/geforce-sriov/prepare-attempt`, if set, because an unfinished activation still needs a cold power cycle. The installed command is gone after `uninstall`. After the cold power cycle, run `sudo ./geforce-sriov activate --clear-lock` from the unpacked release folder, or let the next `install` clear it.
+6. It removes the version stamp `/var/lib/geforce-sriov/format` last, and only when every step above succeeded.
+   When a step failed, the stamp stays. Fix the cause and run `uninstall` again. A stamp that stayed does not make `install` of the same version refuse.
 
 ## What not to do
 
 - Do not unload `nvidia`, `nvidia_vgpu_vfio` or `geforce_sriov` while VFs exist.
-- Do not write `sriov_numvfs` by hand. NVIDIA requires its `sriov-manage` script, and the VF count
-  must stay within the presented count.
-- Do not reset the PF with MSI-X in use, for example through `/sys/bus/pci/devices/<PF>/reset`.
-- Do not unbind the boot display's framebuffer, remove the card or rescan its bus yourself.
-  `activate` hands the console over itself, after its own checks.
-- Do not treat IOMMU groups split by an ACS override as isolation between guests. It changes the
-  kernel's grouping, not what the hardware can reach.
+- Do not write `sriov_numvfs` by hand. NVIDIA requires its `sriov-manage` script, and the VF count must stay within the presented count.
+- Do not reset the PF while MSI-X is in use, for example through `/sys/bus/pci/devices/<PF>/reset`.
+- Do not unbind the boot display's framebuffer, remove the card or rescan its bus yourself. `activate` hands the console over after its own checks.
+- Do not delete or replace NVIDIA's modules by hand while geforce-sriov is installed. Run `uninstall`, which puts NVIDIA's own modules back.
+- Do not treat IOMMU groups split by an ACS override as isolation between guests. The override changes the kernel's grouping, not what the hardware can reach.

@@ -1,16 +1,23 @@
 # Supported cards
 
-The device table in `include/gs_devices.h` lists the cards geforce-sriov acts on and how it handles each generation.
-The kernel module, CLI and identity hook all use this table. `geforce-sriov devices` prints it from the installed binary.
-This page is a readable copy.
-If it disagrees with the header, the header takes precedence.
+This page lists the supported cards and how the generations combine on one host. Use it to check your card or to plan a mixed host.
 
-- A listed ID means the tools will act on that card when it is selected.
+The device table in `include/gs_devices.h` lists the cards geforce-sriov acts on and how it handles each generation.
+The kernel module, the CLI and the identity hook all use this table. `geforce-sriov status` shows whether each GPU of this host is in it.
+This page is a readable copy. If it disagrees with the header, the header is correct.
+
+- A listed ID means the tools act on that card when you select it.
 - Every entry is one exact PCI device ID with vendor `10de`. There are no ranges.
-- A card whose ID is not listed is not presented or activated. The rebuilt `nvidia.ko`
-  still applies to it whenever it is bound to `nvidia` ([Combining generations](#combining-generations)).
-  `install --dry-run`, `install --device` and `setup` refuse it with `<BDF> (10de:<id>) is not in the device
-  table`.
+- A card whose ID is not listed is not presented or activated, and `install --dry-run`, `install --device` and `setup` refuse it as missing from the device table. The rebuilt `nvidia.ko` still applies to it whenever it is bound to `nvidia` ([Combining generations](#combining-generations)).
+
+## Contents
+
+- [Generations](#generations)
+- [Status of every row](#status-of-every-row)
+- [Combining generations](#combining-generations)
+- [Rows](#rows)
+- [Capability positions per generation](#capability-positions-per-generation)
+- [Excluded](#excluded)
 
 ## Generations
 
@@ -18,69 +25,66 @@ If it disagrees with the header, the header takes precedence.
 flowchart LR
     GPU["GPU"] --> AMPERE["Ampere"]
     GPU --> ADA["Ada"]
+    GPU --> BLACKWELL["Blackwell"]
     AMPERE --> A6000["RTX A6000"]
     ADA --> RTX6000["RTX 6000 Ada"]
+    BLACKWELL --> PRO6000["RTX PRO 6000 Blackwell Server Edition"]
 ```
 
-| Generation | Presented as | Default vGPU type | Status | Page |
-|---|---|---|---|---|
-| Ampere | RTX A6000, `10de:2230` | 525, RTXA6000-2Q | supported | [Ampere](ampere.md) |
-| Ada | RTX 6000 Ada, `10de:26b1` | 942, RTX6000-Ada-2Q | supported | [Ada](ada.md) |
+| Generation | Presented as | Status | Page |
+|---|---|---|---|
+| Ampere | RTX A6000, `10de:2230` | supported | [Ampere](ampere.md) |
+| Ada | RTX 6000 Ada, `10de:26b1` | supported | [Ada](ada.md) |
+| Blackwell | RTX PRO 6000 Blackwell Server Edition, `10de:2bb5` | supported | [Blackwell](blackwell.md) |
 
-NVIDIA's vGPU software sees each card as its generation's professional target in the *Presented as* column.
-The card keeps its board's subsystem ID. Both targets' stock `<pgpu>` entries use subsystem ID `0x0`, which matches any ID.
+NVIDIA's vGPU software sees each card as the professional card named in the *Presented as* column.
+It also sees the card with a subsystem ID that names the card's memory, so that it picks the card's own section of the vGPU type table. See [Identity per generation](technical-reference.md#identity-per-generation) for the details.
 
 ## Status of every row
 
-Every listed card is supported. Use the host and guest driver versions in the [supported software stack](installation.md#supported-software-stack).
-Other versions are **not guaranteed to work**.
-580.159.01 is the only confirmed version. `install` builds another host driver version as best effort when it finds the code it patches. `setup` asks first, and `--allow-unsupported-driver` answers yes.
-If you use the manual path with `--driver=skip`, `status`, `check` and `activate` print that the host driver is not guaranteed to work and continue.
-See [Ampere](ampere.md) and [Ada](ada.md) for hardware details.
+Every listed card is supported, the laptop rows included ([Laptop support](laptops.md)). Every R580 driver build is supported too: 580.x host drivers, with the guest drivers of the same NVIDIA vGPU software release. [Supported versions](getting-started.md#supported-versions) lists the versions this release supports.
+`install` finds each place it patches by its code. It stops with the reason, before it changes anything, when it does not find a place exactly once.
+If you use the manual path with `--skip-driver`, `activate` still refuses until the module, the plugin copy and the module option are in place.
+See [Ampere](ampere.md), [Ada](ada.md) and [Blackwell](blackwell.md) for hardware details.
 
-- `geforce-sriov devices` names the target of each generation once, then lists every row with its
-  device ID, generation, die and name.
-- The capability offsets of each row come from public raw config-space dumps of cards with that ID. The laptop and embedded rows without a dump use their generation's offsets ([Laptop support](laptops.md#ids-without-a-dump)).
-  The kernel module re-reads and validates each header on the running card and does nothing when it does not match.
+- `geforce-sriov status` lists the GPUs of this host and says when one is not in the device table. [Rows](#rows) lists every row with its
+  device ID, die, name and generation.
+- Each row carries the positions of the hidden capabilities that its card has. Laptop and embedded rows use the positions of their generation ([Laptop support](laptops.md#ampere-and-ada-laptop-gpus)).
+  The kernel module re-reads and validates each header on the running card. It does nothing if the header does not match.
 
 > [!IMPORTANT]
-> Choose vGPU types that fit your card's physical VRAM. A type, also called a profile, has a fixed memory size.
-> The target's type table is presented unchanged, so it can offer types larger than the card's memory.
-> For example, a 10–12 GB GA102 card is presented as the 48 GB RTX A6000.
-> There is no automatic VRAM check.
->
-> The combined memory of all running vGPUs must fit in physical VRAM, with room left for the host driver.
-> Four `4Q` vGPUs need 16 GB plus the host driver's share: they fit a 24 GB card and do not fit a 16 GB card ([Choosing a vGPU type](configuration.md#choosing-a-vgpu-type)).
+> Choose vGPU types that fit your card's physical VRAM. A [vGPU type](glossary.md#vgpu-type), also called a profile, has a fixed memory size, and the vGPUs you run at once must fit in the card's memory together. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) for the rule and the type list.
 
 If you have a card from this table, please submit a
-[compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml)
+[compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml),
 whether it works or not.
 
 ## Combining generations
 
-Ampere and Ada cards can share one host.
-Select up to 32 cards with one `--device` per card.
-Each uses its generation's target, and `activate` and `check` process every selected card.
+Ampere, Ada and Blackwell cards can share one host. All of them use the same host driver path.
+Select up to 32 cards, with one `--device` per card.
+Each card uses its generation's target, and `activate` and `check` process every selected card.
+Select every card you use.
 
-- One host module and one plugin serve all cards, so every revision any selected generation needs is
-  made ([Which revisions to make](driver-patch.md#which-revisions-to-make)). Loading `nvidia` binds
+Rules that apply to every combination:
+
+- One host module serves all cards, so it includes every revision that any selected generation needs ([Which revisions to make](driver-patch.md#which-revisions-to-make)). Loading `nvidia` binds
   every NVIDIA card on the host that no other driver holds, so select every card you will use.
-- The rebuilt `nvidia.ko` applies to every card bound to it, selected or not: its VF-count and scheduler revisions are not per card.
-  The VF-count revision forces 4 virtual functions on every card bound to it, whatever its row. Each virtual function (VF) serves one vGPU.
-  `vfs` accepts values from 1 to the card's ceiling: 16 on Ampere and `28b0`, 4 on other Ada cards. NVIDIA's patched driver uses at most 4 VFs per card.
+- The rebuilt `nvidia.ko` applies to every card bound to it, selected or not.
+- Its VF-count revision forces 4 virtual functions on every Turing, Ampere and Ada card bound to it, whatever its row. Each virtual function ([VF](glossary.md#vf)) serves one vGPU.
+- The default VF count is 4 on every generation, or fewer when the card's memory holds fewer vGPUs of the card's type.
+- Ampere and Ada cards present at most 4 VFs, because the GPU decodes function numbers 0 to 7 only. A global `vfs` above 4 is refused when an Ampere or Ada card is selected, and the message names ARI. A Blackwell card decodes ARI function numbers and presents up to 16 VFs.
+- Every card takes one vGPU size for all its VFs, unless you give each VF its own type with `vf_types.ADDRESS`. A card the host uses (the host display on it, or host CUDA) takes one size only ([Mixed sizes](configuration.md#mixed-sizes)).
 - The selection, `bdfs`, limits what the kernel module presents for SR-IOV. It also limits the identity hook
-  and `activate`. A card outside it is bound by NVIDIA's driver but not activated. The exception is a card outside the device table that NVIDIA's driver cannot start. See [A GPU that NVIDIA's driver cannot start](installation.md#a-gpu-that-nvidias-driver-cannot-start).
-- `status` and `install --dry-run` print one `[WARN]` when a selection mixes Ada with another generation, and nothing refuses
-  the selection itself.
-- `--type` is refused on a mixed selection with exit 3, because no single type is creatable on both
-  targets. Omit it for the per-generation defaults: 525 on Ampere and 942 on Ada.
+  and `activate`. NVIDIA's driver still binds a card outside the selection, but nothing activates it. The exception is a card outside the device table that NVIDIA's driver cannot start. See [A GPU that NVIDIA's driver cannot start](host.md#a-gpu-that-nvidias-driver-cannot-start).
+- `status` and `install --dry-run` print one note (INFO) when a selection holds two generations. Nothing refuses the selection itself.
+- `setup --type N` is refused when the selection holds two generations, because type IDs differ per generation. It is also refused with exit 3 when a selected card does not offer that type. Omit it to give each card its default type, the largest type that lets all of its VFs run at the same time ([The default type](configuration.md#the-default-type)). To choose a type for one card, use `setup --type ADDRESS=N`, which sets `type.ADDRESS`.
 - `activate` restarts NVIDIA's daemons for the whole host, so it refuses while a GPU outside `bdfs`
   has VFs.
 
-For mixed-host startup details, see [Ampere](ampere.md#with-the-other-generation) and [Ada](ada.md#with-the-other-generation).
+See [Ampere](ampere.md#with-the-other-generation), [Ada](ada.md#with-the-other-generation) and [Blackwell](blackwell.md#with-other-cards) for how startup works on a mixed host. [Performance](performance.md#the-host-and-the-vms-share-one-card) has a screenshot of a Proxmox VE host with vGPU processes.
 
-Host layouts such as switches, shared buses, IOMMU groups and BAR space are covered in
-[the technical reference](technical-reference.md#multiple-gpus-and-pci-topology).
+See [the technical reference](technical-reference.md#multiple-gpus-and-pci-topology) for host layouts such as switches, shared buses, IOMMU groups and BAR space.
 
 ## Rows
 
@@ -183,58 +187,86 @@ Host layouts such as switches, shared buses, IOMMU groups and BAR space are cove
 | `28e0` | AD107 | GeForce RTX 4060 Laptop GPU | Ada |
 | `28e1` | AD107 | GeForce RTX 4050 Laptop GPU | Ada |
 | `28e3` | AD107 | GeForce RTX 3050 A Laptop GPU | Ada |
+| `2b85` | GB202 | GeForce RTX 5090 | Blackwell |
+| `2b87` | GB202 | GeForce RTX 5090 D | Blackwell |
+| `2b8c` | GB202 | GeForce RTX 5090 D v2 | Blackwell |
+| `2bb1` | GB202GL | RTX PRO 6000 Blackwell Workstation Edition | Blackwell |
+| `2bb4` | GB202GL | RTX PRO 6000 Blackwell Max-Q Workstation Edition | Blackwell |
+| `2c02` | GB203 | GeForce RTX 5080 | Blackwell |
+| `2c05` | GB203 | GeForce RTX 5070 Ti | Blackwell |
+| `2c18` | GB203M | GeForce RTX 5090 Laptop GPU | Blackwell |
+| `2c19` | GB203M | GeForce RTX 5080 Laptop GPU | Blackwell |
+| `2c31` | GB203GL | RTX PRO 4500 Blackwell | Blackwell |
+| `2c33` | GB203GL | RTX PRO 4000 Blackwell SFF Edition | Blackwell |
+| `2c34` | GB203GL | RTX PRO 4000 Blackwell | Blackwell |
+| `2c38` | GB203GLM | RTX PRO 5000 Blackwell Generation Laptop GPU | Blackwell |
+| `2c39` | GB203GLM | RTX PRO 4000 Blackwell Generation Laptop GPU | Blackwell |
+| `2c58` | GB203M | GeForce RTX 5090 Laptop GPU | Blackwell |
+| `2c59` | GB203M | GeForce RTX 5080 Laptop GPU | Blackwell |
+| `2c77` | GB203GLM | RTX PRO 5000 Blackwell Embedded GPU | Blackwell |
+| `2c79` | GB203GLM | RTX PRO 4000 Blackwell Embedded GPU | Blackwell |
+| `2d04` | GB206 | GeForce RTX 5060 Ti | Blackwell |
+| `2d05` | GB206 | GeForce RTX 5060 | Blackwell |
+| `2d18` | GB206M | GeForce RTX 5070 Laptop GPU | Blackwell |
+| `2d19` | GB206M | GeForce RTX 5060 Laptop GPU | Blackwell |
+| `2d30` | GB206GL | RTX PRO 2000 Blackwell | Blackwell |
+| `2d39` | GB206GLM | RTX PRO 2000 Blackwell Generation Laptop GPU | Blackwell |
+| `2d58` | GB206M | GeForce RTX 5070 Laptop GPU | Blackwell |
+| `2d59` | GB206M | GeForce RTX 5060 Laptop GPU | Blackwell |
+| `2d79` | GB206GLM | RTX PRO 2000 Blackwell Embedded GPU | Blackwell |
+| `2d83` | GB207 | GeForce RTX 5050 | Blackwell |
+| `2d98` | GB207M | GeForce RTX 5050 Laptop GPU | Blackwell |
+| `2db8` | GB207GLM | RTX PRO 1000 Blackwell Generation Laptop GPU | Blackwell |
+| `2db9` | GB207GLM | RTX PRO 500 Blackwell Generation Laptop GPU | Blackwell |
+| `2dd8` | GB207M | GeForce RTX 5050 Laptop GPU | Blackwell |
+| `2df9` | GB207GLM | RTX PRO 500 Blackwell Embedded GPU | Blackwell |
+| `2f04` | GB205 | GeForce RTX 5070 | Blackwell |
+| `2f18` | GB205M | GeForce RTX 5070 Ti Laptop GPU | Blackwell |
+| `2f38` | GB205GLM | RTX PRO 3000 Blackwell Generation Laptop GPU | Blackwell |
+| `2f58` | GB205M | GeForce RTX 5070 Ti Laptop GPU | Blackwell |
 
-The desktop workstation rows are `24b0`, `2571`, `27b1`, `27b2` and `28b0`. They carry the same hidden SR-IOV block as the GeForce cards of their generation and are handled the same way.
+The Ampere and Ada desktop workstation rows are `24b0`, `2571`, `27b1`, `27b2` and `28b0`. They carry the same hidden SR-IOV block as the GeForce cards of their generation and are handled the same way.
 The laptop and embedded rows, including workstation parts, take the same path with added power guards. See [Laptop support](laptops.md).
-See [Ada](ada.md) for the Ada rows.
+See [Ada](ada.md) for the Ada rows and [Blackwell](blackwell.md) for the Blackwell rows.
+The Blackwell rows that name a laptop, mobile or embedded part take the laptop path with its power guards. If a card from any Blackwell row shows no SR-IOV capability, the tools refuse it when you select it.
 
 ## Capability positions per generation
 
-The kernel module exposes capabilities hidden in the card's PCI config space.
+The kernel module exposes capabilities that the card hides in its PCI config space.
 The table lists their positions and the register bit that hides MSI-X.
 
 | Generation | SR-IOV | ARI | MSI-X | MSI-X hide bit |
 |---|---|---|---|---|
 | Ampere | hidden at `0xBCC` (TotalVFs 16, first VF offset 4, stride 1) | hidden at `0xC14` | `0xC8` | `0x41C` bit 29 |
 | Ada | hidden at `0xBCC` (first VF offset 4, stride 1) | hidden at `0xC14` | `0xC8` | `0x41C` bit 29 |
+| Blackwell | in the standard capability list | in the standard capability list | in the standard capability list | none |
 
 TotalVFs is 1 on most Ada cards and 16 on the RTX 2000 / 2000E Ada Generation (`28b0`).
-On Ada, the host module's VF-count revision makes NVIDIA's driver report 4.
+On Ada, the VF-count revision of the host module makes NVIDIA's driver report 4.
+
+A Blackwell card shows its own TotalVFs in the standard capability list. The livepatch module `geforce_sriov` raises it for the kernel when the card can present more VFs ([More than one VF per card](blackwell.md#more-than-one-vf-per-card)).
 
 The VF count is a standard SR-IOV setting.
-Set it with `install --vfs N` or `vfs=N` in the config, from 1 up to the card's ceiling.
+Set it with `sudo geforce-sriov setup` or with `vfs.ADDRESS=N` in the config: 1 to 4 on Ampere and Ada, 1 to 16 on Blackwell. The default is 4, or fewer when the card's memory holds fewer vGPUs of the card's type.
 If the card has no enabled VFs, `activate` enables every presented VF.
 
-- More than 4 VFs per card is not available, so `vfs` defaults to 4.
-  ARI is enabled in software: the module presents the card's ARI capability and turns on ARI forwarding in the bridge above it. Above 4 VFs the module refuses to load when the card's VF layout check fails.
-- The ceiling is the card's hardware default, except on an Ada card that reports 1: its ceiling is 4,
-  set by the host module's VF-count revision. `status` and `install --dry-run` then report "hardware default 1,
-  geforce-sriov presents 4".
+- ARI and MSI-X are on by default (`setup --ari=on|off`, `--msix=on|off`). The switches apply to Ampere and Ada cards, which hide ARI and MSI-X on their VFs. A Blackwell card shows both itself, so they do not change it.
+- On Ampere and Ada, ARI is enabled in software: the module presents the card's ARI capability and turns on ARI forwarding in the bridge above it. The card does not answer functions above 7.
+- A Blackwell card decodes ARI function numbers behind a port that forwards ARI. The livepatch module raises its VF count when it loads, so a new Blackwell count needs a reboot. A higher count set in the config file by hand also needs `sudo geforce-sriov rebuild` before the reboot; `setup` does it itself.
+- On an Ada card that reports 1, `status` and `install --dry-run` report the hardware default of 1 and the count that geforce-sriov presents, 4 by default.
 
 The module also checks each card's reported first VF offset and stride.
-It refuses to load, or the kernel sets up no SR-IOV on that card, when:
+The module refuses to load, or the kernel sets up no SR-IOV on that card, when:
 
 - a VF would land on the card's own function, or two VFs would share a function
 - a VF would land beyond function 7 or on a function another device already uses
 - the card's NumVFs register does not read back the value the kernel wrote during setup
 
-## NVIDIA driver flavour
-
-NVIDIA's vGPU host package can install its kernel module in two flavours, proprietary and open.
-geforce-sriov's driver patch and install path support only the proprietary flavour.
-
-- Ampere: uses the proprietary flavour. The open flavour always starts the GSP firmware. On Ampere that fails at GPU start (`RmInitAdapter failed! (0x62:0x56:…)`).
-- Ada: uses the proprietary 580.159.01 module with GSP off. The open flavour is not supported
-  ([Ada](ada.md#host-stack)).
-
-This follows from NVIDIA's driver source and from the Ampere and Ada host stacks
-([Ampere](ampere.md#host-stack), [Ada](ada.md#host-stack)). NVIDIA's host
-documentation does not state it.
-
 ## Excluded
 
-- Turing: NVIDIA does not support SR-IOV on Turing
-  ([NVIDIA's list of supported platforms](https://docs.nvidia.com/vgpu/20.0/grid-vgpu-release-notes-red-hat-el-kvm/validated-platforms.html)).
+- Turing and earlier: NVIDIA does not support SR-IOV on Turing or earlier generations
+  ([NVIDIA's list of supported platforms](https://docs.nvidia.com/vgpu/19.0/grid-vgpu-release-notes-red-hat-el-kvm/validated-platforms.html)).
+  For these cards, use [polloloco/vgpu-proxmox](https://gitlab.com/polloloco/vgpu-proxmox).
 - Other professional cards: they have NVIDIA's own vGPU support and are not in the device table, so
   no component presents or activates them. The rebuilt `nvidia.ko` still applies to them
   when they are bound to `nvidia`.

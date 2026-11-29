@@ -49,9 +49,9 @@ int gs_udev_settle(const struct gs_host *h)
 	printf("udevadm settle --timeout=" GS_UDEV_SETTLE_S "\n");
 	r = gs_host_run(h, settle, GS_UDEV_SETTLE_MS);
 	if (r == -ENOENT)
-		printf("udevadm was not found, so udev's queue was not waited for; a driver_override rule of yours may not have applied yet\n");
+		printf("udevadm was not found, so udev's queue was not waited for; a driver_override rule of yours can still be pending\n");
 	else if (r)
-		printf("udev has not finished its queue after " GS_UDEV_SETTLE_S " s; a driver_override rule of yours may not have applied yet\n");
+		printf("udev has not finished its queue after " GS_UDEV_SETTLE_S " s; a driver_override rule of yours can still be pending\n");
 	return r;
 }
 
@@ -201,6 +201,9 @@ void gs_dev_nodes_list(const struct gs_dev_nodes *n, char *buf, size_t len)
 		off += (size_t)snprintf(buf + off, len - off, "%s%s", i ? ", " : "", n->missing[i]);
 }
 
+/* The most options any caller of gs_module_load gives: the three of nvidia_drm (src/activate.c). */
+#define MODULE_LOAD_OPTS_MAX 3u
+
 /*
  * modprobe name [opts...] with a deadline. A load stuck in the kernel is uncertain device state:
  * the caller reports exit 5 and keeps the guard. force adds --ignore-install: the display load
@@ -209,15 +212,21 @@ void gs_dev_nodes_list(const struct gs_dev_nodes *n, char *buf, size_t len)
 int gs_module_load(const struct gs_host *h, int force, const char *name, const char *const *opts, unsigned int nopts,
 		   char *why, size_t len)
 {
-	const char *argv[5 + GS_CFG_MAX_BDFS];
+	/* modprobe, --ignore-install, the name, the options, NULL. */
+	const char *argv[3 + MODULE_LOAD_OPTS_MAX + 1];
 	unsigned int n = 0;
 	int r;
+
+	if (nopts > MODULE_LOAD_OPTS_MAX) {
+		snprintf(why, len, "modprobe %s: %u options are more than the command line has room for", name, nopts);
+		return -1;
+	}
 
 	argv[n++] = "modprobe";
 	if (force)
 		argv[n++] = "--ignore-install";
 	argv[n++] = name;
-	for (unsigned int i = 0; i < nopts && n < sizeof(argv) / sizeof(argv[0]) - 1; i++)
+	for (unsigned int i = 0; i < nopts; i++)
 		argv[n++] = opts[i];
 	argv[n] = NULL;
 	printf("modprobe %s%s", force ? "--ignore-install " : "", name);
@@ -249,10 +258,53 @@ int gs_module_load(const struct gs_host *h, int force, const char *name, const c
 	return 0;
 }
 
+/* 1 when any NVIDIA PF on the host has VFs enabled (named in which); 0 none; -1 unreadable. */
+int gs_any_vfs(const struct gs_host *h, char *which, size_t len)
+{
+	char p[GS_PATH_MAX], nv[32];
+	struct dirent *de;
+	unsigned int vendor;
+	DIR *d;
+
+	if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices", h->sys) || !(d = opendir(p)))
+		return snprintf(which, len, "%s/bus/pci/devices is unreadable", h->sys), -1;
+	while ((de = readdir(d))) {
+		if (de->d_name[0] == '.')
+			continue;
+		if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices/%s/physfn", h->sys, de->d_name) || gs_exists(p))
+			continue; /* a VF itself */
+		if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices/%s/vendor", h->sys, de->d_name) || gs_read_hex(p, &vendor) ||
+		    vendor != 0x10de)
+			continue;
+		if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices/%s/sriov_numvfs", h->sys, de->d_name) ||
+		    gs_read_attr(p, nv, sizeof(nv)))
+			continue;
+		if (nv[0] && strcmp(nv, "0") != 0) {
+			snprintf(which, len, "%s has sriov_numvfs=%s", de->d_name, nv);
+			closedir(d);
+			return 1;
+		}
+	}
+	closedir(d);
+	return 0;
+}
+
+/* 1 with why when name is nvidia_vgpu_vfio or nvidia and a VF exists (sriov_numvfs read now): the kernel oopses in nvidia-vgpu-vfio's remove then (measured with 4 VFs). */
+int gs_unload_blocked_by_vfs(const struct gs_host *h, const char *name, char *why, size_t len)
+{
+	char vfs[160];
+
+	if ((strcmp(name, "nvidia_vgpu_vfio") && strcmp(name, "nvidia")) || !gs_any_vfs(h, vfs, sizeof(vfs)))
+		return 0;
+	snprintf(why, len, "%s is not unloaded while a GPU has VFs (%s): removing it then crashes the kernel. Disable the VFs first", name, vfs);
+	return 1;
+}
+
 /*
  * Unload one module with `rmmod name`, bounded, never forced; 0 or -1 with why. rmmod removes
  * exactly the module it is given. `modprobe -r` also removes the modules it depends on once they
  * are unused, so unloading nvidia_drm could take nvidia with it and unbind every GPU.
+ * nvidia_vgpu_vfio and nvidia are never removed while a VF exists (gs_unload_blocked_by_vfs).
  */
 int gs_module_unload(const struct gs_host *h, const char *name, char *why, size_t len)
 {
@@ -261,6 +313,8 @@ int gs_module_unload(const struct gs_host *h, const char *name, char *why, size_
 
 	if (!gs_module_loaded(h, name))
 		return 0;
+	if (gs_unload_blocked_by_vfs(h, name, why, len))
+		return -1;
 	printf("rmmod %s\n", name);
 	r = gs_host_run(h, argv, GS_MODULE_DEADLINE_MS);
 	if (r == -ETIMEDOUT) {

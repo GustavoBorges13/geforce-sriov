@@ -24,7 +24,7 @@ contains() { case $1 in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 
 run() {
 	rc=0
-	env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$driver" --root "$tmp/root" --kernel fixture "$@" \
+	/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin sh "$driver" --root "$tmp/root" --kernel fixture "$@" \
 		>"$tmp/out" 2>&1 || rc=$?
 	out=$(cat "$tmp/out")
 }
@@ -43,9 +43,12 @@ run --dry-run --display --companion-file a --nvkms-source b
 check "dry run of a display request succeeds" test "$rc" -eq 0
 check "dry run prints the feature flags" contains "$out" 'features: display=1 host_cuda=0'
 check "dry run prints the inputs" contains "$out" 'inputs: driver_file=none companion_file=a'
-check "dry run prints the classification" contains "$out" 'version classification:'
+check "dry run finds every patch by its code window, not by a digest" contains "$out" 'every byte patch is found by its code window'
+check "dry run names no classification" test "${out#*classification}" = "$out"
 check "dry run lists the patch plan" contains "$out" '+ geforce-sriov-patch apply'
-check "dry run lists the idx 39 step" contains "$out" 'display apply'
+check "dry run lists the gpu-allow step" contains "$out" 'apply driver-patches/gpu-allow.patch'
+check "dry run lists the client-accept step" contains "$out" 'apply driver-patches/client-accept.patch'
+check "dry run lists no idx 39 step" test "${out#*display apply}" = "$out"
 check "dry run leaves the root untouched" test -z "$(find "$tmp/root" -mindepth 1 -print -quit)"
 run --restore --dry-run
 check "restore dry run succeeds without an installation" test "$rc" -eq 0

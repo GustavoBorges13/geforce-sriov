@@ -1,0 +1,26 @@
+=== 46-setup-change start (boot BOOT, kernel KERNEL, Ada=0000:03:00.0 Ampere=0000:04:00.0, dry=1, evidence DRYDIR/46-setup-change-BOOT)
+CHECK this boot differs from the boot that asked for the power cycle :: [ "$(cat $E2E/LAST-REQUEST-BOOT 2>/dev/null)" != "$(bootid)" ]
+CHECK no VM running :: vms_stopped
++ snap before
++ expect -c 
+		set timeout 600
+		proc a {t} { expect { -- $t {} timeout { puts "\nEXPECT TIMEOUT waiting for: $t"; exit 99 } eof { puts "\nEXPECT EOF waiting for: $t"; exit 98 } } }
+		proc s {t} { send -- "$t\r" }
+		spawn /root/gs-work/rel050/geforce-sriov-0.5.0/geforce-sriov setup 
+		a "2) Change settings"; s "2"
+		a "GPU 0000:04:00.0"; a "How many VFs should it present?"; s "3"
+		a "Which vGPU type should each VF of this card use?"; s ""
+		a "How should VMs share the GPU's time?"; s ""
+		a "Show advanced settings?"; s ""
+		a "needs a reboot"; a "\n> "; s "1"
+		a "Create a compatibility report now?"; s ""
+		expect eof
+		catch wait r
+		exit [lindex $r 3] > DRYDIR/46-setup-change-BOOT/change-vfs.txt   (expect rc -)
+CHECK change exited 0 :: [ "$(cat $EV/change-vfs.rc)" = 0 ]
+CHECK change-vfs prints /VF count of .* to 3\): .*needs a reboot/ :: grep -Eq -- 'VF count of .* to 3\): .*needs a reboot' DRYDIR/46-setup-change-BOOT/change-vfs.txt
+CHECK the config holds the count of the card :: grep -q "^vfs.$ADA=$VFS_NEW\$" $CFG
++ snap changed
+CHECK stopcheck since TIME
+NEXT: cold power cycle (setup change: the VF count is read when the livepatch loads). Power-cycle the host completely, then run the next step.
+=== 46-setup-change: 0 failure(s)

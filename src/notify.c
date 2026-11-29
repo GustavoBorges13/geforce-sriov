@@ -3,7 +3,7 @@
  * Run-time timeout extension for geforce-sriov-activate.service: the sd_notify(3) wire protocol
  * for the one message the CLI sends, without libsystemd. A datagram "EXTEND_TIMEOUT_USEC=<usec>"
  * to the AF_UNIX socket named by $NOTIFY_SOCKET (a path, or "@name" for an abstract socket).
- * systemd honours it for any service state that has a timeout, Type=oneshot included, provided the
+ * systemd honors it for any service state that has a timeout, Type=oneshot included, provided the
  * unit has NotifyAccess=exec (or all) and the sender is the main process or a control process
  * (the ExecStartPre= step sends it too).
  */
@@ -50,8 +50,7 @@ void gs_notify_extend(unsigned int ms)
 
 unsigned int gs_activate_start_timeout_s(unsigned int ncards, unsigned int nvfs)
 {
-	unsigned long long ms = GS_ACTIVATE_BASE_MS + (unsigned long long)ncards *
-				(GS_ACTIVATE_CARD_MS + (unsigned long long)nvfs * GS_ACTIVATE_VF_MS);
+	unsigned long long ms = GS_ACTIVATE_BASE_MS + (unsigned long long)ncards * (GS_ACTIVATE_CARD_MS + (unsigned long long)nvfs * GS_ACTIVATE_VF_MS);
 	unsigned int s;
 
 	ms += ms / 10;

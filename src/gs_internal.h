@@ -14,13 +14,6 @@
 static const char *const gs_unit_dirs[] = { "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
 					 "/usr/lib/systemd/system", "/lib/systemd/system" };
 
-/*
- * The earlier Ada-only (H5) plugin copy of 580.159.01: refused, the patched plugin copy replaces it.
- * It is a file an earlier release of this package made, not a revision of any confirmed chain, so
- * it is not a field of the version table. The other plugin digests are in the rows of that table.
- */
-#define ADA_PLUGIN_H5_SHA "097f571588f3a232265103b73e38ba111ddb44ef329ac720562cff71e6170d37"
-
 /* What a refusal of a GPU that does not come back from a power-off suggests. */
 #define WAKE_REMEDY \
 	"Switch the laptop to its discrete GPU (dGPU or discrete mode in the firmware setup), or stop whatever powers " \
@@ -49,25 +42,49 @@ int gs_iommu_peers(const char *sysroot, const struct gs_card *c, int *with_bridg
 int gs_config_file_safe(const char *path, char *why, size_t len);
 int gs_installed_module_present(void);
 int gs_nvidia_autoload(char *where, size_t len);
-void gs_combination_line(const struct gs_build *b, char *line, size_t len);
 int gs_record_value(const char *record, const char *key, char *out, size_t len);
 int gs_activating_left(const struct gs_diag_opts *o, int live, char *p, size_t len);
+
+/* ---- from pci.c ---- */
+
+/* 1 on a Proxmox VE host (PVE::QemuServer is installed under root; "" or NULL: the real root). */
+int gs_proxmox_host(const char *root);
+/*
+ * Said next to GS_HOST_DISPLAY_NOTICE wherever the host display is turned on. Measured: a DC-12Q VM on a 16 GB Blackwell card did not
+ * start with the host desktop running, and started with it stopped.
+ */
+#define GS_HOST_DISPLAY_MEMORY "The host display also uses video memory on this GPU, so the largest vGPU types can fail to start while it runs."
+/*
+ * The warning for a selected boot display GPU (c) when mode is display=off: four lines joined by '\n', no trailing newline.
+ * proxmox (gs_proxmox_host()) adds the web interface to the way in; prog is the program word of the command it names (NULL:
+ * geforce-sriov). 1 when written to buf, 0 when there is no such warning.
+ */
+int gs_boot_display_off_text(enum gs_display_mode mode, const struct gs_card *c, int proxmox, const char *prog, char *buf, size_t len);
 
 /* ---- from install.c ---- */
 /* The longest target a link in the manifest can have; a file's digest is shorter. */
 #define GS_LINK_MAX 256
-/* The desktop set's output-class file, in the X configuration directory (src/nvlibs.c). */
-#define GS_XCONF_NAME "geforce-sriov-nvidia-drm-outputclass.conf"
 
-
-#define MAX_ENTRIES 256
+#define MAX_ENTRIES 1024
 
 #define DKMS_ID GS_DKMS_NAME "/" GS_VERSION
 
 #define UNIT_DIR GS_UNIT_DIR
 
+/*
+ * The one modprobe option file of the package's registry dwords: Rm4598628, the key a Blackwell card needs on the
+ * host, as NVIDIA's driver reads it (written while the host has a Blackwell card), and the scheduler's RmPVMRL of each
+ * selected card (src/scheduler.c, written while the config asks for equal share).
+ */
+#define GS_MODPROBE_DIR "/etc/modprobe.d"
+#define GS_REGISTRY_OPTION_NAME "geforce-sriov-registry.conf"
+#define GS_REGISTRY_OPTION_PATH GS_MODPROBE_DIR "/" GS_REGISTRY_OPTION_NAME
+#define GS_REGISTRY_ITEM "Rm4598628=0xbf5ae9c6"
+
 struct entry {
-	char type;            /* 'f' file, 'd' directory created by install, 'l' symbolic link */
+	char type;            /* 'f' file, 'd' directory created by install, 'l' symbolic link; for NVIDIA's libraries (src/nvlibs.c): 'v' a file of
+	                       * another package diverted (sha: the package), 'b' a file moved to the backup (sha: its digest, or link:<target>),
+	                       * 's' the sets a file belongs to (sha: cuda, desktop or cuda,desktop) */
 	char sha[GS_LINK_MAX]; /* of a file; "-" for a directory; the target of a link */
 	char path[GS_PATH_MAX];
 };
@@ -87,6 +104,7 @@ struct ctx {
 	const char *destdir; /* "" for live */
 	struct manifest m;
 	int written;         /* this run created a file or directory */
+	int files;           /* this run wrote or linked a file of the manifest (the state directory and the stamp are not one) */
 };
 
 static const char *const kernel_required[] = { "geforce_sriov.c", "Kbuild", "Makefile", "dkms.conf", NULL };
@@ -99,13 +117,33 @@ int gs_install_copy(struct ctx *x, const char *src, const char *target, mode_t m
 int gs_install_put(struct ctx *x, const char *target, const void *data, size_t len, mode_t mode);
 /* A symbolic link at target that names to, recorded as 'l'. One that is there and is not this package's refuses. */
 int gs_install_link(struct ctx *x, const char *target, const char *to);
+/* Adds the entry of that type and path, or updates its sha field. -ENOSPC when the manifest is full. */
+int gs_manifest_add(struct manifest *m, char type, const char *sha, const char *path);
+/* mkdir -p of dir below x->destdir, recording each directory it makes ('d'). */
+int gs_install_dirs(struct ctx *x, const char *dir);
+/* What install set aside for NVIDIA's libraries ('v' diverted, 'b' backed up) goes back where its place is free again (src/nvlibs.c). The number put back. */
+int gs_nvlibs_restore(struct manifest *m, const char *destdir, const struct gs_nvlibs_io *io);
+/* The pass uninstall removes an entry in: 0 what makes NVIDIA's EGL reachable, 1 the rest, 2 the output-class file (src/nvlibs.c). */
+int gs_nvlibs_pass(char type, const char *path);
 void gs_manifest_drop(struct manifest *m, struct entry *e);
 /* NVIDIA's libraries from the Linux driver package (src/nvlibs.c): what was written or removed; never an error of the install. */
 int gs_nvlibs_sync(struct ctx *x, const struct gs_nvset *set, const struct gs_nvdest *d, int want, const struct gs_nvlibs_io *io);
 int gs_deps_step(void);
 int gs_package_conflict(const char *file, const char *root, int accept_license);
-int gs_nvidia_files(struct ctx *x, const struct gs_install_opts *o, const struct gs_config *cfg, char *dir,
-			size_t len);
+/*
+ * A kernel GPU driver that can take an NVIDIA GPU before nvidia does, below root (live: ""): nouveau, nova_core or nova loaded
+ * (GS_GPU_DRIVER_LOADED), else nova_core or nova a loadable module of kernel release with no `blacklist` line for it in any
+ * modprobe.d directory (GS_GPU_DRIVER_UNBLOCKED; never with release ""). msg gets what was found and the fix, each further
+ * line starting with indent, without a final period. 0 when there is none.
+ */
+enum { GS_GPU_DRIVER_LOADED = 1, GS_GPU_DRIVER_UNBLOCKED };
+int gs_gpu_driver_conflict(const char *root, const char *release, const char *indent, char *msg, size_t len);
+int gs_nvidia_files(struct ctx *x, const struct gs_install_opts *o, const struct gs_config *cfg, const char *const preflight[], char *dir, size_t len);
 int gs_is_kernel_source(const char *name);
+/* A failed install before its first file: removes the version stamp when stamp_new, and the directories added to x->m since entry state_from while they are empty. */
+void gs_install_state_rollback(struct ctx *x, unsigned int state_from, int stamp_new, const char *stamp);
+/* A file install replaces keeps its previous copy at <path>GS_PREV_SUFFIX until the run can no longer roll back. */
+#define GS_PREV_SUFFIX ".gs-prev"
+void gs_install_prev_drop(struct ctx *x);
 
 #endif

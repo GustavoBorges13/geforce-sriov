@@ -1,0 +1,22 @@
+=== 46-setup-refuse start (boot BOOT, kernel KERNEL, Ada=0000:03:00.0 Ampere=0000:04:00.0, dry=1, evidence DRYDIR/46-setup-refuse-BOOT)
+CHECK geforce-sriov 0.4.x is installed (its format stamp) :: grep -q "^0\.4\." $STATE/format 2>/dev/null
+CHECK no VM running :: vms_stopped
++ snap before
+dry
++ expect -c 
+		set timeout 600
+		proc a {t} { expect { -- $t {} timeout { puts "\nEXPECT TIMEOUT waiting for: $t"; exit 99 } eof { puts "\nEXPECT EOF waiting for: $t"; exit 98 } } }
+		proc s {t} { send -- "$t\r" }
+		spawn /root/gs-work/rel050/geforce-sriov-0.5.0/geforce-sriov setup 
+		
+		expect eof
+		catch wait r
+		exit [lindex $r 3] > DRYDIR/46-setup-refuse-BOOT/refuse.txt   (expect rc -)
+CHECK setup refused (exit not 0) :: [ "$(cat $EV/refuse.rc)" != 0 ]
+CHECK refuse prints /another version of geforce-sriov than .* is installed/ :: grep -Eq -- 'another version of geforce-sriov than .* is installed' DRYDIR/46-setup-refuse-BOOT/refuse.txt
+CHECK refuse prints /sudo geforce-sriov uninstall/ :: grep -Eq -- 'sudo geforce-sriov uninstall' DRYDIR/46-setup-refuse-BOOT/refuse.txt
+CHECK refuse does not print /EXPECT (TIMEOUT|EOF)/ :: ! grep -Eq -- 'EXPECT (TIMEOUT|EOF)' DRYDIR/46-setup-refuse-BOOT/refuse.txt
+dry
+CHECK nothing changed: the earlier version's files and stamp are still there :: [ -e $STATE/installed-files ] && grep -q "^0\.4\." $STATE/format && cmp -s $EV/state-before.txt $EV/state-after.txt
+CHECK stopcheck since TIME
+=== 46-setup-refuse: 0 failure(s)

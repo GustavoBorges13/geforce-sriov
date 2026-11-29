@@ -1,0 +1,2 @@
+# The hardware smoke scripts run on the maintainer's lab hosts and are not part of the release tarball (make dist uses git archive).
+tests/hw export-ignore

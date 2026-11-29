@@ -15,7 +15,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "gs_lifecycle.h"
+#include "gs_internal.h"
+#include "gs_typetable.h"
+#include "gs_window.h"
 
 static void read_driver(const char *devdir, char *out, size_t len)
 {
@@ -129,6 +131,39 @@ static int msix_linked(const char *dir)
 	return 0;
 }
 
+/*
+ * The TotalVFs register of the PF's own SR-IOV extended capability (ID 0x10, TotalVFs the 16-bit word at offset 0x0e), walked
+ * from 0x100 as pci_find_ext_capability() does. 0 when <dir>/config cannot tell: unreadable, ending before the capability
+ * (an unprivileged read stops at 256 bytes), all-ones, or no such capability.
+ */
+static unsigned int sriov_hw_totalvfs(const char *dir)
+{
+	unsigned char cfg[4096];
+	char p[GS_PATH_MAX];
+	unsigned int pos = 0x100, guard = 0;
+	ssize_t n;
+	int fd;
+
+	if (gs_pathf(p, sizeof(p), "%s/config", dir))
+		return 0;
+	fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = pread(fd, cfg, sizeof(cfg), 0);
+	close(fd);
+	while (n > 0 && guard++ < 96 && pos >= 0x100 && pos + 4 <= (size_t)n) {
+		unsigned int hdr = (unsigned int)cfg[pos] | (unsigned int)cfg[pos + 1] << 8 | (unsigned int)cfg[pos + 2] << 16 |
+				   (unsigned int)cfg[pos + 3] << 24;
+
+		if (hdr == 0 || hdr == 0xffffffffu)
+			return 0;
+		if ((hdr & 0xffff) == 0x10)
+			return pos + 0x10 <= (size_t)n ? (unsigned int)cfg[pos + 0x0e] | (unsigned int)cfg[pos + 0x0f] << 8 : 0;
+		pos = (hdr >> 20) & 0xffc;
+	}
+	return 0;
+}
+
 /* <pf>/resource: is BAR0 (line 0), and is any VF BAR (lines 7-12) assigned? -1 stays when unknown. */
 static void read_resources(const char *dir, struct gs_card *card)
 {
@@ -148,6 +183,11 @@ static void read_resources(const char *dir, struct gs_card *card)
 			card->bar0_assigned = start || end;
 		else if (n >= 7)
 			vf |= start || end;
+		/* The card's own prefetchable BARs (lines 0-5); the upper half of a 64-bit BAR reads as zero. */
+		if (n <= 5 && (start || end) && end >= start && (flags & 0x2200ull) == 0x2200ull)
+			card->pf_prefetch += end - start + 1;
+		if (n == 5)
+			card->pf_res_ok = 1;
 		if (n == 12)
 			card->vf_bars_assigned = vf;
 	}
@@ -190,6 +230,8 @@ int gs_card_inspect(const char *sysroot, const struct gs_addr *pf, struct gs_car
 		gs_read_hex(p, &card->subdevice);
 	if (card->vendor == GS_VENDOR_NVIDIA)
 		card->entry = gs_device_lookup(card->device);
+	if (card->entry && gs_generation_host_totalvfs_patch(card->entry->generation))
+		card->hw_totalvfs = sriov_hw_totalvfs(dir);
 	if (!gs_pathf(p, sizeof(p), "%s/boot_vga", dir) && !gs_read_uint(p, &v))
 		card->boot_vga = v ? 1 : 0;
 	if (!gs_pathf(p, sizeof(p), "%s/sriov_totalvfs", dir) && !gs_read_uint(p, &v)) {
@@ -198,6 +240,10 @@ int gs_card_inspect(const char *sysroot, const struct gs_addr *pf, struct gs_car
 		if (!gs_pathf(p, sizeof(p), "%s/sriov_numvfs", dir) && !gs_read_uint(p, &v))
 			card->numvfs = v;
 	}
+	if (!gs_pathf(p, sizeof(p), "%s/sriov_offset", dir) && !gs_read_uint(p, &v))
+		card->sriov_offset = v;
+	if (!gs_pathf(p, sizeof(p), "%s/sriov_stride", dir) && !gs_read_uint(p, &v))
+		card->sriov_stride = v;
 	read_resources(dir, card);
 	card->msix_linked = msix_linked(dir);
 	if (!gs_pathf(p, sizeof(p), "%s/ari_enabled", dir) && !gs_read_uint(p, &v))
@@ -255,72 +301,63 @@ int gs_card_inspect(const char *sysroot, const struct gs_addr *pf, struct gs_car
 		if (a.slot == pf->slot) {
 			if (card->nfns < GS_MAX_BUS_FNS)
 				card->fns[card->nfns++] = fn;
-		} else if (card->nothers < GS_MAX_BUS_FNS) {
+		} else if (!fn.is_vf && card->nothers < GS_MAX_BUS_FNS) {
+			/* A VF past function 7 of an ARI bus sits in the next slot: it is the card's own, not another device on the bus. */
 			card->others[card->nothers++] = fn;
 		}
 	}
 	closedir(d);
+	gs_win_card_cap(sysroot, card, 0);
 	return 0;
 }
 
 /*
- * The console: the firmware framebuffer handoff and the display modules the build must carry for
- * it belong to the boot display GPU only, because only that card has a firmware console. display=off
- * sets none. An unknown boot_vga is not the boot display.
+ * The host console and desktop, the same on every generation: the firmware framebuffer handoff, KMS and the display modules the
+ * build must carry belong to the boot display GPU only, because only that card has a firmware console. The default, display=off,
+ * gives no card any of them, as on NVIDIA's vGPU host; display=boot-gpu gives them to the boot display GPU. A selected card that is not
+ * the boot display serves VMs only: NVIDIA's display module hangs the host GPU setup when it takes such a card (D179). An unknown
+ * boot_vga is not the boot display. Activation, status and the build decision all report from this one rule.
  */
 int gs_display_console(const struct gs_config *cfg, const struct gs_card *c)
 {
 	return cfg->display != GS_DISPLAY_OFF && c->boot_vga == 1;
 }
 
-/*
- * KMS on a selected card, by (generation, boot role). Every selected card of a listed generation has
- * KMS, the boot display GPU and any other, so a monitor on any of them shows the host console and
- * desktop. An Ada card that is not the boot display also needs a build whose record says
- * ada_placement=1 (needs_placement): with the fixed Ada VF slots its first VF could fail to start.
- * Nothing here depends on an address or on which card a host has.
- */
-struct kms_row {
-	unsigned int generation;
-	int boot;
-	int needs_placement;
-};
-
-static const struct kms_row kms_rows[] = {
-	{ GS_ADA,    1, 0 },
-	{ GS_AMPERE, 1, 0 },
-	{ GS_ADA,    0, 1 },
-	{ GS_AMPERE, 0, 0 },
-};
-
-/*
- * Whether activation puts KMS on this card: display is not off, and with display=boot only the boot
- * display GPU has it. kb is what the installed build record says (NULL: not judged). The boot display
- * keeps its KMS whatever the record says about the display modules, because activation refuses a
- * build without them. Any other card has KMS only when the record says the build carries them (an unknown
- * value counts as no): without them it serves VMs only. Activation, status and the build decision all report
- * from this one rule. A card outside the device table is judged by its boot role alone.
- */
-int gs_display_kms(const struct gs_config *cfg, const struct gs_card *c, const struct gs_kms_build *kb)
+/* A Proxmox VE host: PVE::QemuServer is installed (the test of geforce-sriov-retype.path). root: "" or NULL for the real root. */
+int gs_proxmox_host(const char *root)
 {
-	int boot = c->boot_vga == 1;
+	char p[GS_PATH_MAX];
 
-	if (cfg->display == GS_DISPLAY_OFF)
+	return !gs_pathf(p, sizeof(p), "%s/usr/share/perl5/PVE/QemuServer.pm", root ? root : "") && gs_exists(p);
+}
+
+/*
+ * The warning for a selected boot display GPU with the host display off (D147): what its monitor shows, how to reach the host,
+ * and how to turn the display on. Four lines without a trailing newline: status prints the first and the last. prog is the program
+ * word of the command in the last line (NULL: geforce-sriov). Writes them to buf and returns 1, or returns 0 when the mode or the
+ * card gives no such warning. A warning only: the setup is allowed.
+ */
+int gs_boot_display_off_text(enum gs_display_mode mode, const struct gs_card *c, int proxmox, const char *prog, char *buf, size_t len)
+{
+	if (mode != GS_DISPLAY_OFF || !c->present || c->boot_vga != 1)
 		return 0;
-	if (cfg->display == GS_DISPLAY_BOOT || !c->entry)
-		return boot;
-	for (size_t i = 0; i < sizeof(kms_rows) / sizeof(kms_rows[0]); i++) {
-		const struct kms_row *r = &kms_rows[i];
+	snprintf(buf, len,
+		 "%s shows the host's screen, and the host display is off for it (NVIDIA's default for a vGPU card).\n"
+		 "When geforce-sriov takes this GPU at startup, the monitor goes dark or stays on the startup text. The host keeps running.\n"
+		 "%s\n"
+		 "To keep the screen on this GPU: sudo %s setup --display=boot-gpu. NVIDIA does not officially support a host display on a vGPU card. "
+		 GS_HOST_DISPLAY_MEMORY,
+		 c->pf.str,
+		 proxmox ? "Reach this host over SSH or the Proxmox VE web interface (https://<this host's address>:8006)." : "Reach this host over SSH.",
+		 prog ? prog : "geforce-sriov");
+	return 1;
+}
 
-		if (r->generation != c->entry->generation || r->boot != boot)
-			continue;
-		if (r->needs_placement && kb && kb->ada_placement != 1)
-			return 0;
-		if (!boot && kb && kb->display != 1)
-			return 0;
-		return 1;
-	}
-	return boot;
+
+/* A Blackwell card's SR-IOV capability is in its standard chain: a card of such a generation that shows none cannot be used. */
+static int shows_no_sriov(const struct gs_card *c)
+{
+	return c->entry && !gs_generation_hidden_caps(c->entry->generation) && (!c->has_sriov || c->totalvfs == 0);
 }
 
 /* Checks for `install --device` and setup's listing: the PF may legitimately be bound to nvidia. */
@@ -333,6 +370,9 @@ int gs_check_selectable(const struct gs_card *c, char *reason, size_t len)
 	if (c->vendor != GS_VENDOR_NVIDIA || !c->entry)
 		return snprintf(reason, len, "%s (%04x:%04x) is not in the device table", c->pf.str,
 				c->vendor, c->device), -1;
+	if (shows_no_sriov(c))
+		return snprintf(reason, len, "%s: this card shows no SR-IOV capability. Run `sudo geforce-sriov report` for the full report.",
+				c->pf.str), -1;
 	if ((c->class_code >> 16) != 0x03)
 		return snprintf(reason, len, "%s: not a display controller", c->pf.str), -1;
 	if (c->driver[0] && strcmp(c->driver, "nvidia") != 0)
@@ -651,10 +691,8 @@ int gs_consoles_check(const char *consoles, char *why, size_t len)
 	return 0;
 }
 
-int gs_check_presented(const struct gs_card *c, const struct gs_config *cfg, char *why, size_t len)
+int gs_check_presented(const struct gs_card *c, unsigned int vfs, char *why, size_t len)
 {
-	unsigned int vfs = gs_config_vfs(cfg);
-
 	if (!c->has_sriov)
 		return snprintf(why, len, "%s presents no SR-IOV (sriov_totalvfs absent)", c->pf.str), -1;
 	if (c->totalvfs < 1 || c->totalvfs > vfs)
@@ -706,38 +744,9 @@ static int pci_vf_list(const char *sys, const struct gs_addr *pf, unsigned int n
 	return 0;
 }
 
-/*
- * The per-BAR address space a VF needs, from the device table. The table holds per-VF sizes,
- * never the aggregate the kernel already assigned (SPEC section 5, owner decision 7).
- * 1 when every implemented BAR has an entry, 0 when this card's layout is not in the table.
- */
-static int vf_bar_need(unsigned int generation, unsigned int vfs, unsigned long long *nonprefetch,
-		       unsigned long long *prefetch)
-{
-	unsigned long long np = 0, pf = 0;
-
-	for (unsigned int bar = 0; bar <= 3; bar++) {
-		struct gs_vf_bar_size s;
-
-		if (bar == 2)
-			continue; /* VF BAR2 is part of VF BAR1's 64-bit register pair */
-		if (!gs_vf_bar_size_lookup(generation, bar, &s))
-			return 0;
-		if (s.bytes > 0xffffffffull / vfs)
-			return 0;
-		if (s.prefetchable)
-			pf += s.bytes * vfs;
-		else
-			np += s.bytes * vfs;
-	}
-	*nonprefetch = np;
-	*prefetch = pf;
-	return 1;
-}
-
 /* Bridge windows from <dir>/resource lines: 0xstart 0xend 0xflags. -1 when none could be read. */
-static int bridge_windows(const char *dir, unsigned long long *io, unsigned long long *mem,
-			  unsigned long long *pref, int *have_mem, int *have_pref)
+int gs_bridge_windows(const char *dir, unsigned long long *io, unsigned long long *mem,
+		      unsigned long long *pref, int *have_mem, int *have_pref)
 {
 	char p[GS_PATH_MAX], *data, *line, *save = NULL;
 	size_t len;
@@ -777,7 +786,7 @@ static int bridge_windows(const char *dir, unsigned long long *io, unsigned long
  * The spare address space above the bridge: the parent bridge's window minus what its children
  * already decode, which bounds how far a rescan can grow this bridge. -1 when not determinable.
  */
-static int growth_room(const char *sysroot, const char *bridge_dir, int prefetch, unsigned long long *room)
+int gs_growth_room(const char *sysroot, const char *bridge_dir, int prefetch, unsigned long long *room)
 {
 	char p[GS_PATH_MAX], parent[PATH_MAX], real[GS_PATH_MAX], child[GS_PATH_MAX], *slash;
 	unsigned long long pio, pmem, ppref, used = 0;
@@ -789,7 +798,7 @@ static int growth_room(const char *sysroot, const char *bridge_dir, int prefetch
 		return -1;
 	*slash = '\0';
 	gs_copy(parent, sizeof(parent), real);
-	if (bridge_windows(parent, &pio, &pmem, &ppref, &hmem, &hpref) || (prefetch ? !hpref : !hmem))
+	if (gs_bridge_windows(parent, &pio, &pmem, &ppref, &hmem, &hpref) || (prefetch ? !hpref : !hmem))
 		return -1;
 	if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices", sysroot) || !(d = opendir(p)))
 		return -1;
@@ -804,7 +813,7 @@ static int growth_room(const char *sysroot, const char *bridge_dir, int prefetch
 		*cslash = '\0';
 		if (strcmp(creal, parent) != 0)
 			continue;
-		if (bridge_windows(child, &cio, &cmem, &cpref, &chm, &chp))
+		if (gs_bridge_windows(child, &cio, &cmem, &cpref, &chm, &chp))
 			continue;
 		window = prefetch ? &cpref : &cmem;
 		used += *window;
@@ -820,68 +829,309 @@ static int growth_room(const char *sysroot, const char *bridge_dir, int prefetch
 int gs_resource_fit_assess(const struct gs_host *h, const struct gs_card *card, unsigned int vfs,
 			   struct gs_resource_fit *fit)
 {
-	unsigned long long np = 0, pf = 0, io, mem, pref;
-	int have_table, have_mem = 0, have_pref = 0;
+	struct gs_win_read r;
+	unsigned int ceiling = card->entry ? gs_generation_vf_ceiling(card->entry->generation) : GS_VFS_MAX;
+	int certain;
 
 	memset(fit, 0, sizeof(*fit));
 	fit->vfs = vfs;
 	fit->state = GS_RESOURCE_FIT_UNKNOWN;
 	if (vfs < 1)
 		return -1;
-	have_table = card->entry && vf_bar_need(card->entry->generation, vfs, &np, &pf);
-	fit->nonprefetch_need = np;
-	fit->prefetch_need = pf;
-	if (!card->bridge_dir[0] || !card->bridge_is_pci ||
-	    bridge_windows(card->bridge_dir, &io, &mem, &pref, &have_mem, &have_pref)) {
+	gs_win_read(h->sys, card, 1, &r);
+	fit->nonprefetch_need = gs_win_extent(&r.bus, vfs, 0);
+	fit->prefetch_need = gs_win_extent(&r.bus, vfs, 1);
+	fit->prefetch_own = card->pf_res_ok ? card->pf_prefetch : 0;
+	if (!r.have.read_ok) {
 		fit->source = "the bridge windows are unreadable";
 	} else {
 		fit->source = "the bridge's current windows";
-		fit->nonprefetch_window = have_mem ? mem : 0;
-		fit->prefetch_window = have_pref ? pref : 0;
+		fit->nonprefetch_window = r.have.np;
+		fit->prefetch_window = r.have.pref;
 	}
 
-	/* Already placed by the firmware or an earlier rescan: nothing has to fit. */
-	if (card->vf_bars_assigned == 1) {
+	/* Already placed by the firmware or an earlier rescan: nothing has to fit, for as many VFs as the kernel shows. */
+	if (card->vf_bars_assigned == 1 && vfs <= card->totalvfs) {
 		fit->state = GS_RESOURCE_FIT_OK;
 		fit->source = "the VF BARs are assigned on this bus";
 		return 0;
 	}
-	if (!have_table) {
-		/* Owner decision 7: no table entry for this card, proceed with a warning that names it. */
-		fit->source = card->entry ? "no VF BAR size entry for this card's layout" :
-					    "the card is not in the device table";
+	if (r.bus.vf_unknown) {
+		/* Owner decision 7: a card whose VF BAR sizes cannot be read proceeds with a warning that says why. */
+		fit->sizes_unknown = 1;
+		fit->unknown_why = r.why;
+		fit->source = r.why ? r.why : "the VF BAR sizes are not known";
+		fit->nonprefetch_need = fit->prefetch_need = 0;
 		return 0;
 	}
-	if (!have_mem || !have_pref)
-		return 0; /* unknown, and the caller refuses a removal it cannot size */
-
-	if (np <= fit->nonprefetch_window && pf <= fit->prefetch_window) {
+	fit->fits = gs_win_max_vfs(&r.bus, &r.have, ceiling, 1, &certain);
+	fit->fits_known = 1;
+	fit->fits_certain = certain;
+	switch (gs_win_verdict(&r.bus, vfs, &r.have, 1)) {
+	case GS_WIN_NO_WINDOW:
+		break; /* unknown, and the caller refuses a removal it cannot size */
+	case GS_WIN_FITS:
 		fit->state = GS_RESOURCE_FIT_OK;
-		return 0;
-	}
-	/* The rescan grows the bridge: judge against the room above it, not only the window. */
-	{
-		unsigned long long npgap = np > fit->nonprefetch_window ? np - fit->nonprefetch_window : 0;
-		unsigned long long pfgap = pf > fit->prefetch_window ? pf - fit->prefetch_window : 0;
-		unsigned long long room;
-
-		if (growth_room(h->sys, card->bridge_dir, pfgap ? 1 : 0, &room)) {
-			/* A root port sits directly under the host bridge, which exposes no window: the
-			 * space the kernel can reclaim is not computable here. Leave the fit UNKNOWN (a
-			 * warning, not a refusal) and let activation judge the rescan's result, which it
-			 * already does by requiring the VF BARs to be assigned before it enables a VF. */
-			fit->state = GS_RESOURCE_FIT_UNKNOWN;
-			fit->room_unknown = 1;
-			fit->source = "the room above the bridge is not determinable (root port); the rescan decides";
-		} else if (npgap <= room && pfgap <= room) {
-			fit->state = GS_RESOURCE_FIT_OK;
-			fit->source = "the bridge grows on rescan; the room above it suffices";
-		} else {
-			fit->state = GS_RESOURCE_FIT_INSUFFICIENT;
-			fit->source = "the need exceeds the bridge windows and the room above them";
-		}
+		break;
+	case GS_WIN_GROWS:
+		fit->state = GS_RESOURCE_FIT_OK;
+		fit->source = "the bridge grows on rescan; the room above it suffices";
+		break;
+	case GS_WIN_GROW_UNKNOWN:
+		/* A root port sits directly under the host bridge, which exposes no window: the space the kernel can reclaim is not
+		 * computable here. The fit stays UNKNOWN (a warning, not a refusal) and activation judges the rescan's result, which
+		 * it already does by requiring the VF BARs to be assigned before it enables a VF. */
+		fit->state = GS_RESOURCE_FIT_UNKNOWN;
+		fit->room_unknown = 1;
+		fit->source = "the room above the bridge is not determinable (root port); the rescan decides";
+		break;
+	case GS_WIN_SHORT:
+		fit->state = GS_RESOURCE_FIT_INSUFFICIENT;
+		fit->source = "the need exceeds the bridge windows and the room above them";
+		break;
 	}
 	return 0;
+}
+
+int gs_window_rescan_grows(const struct gs_card *card, const struct gs_resource_fit *fit)
+{
+	return card->present && card->entry && fit->state == GS_RESOURCE_FIT_UNKNOWN && fit->room_unknown && card->bridge_is_pci &&
+	       card->rescan_present && card->nothers == 0;
+}
+
+unsigned int gs_card_slot_mask(const struct gs_card *c)
+{
+	unsigned int mask = 1u << c->pf.func;
+
+	for (unsigned int i = 0; i < c->nfns; i++)
+		if (!c->fns[i].is_vf && c->fns[i].bdf.func < GS_SLOT_FNS)
+			mask |= 1u << c->fns[i].bdf.func;
+	return mask;
+}
+
+unsigned int gs_card_geom_fns(const struct gs_card *c)
+{
+	/* ARI numbers functions 0-255 on the bus of a PF at function 0 of slot 0; the card shows it by its own ari_enabled or a port that forwards ARI (it came up by itself on the measured host). */
+	if (c->entry && gs_generation_ari_decoding(c->entry->generation) && c->pf.slot == 0 && c->pf.func == 0 &&
+	    (c->ari_enabled == 1 || c->bridge_ari_fwd_supported == 1))
+		return GS_ARI_FNS;
+	return GS_SLOT_FNS;
+}
+
+unsigned int gs_card_geom_mask(const struct gs_card *c)
+{
+	unsigned int fns = gs_card_geom_fns(c);
+
+	if (fns == GS_SLOT_FNS)
+		return gs_card_slot_mask(c);
+	/* Under ARI the function number is slot * 8 + function of the same bus: every function of the bus counts, the PF's own VFs not. */
+	{
+		unsigned int mask = 1u << (c->pf.slot * 8 + c->pf.func);
+
+		for (unsigned int i = 0; i < c->nfns; i++)
+			if (!c->fns[i].is_vf && c->fns[i].bdf.slot * 8 + c->fns[i].bdf.func < fns)
+				mask |= 1u << (c->fns[i].bdf.slot * 8 + c->fns[i].bdf.func);
+		for (unsigned int i = 0; i < c->nothers; i++)
+			if (!c->others[i].is_vf && c->others[i].bdf.slot * 8 + c->others[i].bdf.func < fns)
+				mask |= 1u << (c->others[i].bdf.slot * 8 + c->others[i].bdf.func);
+		return mask;
+	}
+}
+
+enum gs_vf_geometry gs_card_vf_geometry(const struct gs_card *c, unsigned int n)
+{
+	return gs_vf_geometry_check_fns(n, c->sriov_offset, c->sriov_stride, gs_card_geom_mask(c), gs_card_geom_fns(c));
+}
+
+/* ---- the root port above a card (read-only) -------------------------------- */
+
+static int rp_prefix(const char *path, const char *dir)
+{
+	size_t n = strlen(dir);
+
+	return strncmp(path, dir, n) == 0 && path[n] == '/';
+}
+
+/* The function of a path component named like a PCI address; -1 when it is not one. */
+static int rp_addr(const char *name, struct gs_addr *a)
+{
+	return gs_addr_parse(name, a) ? -1 : 0;
+}
+
+int gs_root_port_guard(const char *sysroot, const struct gs_card *card, struct gs_rp_guard *g)
+{
+	char p[GS_PATH_MAX], devroot[PATH_MAX], pfreal[PATH_MAX], portreal[PATH_MAX], tail[PATH_MAX];
+	char *comp[8], *save = NULL, *tok;
+	struct gs_fn port, other, vf, drv;
+	unsigned int n = 0;
+	int have_other = 0, have_vf = 0, have_drv = 0;
+	struct dirent *de;
+	DIR *d;
+
+	memset(g, 0, sizeof(*g));
+	g->verdict = GS_RP_UNKNOWN;
+	memset(&other, 0, sizeof(other));
+	memset(&vf, 0, sizeof(vf));
+	memset(&drv, 0, sizeof(drv));
+	if (!card->present)
+		return 0;
+	/* The resolved path of the PF below <sysroot>/devices: host bridge, root port, then the card (a longer path has a bridge between). */
+	if (gs_pathf(p, sizeof(p), "%s/devices", sysroot) || !realpath(p, devroot) ||
+	    gs_pathf(p, sizeof(p), "%s/bus/pci/devices/%s", sysroot, card->pf.str) || !realpath(p, pfreal) || !rp_prefix(pfreal, devroot))
+		return 0;
+	gs_copy(tail, sizeof(tail), pfreal + strlen(devroot) + 1);
+	for (tok = strtok_r(tail, "/", &save); tok && n < 8; tok = strtok_r(NULL, "/", &save))
+		comp[n++] = tok;
+	if (n < 2 || strncmp(comp[0], "pci", 3) != 0)
+		return 0;
+	if (n == 2) {
+		g->verdict = GS_RP_NO_PORT;
+		return 0;
+	}
+	if (rp_addr(comp[1], &g->port))
+		return 0;
+	if (n > 3) {
+		g->verdict = GS_RP_NESTED;
+		return 0;
+	}
+	if (gs_pathf(portreal, sizeof(portreal), "%s/%s/%s", devroot, comp[0], comp[1]))
+		return 0;
+	read_fn(sysroot, &g->port, &port);
+	if ((port.class_code >> 8) != 0x0604) {
+		g->verdict = GS_RP_NOT_BRIDGE;
+		g->cause = port;
+		return 0;
+	}
+	if (port.driver[0] && strcmp(port.driver, "pcieport") != 0) {
+		g->verdict = GS_RP_PORT_DRIVER;
+		g->cause = port;
+		return 0;
+	}
+	if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices", sysroot) || !(d = opendir(p)))
+		return 0;
+	while ((de = readdir(d))) {
+		char dir[GS_PATH_MAX], real[PATH_MAX];
+		struct gs_addr a;
+		struct gs_fn fn;
+		int is_pf;
+
+		if (de->d_name[0] == '.' || rp_addr(de->d_name, &a) || gs_pathf(dir, sizeof(dir), "%s/bus/pci/devices/%s", sysroot, de->d_name) ||
+		    !realpath(dir, real) || !rp_prefix(real, portreal))
+			continue;
+		read_fn(sysroot, &a, &fn);
+		is_pf = strcmp(a.str, card->pf.str) == 0;
+		if (fn.is_vf) {
+			if (!have_vf || strcmp(a.str, vf.bdf.str) < 0)
+				vf = fn;
+			have_vf = 1;
+		} else if (a.domain == card->pf.domain && a.bus == card->pf.bus && a.slot == card->pf.slot) {
+			int expected = !fn.driver[0] || strcmp(fn.driver, "nvidia") == 0 || (!is_pf && strcmp(fn.driver, "snd_hda_intel") == 0);
+
+			if (!expected && (!have_drv || strcmp(a.str, drv.bdf.str) < 0)) {
+				drv = fn;
+				have_drv = 1;
+			}
+			if (g->nown < sizeof(g->own) / sizeof(g->own[0]))
+				g->own[g->nown] = a;
+			g->nown++;
+		} else if (!have_other || strcmp(a.str, other.bdf.str) < 0) {
+			other = fn;
+			have_other = 1;
+		}
+	}
+	closedir(d);
+	/* Every function of the card is listed in address order, whatever the order of the directory. */
+	for (unsigned int i = 0; i < g->nown && i < sizeof(g->own) / sizeof(g->own[0]); i++)
+		for (unsigned int j = i + 1; j < g->nown && j < sizeof(g->own) / sizeof(g->own[0]); j++)
+			if (strcmp(g->own[j].str, g->own[i].str) < 0) {
+				struct gs_addr t = g->own[i];
+
+				g->own[i] = g->own[j];
+				g->own[j] = t;
+			}
+	if (!g->nown)
+		return 0; /* the PF itself is not below the port that its path names: the tree cannot be trusted */
+	if (have_other) {
+		g->verdict = GS_RP_OTHER;
+		g->cause = other;
+	} else if (have_vf) {
+		g->verdict = GS_RP_VFS;
+		g->cause = vf;
+	} else if (have_drv) {
+		g->verdict = GS_RP_DRIVER;
+		g->cause = drv;
+	} else {
+		g->verdict = GS_RP_ALONE;
+	}
+	return g->verdict == GS_RP_ALONE;
+}
+
+size_t gs_root_port_text(const struct gs_rp_guard *g, char *buf, size_t len)
+{
+	char reason[256] = "", fns[96] = "";
+	int n;
+
+	switch (g->verdict) {
+	case GS_RP_ALONE:
+		for (unsigned int i = 0; i < g->nown && i < sizeof(g->own) / sizeof(g->own[0]); i++) {
+			size_t at = strlen(fns);
+
+			snprintf(fns + at, sizeof(fns) - at, "%s%s", i ? ", " : "", g->own[i].str);
+		}
+		n = snprintf(buf, len,
+			     BAR_REMEDY ". geforce-sriov does not remove a root port: only this card's own functions (%s) sit below its root port %s. "
+			     "Run `sudo geforce-sriov report` for the full report",
+			     fns, g->port.str);
+		return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
+	case GS_RP_UNKNOWN:
+		snprintf(reason, sizeof(reason), "the topology above the card cannot be read");
+		break;
+	case GS_RP_NO_PORT:
+		snprintf(reason, sizeof(reason), "the card sits on a root bus without a bridge above it");
+		break;
+	case GS_RP_NESTED:
+		snprintf(reason, sizeof(reason), "a bridge or switch port sits between the card and its root port %s", g->port.str);
+		break;
+	case GS_RP_NOT_BRIDGE:
+		snprintf(reason, sizeof(reason), "the device above the card, %s (%04x:%04x), is not a PCI bridge", g->port.str, g->cause.vendor,
+			 g->cause.device);
+		break;
+	case GS_RP_PORT_DRIVER:
+		snprintf(reason, sizeof(reason), "root port %s is bound to %s", g->port.str, g->cause.driver);
+		break;
+	case GS_RP_VFS:
+		snprintf(reason, sizeof(reason), "the card's virtual function %s exists", g->cause.bdf.str);
+		break;
+	case GS_RP_OTHER:
+		snprintf(reason, sizeof(reason), "root port %s also carries %s (%04x:%04x), which a removal would take away", g->port.str,
+			 g->cause.bdf.str, g->cause.vendor, g->cause.device);
+		break;
+	case GS_RP_DRIVER:
+		snprintf(reason, sizeof(reason), "%s is bound to %s, not to a driver a removal expects", g->cause.bdf.str, g->cause.driver);
+		break;
+	}
+	n = snprintf(buf, len,
+		     BAR_REMEDY ". geforce-sriov does not remove a root port: %s. Run `sudo geforce-sriov report` for the full report",
+		     reason);
+	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
+}
+
+/* ---- the driver of a VF ----------------------------------------------------- */
+
+size_t gs_vf_driver_fix(const char *vf, const char *driver, char *buf, size_t len)
+{
+	int n;
+
+	buf[0] = '\0';
+	/* A VF with no driver is not a VF that another driver took: the VF line says it, and no cause is guessed. */
+	if (!driver || !driver[0] || strcmp(driver, "nvidia") == 0)
+		return 0;
+	n = snprintf(buf, len,
+		     "%s is bound to %s, so NVIDIA's driver cannot serve it, and only a power cycle brings it back. "
+		     "If a VM's configuration or a tool gave it away, stop the VM, correct that, power the machine off and on, then run `sudo geforce-sriov activate`. "
+		     "Give a VM a VF with `sudo geforce-sriov vm attach <vm>`; `geforce-sriov vm attach --print` shows the lines for your VM manager",
+		     vf, driver);
+	return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
 }
 
 /* ---- daemon admission (read-only) ---------------------------------------- */
@@ -937,6 +1187,11 @@ int gs_daemon_ready(const struct gs_host *h, const struct gs_config *cfg, const 
 	}
 	if (gs_selection_verify(h, cfg, NULL))
 		return GS_EXIT_REFUSED;
+	/* A type table the last activation could not generate: nvidia-vgpud would read NVIDIA's counts instead, which nothing sizes VMs for. */
+	if (gs_type_table_refused(h->state_dir, why, sizeof(why))) {
+		fprintf(stderr, "geforce-sriov: not ready: the vGPU type table could not be generated: %s\n", why);
+		return GS_EXIT_REFUSED;
+	}
 	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
 		struct gs_addr vf[GS_VFS_MAX];
 		struct gs_card c;
@@ -949,7 +1204,7 @@ int gs_daemon_ready(const struct gs_host *h, const struct gs_config *cfg, const 
 			continue;
 		}
 		why[0] = '\0';
-		if (gs_check_presented(&c, cfg, why, sizeof(why))) {
+		if (gs_check_presented(&c, gs_config_vfs_for(cfg, c.pf.str), why, sizeof(why))) {
 			fprintf(stderr, "geforce-sriov: not ready: %s\n", why);
 			bad++;
 			continue;

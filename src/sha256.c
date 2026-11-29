@@ -12,12 +12,7 @@
 
 #include "gs_lifecycle.h"
 
-struct sha256 {
-	uint32_t h[8];
-	uint64_t len;
-	unsigned char buf[64];
-	size_t fill;
-};
+#define sha256 gs_sha256
 
 static const uint32_t k[64] = {
 	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -125,6 +120,21 @@ void gs_sha256_buf(const void *data, size_t len, char hex[65])
 	init(&s);
 	update(&s, data, len);
 	final(&s, hex);
+}
+
+void gs_sha256_init(struct gs_sha256 *s)
+{
+	init(s);
+}
+
+void gs_sha256_update(struct gs_sha256 *s, const void *data, size_t len)
+{
+	update(s, data, len);
+}
+
+void gs_sha256_final(struct gs_sha256 *s, char hex[65])
+{
+	final(s, hex);
 }
 
 /*

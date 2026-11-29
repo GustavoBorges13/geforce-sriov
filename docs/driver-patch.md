@@ -1,136 +1,110 @@
 # What install does to NVIDIA's files
 
-NVIDIA's vGPU host driver needs a few changes before it works on these cards.
-`geforce-sriov install` makes them on copies of your own files:
+> Read this page to know what `geforce-sriov install` does to NVIDIA's files, or to work by hand.
 
-- It makes the revisions in [Revisions](#revisions).
-- It rebuilds `nvidia.ko` and checks the build.
-- It backs up the stock module and installs the patched one.
-- It places the patched plugin copy.
-- It writes the module option that turns GSP off. GSP is the GPU System Processor; see the [Glossary](glossary.md).
+NVIDIA's vGPU host driver needs a few byte changes before it works on these cards. `install` makes them on copies of your own `nv-kernel.o_binary` and vGPU plugin, then rebuilds NVIDIA's proprietary kernel module.
 
-If you prefer to do it by hand, `install --driver=skip` turns all of that off.
-See [The manual path](#the-manual-path) for the steps.
+`install` makes the revisions in [Revisions](#revisions), rebuilds `nvidia.ko` and places the patched plugin copy. [What install does](#what-install-does) lists each step. If you prefer to do these steps by hand, `setup --skip-driver` turns them all off. See [The manual path](#the-manual-path).
 
 > [!NOTE]
-> geforce-sriov is **NOT** a vBIOS flasher or a licensing tool. It does not distribute any NVIDIA
+> geforce-sriov is **not** a vBIOS flasher or a licensing tool. It does not distribute any NVIDIA
 > software.
 
-The revisions are made on a copy of your own `nv-kernel.o_binary` and of the vGPU plugin.
-NVIDIA's kernel module is rebuilt from NVIDIA's source tree on your host.
-The driver versions must match the [supported stack](installation.md#supported-software-stack).
-See [Supported inputs](#supported-inputs) for how `install` admits each file.
+Every R580 build is supported ([Supported versions](getting-started.md#supported-versions)). See [Supported inputs](#supported-inputs) for how `install` admits each file.
+
+## Contents
+
+- [What install does](#what-install-does)
+- [Supported inputs](#supported-inputs)
+- [Usage](#usage)
+- [Revisions](#revisions)
+- [Byte patches](#byte-patches)
+- [Which revisions to make](#which-revisions-to-make)
+- [Compare with a stock build](#compare-with-a-stock-build)
+- [Host console and host CUDA builds](#host-console-and-host-cuda-builds)
+- [After a kernel or NVIDIA driver update](#after-a-kernel-or-nvidia-driver-update)
+- [Reverting](#reverting)
+- [The manual path](#the-manual-path)
 
 ## What install does
 
 `install` works on one of these NVIDIA kernel source trees:
 
-- the tree installed with DKMS, the framework that rebuilds kernel modules for each new kernel, for example `/usr/src/nvidia-580.159.01`;
-- the `kernel/` directory extracted from the `--driver-file` package;
-- the tree named by `--nvidia-source`.
+- the tree installed with DKMS, the framework that rebuilds kernel modules for each new kernel, for example `/usr/src/nvidia-580.159.01`. The one `/usr/src/nvidia-580.*` tree is used, and `install` refuses when there is none or several;
+- the `kernel/` directory extracted from the vGPU host driver package that `setup` takes from NVIDIA's vGPU software download.
+
+When `install` runs NVIDIA's installer for that package, it first checks the patch sites in the extracted package. A build where a site is not found exactly once is refused, NVIDIA's installer is not run and the host driver stays as it was.
+
+If `install` fails before the driver step, it puts back the files it replaced, restores the earlier record of the installation and says so. Run the same command again. The extraction of the host driver package stays. A failure after the driver step is past that rollback, and the message says so.
 
 It then runs these steps in order:
 
-1. Copies NVIDIA's source tree and leaves the stock tree untouched.
-2. Makes the host-object revisions on the copy's `nvidia/nv-kernel.o_binary`: scheduler, probe gate, VF count. See [Which revisions to make](#which-revisions-to-make).
-   When an Ada card is selected (`--ada-selected`), it also makes the Ada placement change, named `ada-placement`.
-   `geforce-sriov-patch ada list` prints every change by name.
-   See [Revisions](#revisions) for the table.
-   An object whose SHA-256 is the one recorded for 580.159.01 is a confirmed input, and the result must match the recorded digest.
-   An object of another digest is admitted when each change's code window, the bytes around it, is found exactly once.
-   Such a build is best effort and recorded as `confirmation=unconfirmed`.
-   A file whose windows are not found is refused with the reason. See [Supported inputs](#supported-inputs).
+1. Copies NVIDIA's source tree. The stock tree stays untouched.
+2. Makes the host-object revisions on the copy's `nvidia/nv-kernel.o_binary`: scheduler, probe gate and VF count (a VF is a virtual function; see the [Glossary](glossary.md)). See [Which revisions to make](#which-revisions-to-make).
+   - When an Ada card is selected (`--ada-selected`), it also makes the Ada slot change, named `ada-slot`. When an Ada card also has host use (`--ada-host-use`: the host display on that card as the boot GPU, or host CUDA), it makes the Ada placement change, named `ada-placement`, before it.
+   - When a Blackwell card is selected, it also makes the two Blackwell VF count changes, named `blackwell-vf-count-1` and `blackwell-vf-count-2`, with the largest VF count of the selected Blackwell cards (up to 16). A build where they are not found exactly twice in the driver's code is refused before anything is installed. There is no fallback to the stock count.
+   - On every host, it also makes the type table acceptance change, named `type-table-accept`, after the Blackwell changes. See [The type table and the build](#the-type-table-and-the-build).
+   - When the host display is on and the boot display GPU is an Ada or Ampere card (`--display-idx39`), it also makes the display change, named `display-idx39`, last. See [The display change](#the-display-change).
+   - `geforce-sriov-patch ada list` prints every change by name. See [Revisions](#revisions).
+   - Each site is found by its code, not by a version number or a digest. A file whose site is not found exactly once is refused, and `install` gives the reason. See [Supported inputs](#supported-inputs).
 3. Rebuilds `nvidia.ko` for the running kernel.
-   The build also prints `objtool` warnings about functions in NVIDIA's closed object, such as `_nv000847rm+0x9: call without frame pointer save/setup`.
-   They are expected.
-4. For a build without the display modules, compares the code (`.text`) of the build with that of the installed stock module.
-   The two must differ at the patch sites, plus the site of the placement change when an Ada card is selected, and nowhere else.
-   See [Compare with a stock build](#compare-with-a-stock-build) for the sites.
-   A build with the display modules is checked another way.
-   The display revision changes one call in the closed object, after the last host revision and only in a build with the display modules.
-   The check that the finished module carries the display revision always runs.
-   Only a confirmed-inputs build must also end at the recorded object chain digest.
-   A display revision admitted by its anchors is accepted and recorded as unconfirmed.
-   Any other difference refuses before anything is installed.
-5. Backs up the stock `nvidia.ko` and installs the patched one in its place.
+   The build also prints `objtool` warnings about functions in NVIDIA's closed object. Each warning reports a call without a frame pointer save or setup. These warnings are expected.
+4. Checks the build.
+   - It compares the code (`.text`) of the build with that of the installed stock module. The two must differ only at the patch sites: the four sites of every build, plus the sites of the Ada changes when an Ada card is selected, the two VF count sites when a Blackwell card is selected and the five call bytes of the display change when it is built. See [Compare with a stock build](#compare-with-a-stock-build). Any other difference refuses the build before anything is installed.
+   - A host console build that carries `client-accept.patch` gets a different check, because that source patch moves `.text`: the built `.text` must hold the patched byte at every patch site.
+5. Backs up the stock `nvidia.ko` to `/var/lib/geforce-sriov/stock/<kernel release>/` and installs the patched one in its place.
 6. Makes the patched plugin copy from the stock `libnvidia-vgpu.so.<version>`.
-   It applies the plugin placement change and then the Ada framebuffer change, and checks each result against its recorded digest.
-   It points `libnvidia-vgpu.so` at the copy.
-   One plugin copy serves the Ampere and Ada cards on the host.
-   A copy from an earlier install that has only the plugin placement change is replaced when `install` runs again.
-7. Writes `options nvidia NVreg_EnableGpuFirmware=0` in `/etc/modprobe.d/geforce-sriov-nvidia.conf` (GSP off).
-   Another file in `/etc/modprobe.d/` that already sets the option to `0` is accepted and kept, and the step then writes no file of its own.
-   A file it wrote in an earlier install stays until `uninstall`.
-   A file that sets any other value causes the step to refuse, naming the file and the value.
-   On 580.159.01 `activate` refuses without the option.
-   On any other host driver version it only warns.
+   It applies the OpenGL change, `plugin-gr-caps`, and checks the result.
+   It then points `libnvidia-vgpu.so` at the copy. One plugin copy serves the Ampere, Ada and Blackwell cards on the host. NVIDIA's plugin file is never written in place.
+7. Writes `options nvidia NVreg_EnableGpuFirmware=0` in `/etc/modprobe.d/geforce-sriov-nvidia.conf` (the driver runs on the host CPU).
+   - If another file in `/etc/modprobe.d/` already sets the option to `0`, the step accepts and keeps it, and writes no file of its own.
+   - A file written by an earlier install stays until `uninstall`.
+   - A file that sets any other value makes the step refuse. The error names the file and the value.
+   - `activate` refuses unless the loaded driver runs with the option set to `0`.
+8. When the host has a Blackwell card, selected or not, writes `/etc/modprobe.d/geforce-sriov-registry.conf`, which holds `options nvidia NVreg_RegistryDwords="Rm4598628=0xbf5ae9c6"`. The same file also holds `options nvidia NVreg_RegistryDwordsPerDevice="pci=ADDRESS;RmPVMRL=VALUE;..."` with one entry for each selected card whose scheduler (`scheduler.ADDRESS=`, or `scheduler=` for a card without its own key) is equal share or fixed share. A card on best effort gets no entry ([Choosing the vGPU scheduler](configuration.md#choosing-the-vgpu-scheduler)). It takes effect at the next load of `nvidia`, so a reboot follows.
+   - When the file would hold neither line, `install` removes the file it wrote earlier.
+   - If another file in `/etc/modprobe.d/` already sets `NVreg_RegistryDwords` for `nvidia` with `Rm4598628=0xbf5ae9c6` in it, `install` leaves that line out of its own file.
+   - If another file sets `NVreg_RegistryDwords` without that value, `install` refuses before it changes anything and names the value to add to that line.
+   - While any selected card uses equal share or fixed share, if another file sets `NVreg_RegistryDwordsPerDevice` for `nvidia`, `install` refuses before it changes anything, because NVIDIA's driver takes one value of that option.
 
-The stock module and plugin are never overwritten without a backup.
-`uninstall` puts them back when they still match what `install` wrote.
-See [Reverting](#reverting) for details.
-Running `install` again leaves files that are already correct unchanged.
-The initramfs needs no rebuild, because `nvidia` is not in it.
-`status` reports a boot module configuration that loads `nvidia` at boot.
-It does not inspect built initramfs images.
+The OpenGL change (`plugin-gr-caps`) keeps OpenGL programs in the guests from pausing for about 300 ms at a time. NVIDIA's vGPU manager loads the patched plugin copy when it starts, so the change takes effect after the reboot or `activate`.
 
-`dkms status` reports `Differences between built and installed modules` for `nvidia` afterwards.
-That is expected, because the installed file is no longer the one DKMS built.
+- The plugin sends each guest a table of the card's graphics features, the GR caps table. The guest's OpenGL driver uses one bit in that table to hold a frame for about 300 ms. The change clears that bit before the table goes to the guest.
+- To do this, it redirects one call to a small routine in the zero padding at the end of the plugin's code segment, which the segment then takes in.
+- It finds the place to change by its code, like every other row. A plugin where the place is not found exactly once is refused, and `install` installs nothing.
+- The build record names it as `gr_caps=1`, and it is part of `patchset_sha256`. A build whose record lacks it is made again at the next `install` or `rebuild`.
 
-With Secure Boot on, the rebuilt module must be signed with an enrolled key.
-This guide does not cover that.
+`install` always backs up the stock module and plugin before it replaces them. `uninstall` puts them back when they still match what `install` wrote. See [Reverting](#reverting) for details.
+
+Running `install` again leaves files that are already correct unchanged. The initramfs needs no rebuild, because `nvidia` is not in it. `status` reports a boot module configuration that loads `nvidia` at boot, but it does not inspect built initramfs images.
+
+Afterward, `dkms status` reports that the installed `nvidia` module differs from the module DKMS built. That is expected, because the installed file is no longer the one DKMS built.
+
+With Secure Boot on, you must sign the rebuilt module with an enrolled key. This guide does not cover that.
 
 ## Supported inputs
 
-The `install` step admits each input in one of three tiers.
+`install` admits any host driver of the R580 major (580.x). It reads the version that the package or the kernel tree declares, never the file name, and it refuses another major before it writes anything. The refusal names the version and the major that this release builds.
 
-### Admission tiers
+The version number does not decide what `install` patches. Every patch site is found by its code in the file in hand, with the parts that change between builds masked: the symbol names, the function sizes, the registers and the field offsets. The jump distances are found by code too, except in the scheduler site, where the distance must match exactly. The step records no digest or site offset of a build and compares none.
 
-1. **Recorded digests.**
-   The host object `nvidia/nv-kernel.o_binary` and the vGPU plugin `libnvidia-vgpu.so.580.159.01` are pinned by whole-file SHA-256 digests, recorded in [Revisions](#revisions).
-   An input that matches, with every result matching its recorded digest, is a confirmed input.
-   The build record says `confirmation=confirmed-inputs`.
-2. **Search by code window, best effort.**
-   An object or plugin of another digest, for example from another host driver version, is admitted when the code window of each revision is found exactly once.
-   The search does not depend on the names of the build's functions.
-   NVIDIA's driver is then **not guaranteed to work**: the build is made and the record says `confirmation=unconfirmed`.
-   The build record keeps `ada_placement=1` when the Ada placement change was made and `ada_placement=0` when not.
-   `install` prints a notice, `setup` asks first, and the input and safety checks still apply.
-3. **Refusal.**
-   A file whose windows are not found is refused before the first write.
-   An example is a guest driver's object.
-   The reason names the missing window.
-   When an Ada card is selected the step also stops when the code window of the Ada placement change is not found, or is found more than once.
-   No option skips the check, and `install` does not build a module without the change.
-   It prints `refused: the VMs of an Ada card cannot be placed from free video memory with driver <version>: <reason>. Install NVIDIA's vGPU host driver 580.159.01, the recommended confirmed version, and run this again; nothing was installed` (exit 3).
-   For an unrecorded driver the reason is `the code window of the placement change was not found in the driver` or `the code window of the placement change was found more than once in the driver`.
-   For a recorded driver it is `the placement change did not apply to the driver`.
-   The change is made for 580.159.01. The window holds a structure size, a field offset and a jump distance of that version.
-   With only Ampere cards selected the change is not made and the step does not stop.
+- **Found exactly once:** the revision is made.
+- **Not found, or found more than once:** the file is refused before the first write. The refusal names the site that failed, for example the scheduler, the probe gate, the VF count, the Ada slot or the Ada placement. The shell step then stops, and nothing is installed. No option skips this check.
+- **Already patched:** a plugin that already carries a revision takes no second one, and a file that is not NVIDIA's host object or plugin is refused.
 
-### What happens to each file
+Every build of the R580 major is supported. [Supported versions](getting-started.md#supported-versions) lists the versions this release recommends. A build that moves one of these code shapes is refused before the first write, with the reason.
 
-| File | What happens |
-|---|---|
-| Host object that matches the recorded stock digest | The three revisions are made, and the result must match the recorded VF-count digest. When an Ada card is selected the placement revision follows, and the result must match the recorded placement digest. A display build has its own recorded endpoint. |
-| Plugin that matches the recorded stock digest | The two plugin revisions are made on a copy in order, and each result must match its recorded digest |
-| Plugin that already matches the plugin-placement-change digest | The framebuffer change is made on a copy, and the copy must match the recorded patched plugin digest |
-| Plugin that already matches the patched plugin digest | Used as it is |
-| Another host driver version's object or plugin whose windows are all found | Admitted by anchors (best effort). The record says `confirmation=unconfirmed` |
-| Any other file, including a guest driver's object | Refused before the first write. The reason names the window that was not found |
+These are the refusals and what each prints:
 
-The host and guest drivers must match the [supported software stack](installation.md#supported-software-stack).
-580.159.01 is the only confirmed host version.
-Other versions are **not guaranteed to work**.
-`install` and `setup` carry on with another host version as best effort.
-`setup` asks first, and the default is no. `--allow-unsupported-driver` answers yes.
-Other guest driver versions are also **not guaranteed to work**.
-On the manual path (`--driver=skip`), `status`, `check` and `activate` print `NVIDIA's driver X is not guaranteed to work; confirmed versions: 580.159.01.` and continue.
+- **A host driver of another major.** `install` reads the version that the package or the kernel tree declares, and refuses a major other than R580. The message names the version and its family, and ends with `Give a vGPU host driver of that family.`
+- **A host patch site that is not found exactly once.** `install` tries each revision on a copy first. For each revision that fails, it prints a line that starts with `preflight <revision>:`, followed by the reason of the patch tool. It then stops and exits 3. The last line starts with `geforce-sriov-driver: refused:` and ends with `nothing was installed`.
+- **A guest patch site that is not found exactly once.** The Linux guest tools print `refused: line <N>: <M> matches, expected 1`. The Windows guest tools print `row <N>: <M> matches, expected 1; refused`. No file is changed.
+- **A guest driver version that has no row.** The guest tools print `NVIDIA driver <version> is not supported by this guest-tools release; nothing was changed` and exit 3. A Linux guest driver of another major than 580 stops here.
 
 The standalone `geforce-sriov-patch` commands below read your own copy of a file and write only `NEWOUTPUT`.
-`apply` changes exactly the two scheduler bytes of a stock object. `revert` restores the stock file.
-Those commands accept a file only when its structure and SHA-256 match.
-The two patch bytes count as stock for this check.
-They refuse anything else with a reason.
+`apply` changes exactly the two scheduler bytes of a stock object, and `revert` restores the stock file.
+These commands accept a file only when each site is found exactly once. For this check, the two patched bytes count as stock.
+They refuse any other file and give a reason.
 
 ## Usage
 
@@ -143,200 +117,192 @@ geforce-sriov-patch revert PATCHED STOCK NEWOUTPUT
 geforce-sriov-patch --help | --version
 ```
 
-After `make`, the tool is `driver/geforce-sriov-patch` in this repository. It is on your `PATH` once
-`geforce-sriov install` has copied it to `/usr/local/bin`.
+After `make`, the tool is `driver/geforce-sriov-patch` in this repository. Once `setup` has installed it to `/usr/local/bin`, it is on your `PATH`.
 
-- `inspect` prints the driver version, whether the file is `stock` or `already-patched`, and the
-  function name and file offset of the two bytes. Nothing is written.
-- `apply` writes a new file that differs from `INPUT` in exactly those two bytes. An already-patched
-  input is refused.
-- `revert` checks that `PATCHED` and `STOCK` are accepted inputs of the same version, that only
-  `PATCHED` is patched, and that they differ in nothing but the two bytes. It then writes `STOCK` to
-  `NEWOUTPUT`.
-- `NEWOUTPUT` must not exist. Inputs are never modified.
-- If writing `NEWOUTPUT` fails, the tool tries to remove the partial file and reports what happened
-  to it. If that removal fails too, the error says so and the file may remain. If the directory cannot
-  be synced, the output is complete, but the new name may not survive a power loss.
-- If `apply` or `revert` cannot print its own messages, it exits 1 and says that the output file was
-  already created. That file is complete.
-- Exit status: 0 success, 1 refused or failed, 2 usage. On exit 1 the reason is on standard error.
+- `inspect` prints `key=value` lines: the revision, whether the file is `patched`, the SHA-256 of the input and of the output, and the function, the offset in the function and the file offset of the two bytes. It writes nothing.
+- `apply` writes a new file that differs from `INPUT` in exactly those two bytes. It refuses an already-patched input.
+- `revert` checks that `PATCHED` and `STOCK` are accepted inputs, that only `PATCHED` is patched, and that they differ in nothing but the two bytes. It then writes `STOCK` to `NEWOUTPUT`.
+- `NEWOUTPUT` must not exist. The tool does not modify its inputs.
+- If writing `NEWOUTPUT` fails, the tool tries to remove the partial file and reports what happened to it. If that removal fails too, the error says so and the file can remain. If the directory cannot be synced, the output is complete, but a power loss can undo the new name.
+- If `apply` or `revert` cannot print its own messages, it exits 1 and says that it already created the output file. That file is complete.
+- Exit status: 0 for success, 1 for failed, 3 for refused (a site not found exactly once), 2 for usage errors. On a nonzero exit, the reason is on standard error.
 
 ## Revisions
 
-With NVIDIA's vGPU-KVM host driver 580.159.01, guest CUDA work can stall.
+With NVIDIA's vGPU-KVM host driver, guest CUDA work can stall.
 A PMU-service callback in the closed `nv-kernel.o_binary` calls a routine that sets the GPU's runlist scheduler-disable register.
-The revision replaces the two-byte conditional jump in front of that call with two `NOP`s.
-The jump is `jne`, bytes `75 76`. The `NOP`s are `90 90`.
-The callback then skips the call.
-This scheduler revision is made on every host, for both generations. See [Ampere](ampere.md) and [Ada](ada.md).
+The scheduler revision replaces the two-byte conditional jump in front of that call with two `NOP`s. The jump is `jne`, bytes `75 76`, and the `NOP`s are `90 90`. The callback then skips the call.
+This revision is made on every host, for every generation. See [Ampere](ampere.md) and [Ada](ada.md).
 
 This is a workaround, not a root-cause fix. The stall is **not** guaranteed to stay away.
-It does not apply to GSP-based drivers, NVIDIA's open kernel modules or guest drivers.
-No GSP firmware is changed.
+The revision does not apply to guest drivers.
+It changes no firmware.
 
-An Ada card needs two more changes to the host object and two changes to the vGPU plugin.
-The changes to the host object are the probe gate and the VF count.
-See [Ada](ada.md) for details.
-The `ada` commands make them.
-The stock module refuses Ada on a vGPU host.
-Its check `rm_is_supported_device` returns `NV_ERR_NOT_SUPPORTED` (`0x56`) for an architecture above `0x17`. Ada is `0x19`.
+An Ada or Blackwell card needs more changes to the host object, the probe gate and the VF count. An Ada card also gets the slot change, and with host use the placement change. See [Ada](ada.md) for details. The `ada` commands make them.
+The stock module refuses a card of a newer architecture on a vGPU host. Its check `rm_is_supported_device` returns `NV_ERR_NOT_SUPPORTED` (`0x56`) for an architecture above `0x17`, and Ada is `0x19`.
 The probe gate replaces a two-byte conditional jump in that check with two `NOP`s.
 
-| Revision | File (driver 580.159.01) | File offset | Bytes | SHA-256 of the result |
+| Revision | File | Size | When | Change |
 |---|---|---|---|---|
-| Stock host object | `nvidia/nv-kernel.o_binary` | | | `4e3abe645b6873ed478adea6a06c6955352ff06186849edeea536c9630596449` |
-| Scheduler (stall workaround) | `nvidia/nv-kernel.o_binary` | `0x9f2588` | `75 76` → `90 90` | `ce8a485bfaeebca3a9609f9415a6df81c160a0a53509aec093bc3361a6d12701` |
-| Ada probe gate | `nvidia/nv-kernel.o_binary` | `0xd654ef` | `75 7f` → `90 90` | `f5b788cdb3e06aed18860cc6cf950dcc13143bd831d90d8e9c4bf9e744426f12` |
-| VF count | `nvidia/nv-kernel.o_binary` | `0x126644` | `0f b7 45 06` → `31 c0 b0 04` | `946b27b8bcf0f08285335f47904516860c65b726619e5a36d89785981c70ba29` |
-| Ada placement change, made on the VF count result when an Ada card is selected | `nvidia/nv-kernel.o_binary` | `0xd3a86` in `_nv042355rm` (`+0x7f6`) | 1 byte: `01` → `00` | `20eaebcac4f5220d21f64bcd5145143abe8f806a25cb9e249088a1b98df7d157` |
-| Stock plugin | `libnvidia-vgpu.so.580.159.01` | | | `7e52b76dc7ca8490e7ffbc1fd724f5db07f3791a3a2ec07f2d595bf05abdcaa7` |
-| Plugin placement change | `libnvidia-vgpu.so.580.159.01` | `0x8fc17` | 15 bytes: `4c 39 c1 0f 84 08 03 00 00 48 8d 05 91 78 2d` → `48 8b 93 60 2b 00 00 48 89 4a 08 e9 01 03 00` | `7ddfad458bbfdb0c4d6902a9e045bd15c84f63aea19314f3d3a60967224b73c6` |
-| Plugin Ada framebuffer change, made on the placement change. The result is the patched plugin copy, which serves Ada and Ampere | `libnvidia-vgpu.so.580.159.01` | `0xa5f28` | 6 bytes: `8b bb d0 29 00 00` → `bf 04 00 00 00 90` | `aa4fdeb5288b5e56e7d4972466813d78e10cfb428fcf62fb53b84fec718cf07c` |
+| Scheduler (stall workaround) | `nvidia/nv-kernel.o_binary` | 2 bytes | Always | `75 76` → `90 90` |
+| Probe gate (`module-gate`) | `nvidia/nv-kernel.o_binary` | 2 bytes | Always | The branch after the support check (`75 xx`, a 2-byte `jne`) becomes two `NOP`s (`90 90`) |
+| VF count (`vf-count`) | `nvidia/nv-kernel.o_binary` | 4 bytes | Always | The total VF count the driver reads from the card becomes 4 |
+| Ada placement change (`ada-placement`) | `nvidia/nv-kernel.o_binary` | 1 byte | An Ada card with host use (the host display on it as the boot GPU, or host CUDA) | The immediate `1` of the `homogeneousPlacementSupported` store becomes `0` |
+| Ada slot change (`ada-slot`) | `nvidia/nv-kernel.o_binary` | 13 bytes at two sites | An Ada card selected | The branch that takes a GSP host to the GSP guest framebuffer formula, `0f 85 rel32` (`jne`), becomes `e9 (rel32+1) 90` (`jmp; nop`) to the same target, and the subtraction of the GSP heap size in that formula (`sub 0x358(%rbx),%rax`) becomes seven NOPs, so the driver sizes each Ada VM's slot by that formula without a GSP heap. The branch's code window ends with `8b bb 10 03 00 00 4c 01 e8`. Exactly one site of each is required, and a file with only one of them changed is refused |
+| Blackwell VF count (`blackwell-vf-count-1`, `-2`) | `nvidia/nv-kernel.o_binary` | 4 bytes each | A Blackwell card selected | `0f b7 45 06` → `31 c0 b0 N` at each of the two sites that cache the card's total VF count. Exactly two sites are required |
+| Type table acceptance (`type-table-accept`) | `nvidia/nv-kernel.o_binary` | 2 bytes | Always | The test of the status that the per-entry check of NVIDIA's type table returns, `85 c0` (`test %eax,%eax`), becomes `31 c0` (`xor %eax,%eax`), so `nvidia-vgpud` accepts the scaled counts. Exactly one site is required |
+| Display change (`display-idx39`) | `nvidia/nv-kernel.o_binary` | 5 bytes and the type of one relocation | The host display on an Ada or Ampere boot display GPU | The call to the vGPU host check in one display-engine routine, `e8 rel32`, becomes `31 c0 90 90 90` (`xor %eax,%eax` and three NOPs), and its relocation becomes `R_X86_64_NONE`. See [The display change](#the-display-change). Exactly one site is required |
+| Source patch (`client-accept.patch`) | `nvidia/nv.c` | Source hunk | Host console build with a Linux driver package of another version | See [Host console and host CUDA builds](#host-console-and-host-cuda-builds) |
+| Source patch (`gpu-allow.patch`) | `nvidia-drm/nvidia-drm-drv.c`, `nvidia-modeset/nvidia-modeset-linux.c` | Source hunks | Host console build | See [Host console and host CUDA builds](#host-console-and-host-cuda-builds) |
+| OpenGL change (`plugin-gr-caps`) | `libnvidia-vgpu.so.<version>` | One 5-byte call (or 7-byte store), a 12-byte (or 19-byte) routine in the padding after the code segment, and the segment's two sizes | Always | Bit 2 of byte 1 of the GR caps table is cleared. See [What install does](#what-install-does) |
 
-Each result digest covers the whole file after the revision.
-The revisions are applied in the order of the table.
-For the host object the order is scheduler, probe gate, VF count, then the Ada placement change when an Ada card is selected.
-For the plugin it is the plugin placement change, then the framebuffer change.
-With the display revision on top, the endpoint of the host object chain is `48fd6ddd2df13a1131a98facd4a80be1d6d17877eb900f3c945dfa483347627b`.
-Check each step with `sha256sum FILE`.
-These are the digests recorded for the confirmed version 580.159.01 and printed by `ada list`.
-The patched plugin copy is the stock plugin with both plugin changes, SHA-256 `aa4fdeb5…`.
-It is the only copy `activate` accepts.
+- The Ada placement change is made on the VF count result when an Ada card has host use. The Ada slot change follows it when an Ada card is selected.
+- The OpenGL change is the one plugin change. Its result is the patched plugin copy.
+- When a site is not found exactly once, `install` refuses with exit 3 and installs nothing. One row only warns: when `client-accept.patch` does not fit, the build goes on, and NVIDIA's graphics libraries are not installed.
 
-The VF-count revision lets an Ada card present 4 VFs.
-NVIDIA's driver accepts vGPUs only up to the VF total it reads from the card.
-Every Ada row with a public dump reports 1, except `28b0`, which reports 16.
-The revision replaces a 16-bit load inside `kbifCacheVFInfo` with the constant 4.
-The driver then reports 4 total VFs instead of 1, for every TU/GA/AD card bound to the module.
+`install` applies the revisions in the order of the table.
+For the host object, the order is scheduler, probe gate, VF count, then the Ada placement change when an Ada card has host use, then the Ada slot change when an Ada card is selected, then the two Blackwell VF count changes when a Blackwell card is selected, then the rows of the type table (see below), then the display change when it is built.
+Each patch tool run prints the SHA-256 of its input and of its output, and `install` checks that each stage starts from the previous output. Check each step with `sha256sum FILE`.
+
+The VF-count revision lets a card present 4 VFs.
+NVIDIA's driver accepts vGPUs only up to the VF total it reads from the card. Most GeForce rows report 1.
+The revision replaces a 16-bit load inside the driver's VF-info routine with the constant 4.
+A Blackwell card reports its VF count to the kernel through the `geforce_sriov` kernel module ([The kernel module](technical-reference.md#the-kernel-module)). The driver caches that count itself, and the stock driver keeps 1, so a second VF would get no vGPU type. The two Blackwell VF count changes make the driver keep the package's VF count instead, the largest count of the selected Blackwell cards, up to 16. They are made only when a Blackwell card is selected, on any 580.x build that has the two sites. A later config change of the Blackwell VF count builds the driver again.
 
 The Ada placement change is the store of 1 to `homogeneousPlacementSupported`.
-The byte at `0xd3a86` is its immediate.
-With it the card reports `Homogeneous Placements: Not Supported` and an Ada VF has no `placement_id`.
+With the change, the card reports homogeneous placements as not supported and an Ada VF has no `placement_id`.
 A VM takes one contiguous free piece of video memory when it starts, as on Ampere.
+`install` makes it only when an Ada card has host use, because host allocations can land in a stopped VM's fixed slot, and never for a Blackwell or Ampere card. The build record names it as `ada_placement=1` (`0`: not carried). Turning host use on or off for an Ada card builds the module again, and the next boot loads it; `setup`'s plan says so.
+
+The Ada slot change keeps NVIDIA's fixed slots and sizes them as NVIDIA's datacenter boards do.
+NVIDIA's driver has two formulas for the fixed slot of a VM. A host whose driver runs on the GPU's firmware (GSP), as on NVIDIA's datacenter boards, takes the card's memory divided by the type's count, less a heap and the type's reservation, at most the type's frame buffer. That tiles the card with the type's count of VMs. A host whose driver runs on the CPU, as this package's does, takes the other formula, which makes each slot larger than the scaled counts allow.
+The change turns the branch that selects the GSP formula into a jump, so the CPU-side driver uses it too. GSP stays off.
+`install` makes it whenever an Ada card is selected. The build record names it as `ada_slot=1` (`0`: not carried).
 See [VM video memory](ada.md#vm-video-memory) for details.
 
-The plugin placement change lets the plugin accept the framebuffer placement NVIDIA's driver reports for an Ada VF.
-Ampere takes another path before this code, so on Ampere the plugin behaves as the stock one.
+### The display change
 
-The framebuffer change is in the Ada branch of the plugin.
-There the plugin sets each VF's host framebuffer to the smaller of two values.
-The first is the type's framebuffer.
-The second is the card's framebuffer divided by the type's `maxVgpus`, less the reserved memory.
-For the RTX 6000 Ada 2Q type `maxVgpus` is 24, which leaves a guest too little memory.
-The change makes the divisor 4, which is the VF count.
-An Ada guest then keeps more of its profile.
-The Ampere path never reaches this code.
+On a vGPU host, NVIDIA's driver sets one display-engine setting that it leaves clear on a host without vGPU. With that setting, an Ada card's display never starts: the console and the desktop stay dark on it. A Blackwell card shows the host display with it.
+
+The display change keeps that setting in the state NVIDIA's driver uses on a host without vGPU. It turns the driver's call to its vGPU host check in that one routine into a constant "no", so only that routine sees a host without vGPU.
+`install` makes it only when the host display is on (`display=boot-gpu`) and the boot display GPU is an Ada or Ampere card (`--display-idx39`). With the display off, or with a Blackwell boot display GPU, the build does not carry it and NVIDIA's behavior applies. Ampere gets it because 0.4.x shipped it for every host display.
+The build record names it as `display_idx39=1` (`0`: not carried). Turning the host display on or off for an Ada or Ampere boot display GPU builds the module again; then power the machine off and on (not a reboot) to load it. `setup`'s plan says so.
+See [The display change](technical-reference.md#the-display-change) for the register it keeps.
+
+### The type table and the build
+
+The rows the build carries for the scaled type table are part of the build's identity. The build record names them as `type_table_rows=` (space separated, `type-table-accept`), and they enter `patchset_sha256`. Each kernel's record holds the module digests of the build made for that kernel and that identity.
+
+The build is where the row that lets NVIDIA's daemon accept the scaled counts goes, after the Blackwell rows (`--type-table-row NAME` of the driver step; the CLI names the rows in one place, `gs_type_table_build_rows()`). Only a build whose record lists that row gets a type table. When the installed build's record lacks the row, no type table is written: `activate` stops before NVIDIA's daemons and names `sudo geforce-sriov rebuild`.
+
+The row turns off the per-entry check of NVIDIA's type table, so it also relaxes the binding of a published type to its card: the daemon accepts the package's scaled entries, and it would accept any other changed entry too.
 
 ### The ada commands
 
-A second command family makes the Ada revisions.
-Like the commands above, it reads a copy of your own file and writes only `NEWOUTPUT`.
+A second command family makes the Ada revisions. Like the commands above, it reads a copy of your own file and writes only `NEWOUTPUT`.
 
 ```
 geforce-sriov-patch ada list
-geforce-sriov-patch ada inspect INPUT
-geforce-sriov-patch ada apply INPUT NEWOUTPUT
-geforce-sriov-patch ada revert PATCHED NEWOUTPUT
+geforce-sriov-patch ada inspect INPUT [--row NAME]
+geforce-sriov-patch ada apply INPUT NEWOUTPUT [--row NAME [--vf-count N]]
 ```
 
-The tool's table has six rows:
+The tool's table has nine rows:
 
-1. `module-gate`: stock object to a gate-only object. This is not the full set of revisions.
-2. `module-gate`: object with the scheduler revision to object with the gate.
-3. `vf-count`.
-4. `plugin-mixed`: stock plugin to the placement change. This is not the installed copy.
-5. `plugin-div4`: placement change to the patched plugin copy.
-6. `ada-placement`: the object after `vf-count` to the object with the Ada placement change.
-   The driver step runs this row only with `--ada-selected`.
-   Without it the row is left out, and a module that carries its one changed byte, in `_nv042355rm` at `+0x7f6`, is refused.
-   The row is admitted by digest first.
-   An object of another digest is admitted when its 24-byte code window occurs exactly once in `.text`.
-   The window is 19 bytes before the changed byte, the byte, and 4 bytes after it.
+1. `module-gate`: the probe gate of the host object.
+2. `vf-count`.
+3. `ada-placement`: the object after `vf-count` to the object with the Ada placement change.
+   The driver step runs this row only with `--ada-host-use`, which needs `--ada-selected`.
+   Without it, the row is left out, and a module that carries its one changed byte is refused.
+   Its code window is searched in all of `.text`, with the build-specific parts masked, and it must occur exactly once.
    The count includes the original and the rewritten form together.
    The search does not depend on the names of the build's functions.
-   When a symbol holds the match, the containing function and its offset are reported.
-   A window that is not found, or found more than once, refuses the forward step at that row but not the rows before it.
-   The driver step stops when an Ada card is selected and the row is refused.
+   When a symbol holds the match, the tool reports the containing function and its offset.
+   A window that is not found, or found more than once, refuses the step at that row but not the rows before it.
+   The driver step stops when an Ada card has host use and the row is refused.
+4. `ada-slot`: the branch that takes a GSP host to the GSP guest framebuffer formula, `0f 85 rel32` (`jne`), becomes `e9 (rel32+1) 90` (`jmp; nop`) to the same target, and the GSP heap subtraction in that formula (`sub 0x358(%rbx),%rax`) becomes seven NOPs. The tool reports the branch's offset.
+   It is not part of the chain: it is taken by name (`ada apply INPUT NEWOUTPUT --row ada-slot`; `ada inspect INPUT --row ada-slot` reports one row), and the driver step runs it on the host object after `ada-placement`, only with `--ada-selected`.
+   Its 57-byte code window, which ends with `8b bb 10 03 00 00 4c 01 e8`, is found in all of `.text` in its original or rewritten form, with the displacements and the one register a build moves masked, and it must occur exactly once. The branch must lead to the GSP block, and the GSP guest framebuffer formula must be in `.text` exactly once. The rewritten displacement is derived from the file.
+5. `blackwell-vf-count-1` and `blackwell-vf-count-2`: the two functions of the host object that read the card's total VF count and keep it as the RM's own count. Stock Blackwell keeps 1, so a second VF fails with `NV_ERR_OUT_OF_RANGE`. Each row replaces the read (`movzwl 0x6(%rbp),%eax`, 4 bytes) with `xor %eax,%eax; mov $N,%al`, N being the package's VF count (1 to 16).
+   They are not part of the chain: they are taken by name (`ada apply INPUT NEWOUTPUT --row NAME --vf-count N`; `ada inspect INPUT --row NAME` reports `vf_count`), and the driver step runs them only with `--blackwell-vfs N`.
+   The window is found by its instructions in all of `.text`; exactly two are required, and the rows take them in address order. Any other count refuses with `unique: <n> Blackwell VF-count windows in .text (want 2)`, none with `window: ...`. The build record names `blackwell_vfcount=N` (0: not carried).
+6. `type-table-accept`: the test of the status that the per-entry check of NVIDIA's type table returns, `85 c0` (`test %eax,%eax`) at offset 18 of a 35-byte code window, becomes `31 c0` (`xor %eax,%eax`).
+   It is not part of the chain: it is taken by name (`ada apply INPUT NEWOUTPUT --row type-table-accept`), and the driver step runs it on the host object after the Blackwell rows, with `--type-table-row type-table-accept`, which `install` and `rebuild` always pass.
+   The window is found by its instructions in all of `.text`, with the jump target masked, and it must occur exactly once, counting the original and the rewritten form together.
+7. `display-idx39`: the call to the vGPU host check in one display-engine routine, `e8 rel32`, becomes `31 c0 90 90 90` (`xor %eax,%eax` and three NOPs), and the call's relocation (`R_X86_64_PC32`) becomes `R_X86_64_NONE`, so that the kernel's module loader does not write the call's address over the new bytes.
+   It is not part of the chain: it is taken by name (`ada apply INPUT NEWOUTPUT --row display-idx39`; `ada inspect INPUT --row display-idx39` reports one row), and the driver step runs it last on the host object, only with `--display-idx39`, which needs `--display`.
+   Its 20-byte code window (`mov %eax,%r13d; test %eax,%eax; jne; call; test %al,%al; je`) is found in all of `.text` in its original or rewritten form, with the low byte of the branch displacement masked, and it must occur exactly once. The call's one relocation must name another function of `.text`, and a file whose bytes and relocation are in different states is refused.
+8. `plugin-gr-caps`: the OpenGL change of the plugin. The call at the end of the head of the function that fills the GR caps table (an exact byte signature, which must occur exactly once) is redirected to a 12-byte routine in the zero padding after the executable segment that holds it: the routine calls the original helper and clears bit 2 of byte 1 of the table. Builds that inline the copy have a 16-byte store instead, which becomes a jump to a 19-byte routine that makes the store, clears the bit and jumps back. The segment's file and memory sizes then reach to the end of its last page.
+   It is not part of the chain: it is taken by name (`ada apply INPUT NEWOUTPUT --row plugin-gr-caps`; `ada inspect INPUT --row plugin-gr-caps` reports one row), and the driver step runs it on the stock plugin, with `--gr-caps`, which `install` and `rebuild` always pass.
+   A plugin without the site, with it twice, with the site outside an executable read-only segment, or without zero padding for the routine is refused with the reason (`sig-absent`, `sig-ambiguous`, `rx-segment-shape`, `cave-size`, `cave-not-empty`).
 
-- `list` prints each row: name, driver version, file offset, width, old and new bytes, and the input
-  and output SHA-256. No file is read.
-- `inspect` prints one line, `row N: NAME: VERSION; ARTIFACT; file offset SITE; STATE`, for the row
-  whose input or output digest the file has. `STATE` is `file at input state` or
-  `file at output state`. A digest that is the output of one row and the input of the next is reported
-  as the next row's `file at input state`.
-- `apply` prints the same line, then writes the output state. A file already at the output state is
-  refused unless another row takes it as input.
-- `revert` prints the line for the row whose output digest the file has and writes the input state.
-  No stock copy is needed.
-- These standalone commands admit a file by the whole-file SHA-256 digests `ada list` prints.
-  When the digest is unknown, they admit it by the code windows of the row, as the `install` step does.
-  See [Supported inputs](#supported-inputs) for details.
-  `ada revert` of a file admitted by its windows is refused.
-  It needs the recorded digest.
+- `list` prints each row: its name and what it does. It reads no file.
+- `inspect` prints `key=value` lines for the row that the file is at: the revision, whether it is `patched`, the input and output SHA-256, the file offset of the site and, when known, the function and the offset in it.
+- `apply` prints the same lines, then writes the output state. It refuses a file that is already at the output state unless another row takes it as input.
+- Every row is admitted by its code window, as `install` does. See [Supported inputs](#supported-inputs).
 - `NEWOUTPUT` and the exit status follow [Usage](#usage).
 
-### The display and abi-check commands
+### The abi-check command
 
-- `display list|inspect|apply|revert` handles the fourth object byte patch of a display build, `display-idx39`. See [Display and host CUDA builds](#display-and-host-cuda-builds).
-  `list` prints the recorded input and output digests of each recipe.
-  The recipe `idx39-580.159.01` takes the VF count result `946b27b8…` and gives `83ce12ab…`.
-  The recipe `idx39-ada-placement-580.159.01` takes the Ada placement result `20eaebca…` and gives `48fd6ddd…`.
 - `abi-check` is the check `install` runs on every build.
   It compares the `vermagic` of each `--module` with `--vermagic`.
-  Unless `--vermagic-only` is given, it also compares the stored symbol CRCs of each module against the core module (`--core`) and the kernel's `Module.symvers` (`--kernel-symvers`).
-  `Module.symvers` is the kernel's list of exported symbols with their CRCs.
+  Unless you give `--vermagic-only`, it also compares the stored symbol CRCs of each module against the core module (`--core`) and the kernel's `Module.symvers` (`--kernel-symvers`). `Module.symvers` is the kernel's list of exported symbols with their CRCs.
   `install` passes `--vermagic-only` for a plain build on a kernel without module versioning, because such a kernel stores no CRCs.
 
 ## Byte patches
 
-The byte patches are the revisions of NVIDIA's host object and of the vGPU plugin copy that this page describes under [Revisions](#revisions).
-See [Which revisions to make](#which-revisions-to-make) for which of them each host needs, and [Supported inputs](#supported-inputs) for which files `install` admits.
+The byte patches are the revisions of NVIDIA's host object and of the vGPU plugin copy that [Revisions](#revisions) describes.
+See [Which revisions to make](#which-revisions-to-make) for which revisions each host needs, and [Supported inputs](#supported-inputs) for which files `install` admits.
 
 ## Which revisions to make
 
-Every host uses the scheduler, probe gate and VF count object revisions and the patched plugin copy, regardless of its cards' generation.
-A host with a selected Ada card (`--ada-selected`) also uses the Ada placement revision.
-One host module and one plugin serve every card on the host, and the same stack serves an Ampere card with no Ada card beside it.
+Every host uses the scheduler, probe gate and VF count object revisions and the patched plugin copy, whatever generation its cards are.
+A host with a selected Ada card (`--ada-selected`) also uses the Ada slot revision, and the Ada placement revision when an Ada card has host use (`--ada-host-use`).
+A host with a selected Blackwell card (`--blackwell-vfs N`) also uses the two Blackwell VF count revisions.
+Every host also uses the type table acceptance revision.
+A host whose display is on an Ada or Ampere boot display GPU (`--display-idx39`) also uses the display change.
+Every host also uses the OpenGL change of the plugin.
+One host module and one plugin serve every card on the host. The same module and plugin also serve an Ampere card with no Ada card beside it.
 The VF count revision makes every TU/GA/AD card bound to the module present 4 VFs. See [Combining generations](devices.md#combining-generations).
 
 | Revision | On an Ada card | On an Ampere card |
 |---|---|---|
 | Scheduler | needed | needed |
-| Probe gate | needed. The stock check rejects an architecture above `0x17`, and Ada is `0x19` | inert. An Ampere card is architecture `0x17`, so the check never rejected it |
-| VF count | forces 4 total VFs | forces 4 total VFs, which is what an Ampere card uses |
-| Plugin placement change | needed | not reached: Ampere takes another path |
-| Plugin framebuffer change | gives each VF the host framebuffer of 4 VFs, not of the type's `maxVgpus` | not reached: Ampere takes another path |
-| Ada placement change (only when an Ada card is selected) | needed, so that a VM takes free video memory and no fixed slot | applied to the module as a whole |
+| Probe gate | needed | inert |
+| VF count | forces 4 total VFs | forces 4 total VFs |
+| Ada placement change (only when an Ada card has host use) | needed with host use | part of the shared module on a host that also has an Ada card with host use |
+| Ada slot change (only when an Ada card is selected) | needed | part of the shared module on a host that also has a selected Ada card |
+| Type table acceptance | needed for the scaled counts | needed for the scaled counts |
+| Display change (only when the host display is on an Ada or Ampere boot display GPU) | keeps the host display working on the boot display GPU | carried when the Ampere card is the boot display GPU, as in 0.4.x |
+| OpenGL change | removes the guest OpenGL pauses | removes the guest OpenGL pauses |
 
-The order, which `install` follows:
+- **Probe gate:** the stock check rejects an architecture above `0x17`, and Ada is `0x19`. An Ampere card is architecture `0x17`, so the check did not reject it.
+- **VF count:** 4 total VFs is what an Ampere card uses.
+- **Ada placement change:** a VM takes free video memory and no fixed slot.
+- **Ada slot change:** each fixed slot is sized as on NVIDIA's datacenter boards. An Ampere card takes another path, so it does not reach it.
+
+`install` applies the revisions in this order:
 
 1. Scheduler workaround: `geforce-sriov-patch apply` on the stock object.
 2. Probe gate: `geforce-sriov-patch ada apply` on that output.
 3. VF count: `geforce-sriov-patch ada apply` on the output of step 2.
-4. Placement change: `geforce-sriov-patch ada apply` on a copy of the stock plugin.
-5. Framebuffer change: `geforce-sriov-patch ada apply` on that output. The result is the patched
-   plugin copy, which serves every card on the host.
-6. Ada placement change, only when an Ada card is selected: `geforce-sriov-patch ada apply` on the object from step 3.
-   The result is the final host object.
+4. OpenGL change: `geforce-sriov-patch ada apply INPUT NEWOUTPUT --row plugin-gr-caps` on a copy of the stock plugin.
+   The output of this step is the patched plugin copy, which serves every card on the host.
+5. Ada placement change, only when an Ada card has host use: `geforce-sriov-patch ada apply` on the object from step 3.
+6. Ada slot change, only when an Ada card is selected: `geforce-sriov-patch ada apply INPUT NEWOUTPUT --row ada-slot` on the object from step 3 or 5.
+7. Blackwell VF count changes, only when a Blackwell card is selected: `geforce-sriov-patch ada apply INPUT NEWOUTPUT --row blackwell-vf-count-1 --vf-count N` on the last object of steps 3, 5 and 6, then the same with `--row blackwell-vf-count-2` on its output.
+8. Type table acceptance: `geforce-sriov-patch ada apply INPUT NEWOUTPUT --row type-table-accept` on the last object of steps 3, 5, 6 and 7.
+9. Display change, only when the host display is on an Ada or Ampere boot display GPU: `geforce-sriov-patch ada apply INPUT NEWOUTPUT --row display-idx39` on the object from step 8.
+   The last object of these steps is the final host object.
 
-Revert the host object in the opposite order.
-Run `ada revert` once for each `ada apply` of the host object, each time on the previous output.
-That is two runs, or three with the placement row.
-Then run `geforce-sriov-patch revert PATCHED STOCK NEWOUTPUT`.
-
-Each step accepts only the output of the step before, so the scheduler commands refuse an object that carries the probe gate or the VF count.
-`ada apply` on the stock object also works.
-It writes a gate-only object that the scheduler commands refuse.
-Its SHA-256 is `ed3efee68582f4fa9f120cf6c28138d8642db93ff0e6ba07ab0d6d7bf1b9823b`.
-Undo it with `ada revert` and start again in the order above.
-Restoring the stock module from your own backup also works.
+Each step accepts only the output of the step before it, so the scheduler commands refuse an object that carries the probe gate or the VF count.
+`ada apply` on the stock object also works. It writes a gate-only object, which the scheduler commands refuse. Restoring the stock module from your own backup, or starting again from the untouched stock object, undoes it.
 See [Reverting](#reverting) for details.
 
 ## Compare with a stock build
 
 The comparison shows that the rebuilt module differs from the stock one only at the revision sites.
-`install` takes the installed stock module and extracts the code (`.text`) of that module and of the module it built.
-It then compares the two.
+`install` extracts the code (`.text`) of the installed stock module and of the module it built, and compares the two.
 You can repeat the comparison by hand. This example uses the patched tree in `/var/tmp/nvidia-$VER-patched` from [The manual path](#the-manual-path):
 
 ```sh
@@ -347,22 +313,25 @@ cmp -l /var/tmp/stock.text /var/tmp/patched.text
 ```
 
 `cmp -l` prints one line per differing byte: the one-based position in decimal, then the two bytes in octal.
-For a build without display modules, `install` requires the differing bytes to be exactly the patch sites with exactly the patched bytes.
-It finds each site from the function of NVIDIA's code that holds it, which the patch tool reports for the revision, and the offset inside that function.
+For every build without `client-accept.patch`, `install` requires the differing bytes to be exactly the patch sites, with exactly the patched bytes.
+It finds each site from the function of NVIDIA's code that holds it, which the patch tool reports for the revision (`function=` and `function_offset=`), plus the offset inside that function.
 The function is looked up in the symbol table of the built module, so the absolute position of a site in `.text` can differ between kernels.
-A kernel that changes the code compiled before NVIDIA's object moves every site by the same amount, and nothing else changes.
-A build with the display modules is not compared at these sites.
-The check of the display revision always runs.
-Only a confirmed-inputs build must also end at the recorded object chain digest.
-A plain build has the first three of these sites.
-A build with an Ada card selected has all four:
+If a kernel changes the code compiled before NVIDIA's object, every site moves by the same amount and nothing else changes.
+For a host console build that carries `client-accept.patch`, `install` checks instead that the built `.text` holds the patched byte at each of these sites.
+A plain build has the first four sites of this list. A build with an Ada card selected also has the Ada slot site, and the Ada placement site when an Ada card has host use. A build with a Blackwell card selected also has the two Blackwell VF count sites, `31 c0 b0 N` in place of `0f b7 45 06` (N is the VF count). A build with the display change also has its five call bytes:
 
-| Site (function and offset inside it) | Stock → built | Revision |
+| Site | Stock → built | Revision |
 |---|---|---|
-| `_nv039075rm` + `0x44` | `0f b7 45 06` → `31 c0 b0 04` | VF count |
-| `_nv052453rm` + `0x28` | `75 76` → `90 90` | scheduler |
-| `rm_is_supported_device` + `0x1cf` | `75 7f` → `90 90` | probe gate |
-| `_nv042355rm` + `0x7f6` | `01` → `00` | Ada placement change (an Ada card selected only) |
+| The VF-info routine | `0f b7 45 06` → `31 c0 b0 04` | VF count |
+| The PMU-service callback | `75 76` → `90 90` | scheduler |
+| `rm_is_supported_device` | `75 xx` → `90 90` (`75 7f` in 580.159.01) | probe gate |
+| The per-entry check of NVIDIA's type table | `85 c0` → `31 c0` | type table acceptance |
+| The routine that stores `homogeneousPlacementSupported` | `01` → `00` | Ada placement change (an Ada card with host use only) |
+| The branch to the GSP guest framebuffer formula | `0f 85 rel32` → `e9 (rel32+1) 90` | Ada slot change (an Ada card selected only) |
+| Two routines that cache the card's total VF count | `0f b7 45 06` → `31 c0 b0 N` | Blackwell VF count (a Blackwell card selected only) |
+| The display-engine routine that calls the vGPU host check | `e8 rel32` → `31 c0 90 90 90` | Display change (the host display on an Ada or Ampere boot display GPU only) |
+
+The four bytes after the call's `e8` are the call's displacement, which NVIDIA's module may already hold resolved, so the comparison accepts any old byte there, and no difference where that byte already is the new one. The built module must hold the new byte at each of the five.
 
 Any other difference, or `.text` sections of different sizes, means the build is not the expected one.
 The step then refuses before it installs anything and names the first unexpected offset.
@@ -374,118 +343,97 @@ The step then checks that these are in place:
 - the patched plugin copy
 - this kernel's backup of the stock module, which differs from the build at exactly the sites above
 
-If they are, the step writes the record for this kernel and ends without a change to NVIDIA's files.
-A copy from an earlier install with the placement change only is replaced with the patched plugin copy.
-Otherwise it refuses and tells you to reinstall the stock module first.
-It also names `--driver=skip`, which keeps the installed module as it is and installs the rest.
+If they are, the step writes the record for this kernel and ends without changing NVIDIA's files.
+If they are not, the step refuses and tells you to reinstall the stock module first. It also names `setup --skip-driver`, which keeps the installed module as it is and installs the rest.
 
-## Display and host CUDA builds
+<a id="display-and-host-cuda-builds"></a>
 
-By default `install` builds only `nvidia.ko`.
-Two optional builds add modules and need NVIDIA files beyond the host driver. See [What to download](installation.md#what-to-download):
+## Host console and host CUDA builds
 
-| Build | Switch | Modules added | Needs |
-|---|---|---|---|
-| Display | `display=auto` or `display=on` with a selected GPU that takes the display modules, or `--display`. The boot display GPU always does. It is the card that shows the BIOS/UEFI screen at power-on | `nvidia-modeset`, `nvidia-drm` | the Linux driver package and NVIDIA's public kernel module source |
-| Host CUDA | `--host-cuda` (off by default) | `nvidia-uvm` | the Linux driver package |
+By default, `install` builds only `nvidia.ko`.
+Two optional builds add modules and need NVIDIA software beyond the host driver. See [What to download](getting-started.md#what-to-download):
 
-Both builds need the Linux driver package.
-The display build also needs NVIDIA's public kernel module source:
+| Build | Switch | Modules added |
+|---|---|---|
+| Host console | `display=boot-gpu`; `--display=boot-gpu\|off` (off by default) | `nvidia-modeset`, `nvidia-drm` |
+| Host CUDA | `host_cuda=on`; `--host-cuda=on\|off` (off by default) | `nvidia-uvm` |
 
-- `--companion-file PATH` or `--companion-source DIR`: the Linux driver package, either the `.run` file or an extracted directory.
-  It is NVIDIA's Linux driver 580.159.03.
-  That is either the vGPU guest driver from the vGPU software 19.5 download (`NVIDIA-Linux-x86_64-580.159.03-grid.run`) or NVIDIA's GeForce Linux driver (`NVIDIA-Linux-x86_64-580.159.03.run` from `https://download.nvidia.com/XFree86/Linux-x86_64/580.159.03/`).
-- `--nvkms-source PATH`: NVIDIA's public kernel module source at tag 580.159.03, as a directory or a tarball. It comes from [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules). NVKMS is its display mode-setting part.
+- The host console build runs when the boot display GPU is selected and the host display is on (`display=boot-gpu`). That is the card that shows the BIOS/UEFI screen at power-on. No other selected GPU takes the host console modules.
+- Host CUDA needs the Linux driver package, which supplies the CUDA libraries.
+
+Both builds need the Linux driver package. The host console build also needs NVIDIA's public kernel module source.
+
+- The Linux driver package is the Linux guest driver of NVIDIA's vGPU software download (`NVIDIA-Linux-x86_64-580.159.03-grid.run` in vGPU software 19.5). `setup` takes it from the download ([What to download](getting-started.md#what-to-download)).
+  It is a Linux driver of the R580 family (580.x), for example 580.159.03.
+- NVIDIA's public kernel module source at a 580.x tag, for example 580.159.03, as a folder or a tarball. `setup` downloads the source at tag 580.159.03 over HTTPS and checks it against the SHA-256 that its version table records, or takes it with `--nvkms-source PATH`. It comes from [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules). NVKMS is its display mode-setting part.
 
 Each of these declares its version, and `install` records it.
 
 ```mermaid
 flowchart LR
-    host["Host package<br/>nv-kernel.o_binary"] --> rev["Byte patches<br/>(plus display-idx39 for display)"]
+    host["Host package<br/>nv-kernel.o_binary"] --> rev["Byte patches"]
     second["Linux driver package"] --> stage["Staged source tree"]
     nvkms["NVKMS source<br/>(display only)"] --> stage
     rev --> stage
     stage --> mods["nvidia.ko<br/>nvidia-modeset, nvidia-drm<br/>nvidia-uvm"]
 ```
 
-A display build differs from the plain build in these ways:
+A host console build differs from the plain build in these ways:
 
-- It makes a fourth object byte patch, `display-idx39`.
-  The patch is made on the output of the VF-count patch, or on the output of the Ada placement change when an Ada card is selected.
-  `geforce-sriov-patch display list|inspect INPUT|apply INPUT NEWOUTPUT|revert PATCHED NEWOUTPUT` runs it.
-  `display list` prints the recorded digests.
 - It stages the source files of the Linux driver package and of the public source into a copy of the tree.
-  It then applies the source patches that ship in `driver-patches/`: `gpu-allow` and `allocation-threshold`.
-  `gpu-allow` is a GPU-ID allowlist for the DRM driver. DRM is the Linux graphics subsystem.
-  `allocation-threshold` is an allocation threshold.
-  When the version of the Linux driver package differs from the host driver's, the build also applies the third patch, `client-accept`.
-  It lets the driver accept the programs of exactly that version.
-  `modinfo` shows `gs_client_accept` for a build that has it.
-  See [What install adds](installation.md#what-install-adds) for details.
-  If that patch does not fit the source, the build goes ahead without it and NVIDIA's graphics libraries are not installed.
-- It does **not** use the patch-site comparison, because the source patches change `.text` on purpose.
-  A build of confirmed inputs must end at the recorded object chain digest, and the finished `nvidia.ko` must carry the display change.
-  A display change admitted by its anchors is accepted and recorded as unconfirmed.
+- It applies `driver-patches/gpu-allow.patch`, a GPU-ID allowlist with the same `gpu_allow` parameter in the DRM driver (`nvidia-drm`) and in NVIDIA's display core (`nvidia-modeset`). DRM is the Linux graphics subsystem. Activation names the GPUs that get KMS. `nvidia-drm` creates no DRM device for any other GPU, and `nvidia-modeset` refuses to open any other GPU, whichever program asks: `nvidia-drm`, the display server or another program that uses `/dev/nvidia-modeset`. Each hunk must match exactly once; a source tree that it does not fit is refused with the reason.
+- When the boot display GPU is an Ada or Ampere card, the host object also carries the display change ([The display change](#the-display-change)).
+- When the version of the Linux driver package differs from the host driver's, it applies `driver-patches/client-accept.patch`, which lets the driver accept the programs of exactly that version. `modinfo` shows `gs_client_accept` for a build that has it. See [What install adds](host.md#what-install-adds) for details.
+  - Each hunk of the patch must match exactly once.
+  - If it does not fit the source, the build goes ahead without it, and NVIDIA's graphics libraries are not installed.
+- With `client-accept.patch` applied, it does **not** use the patch-site comparison, because the source patch moves `.text`. The built `nvidia.ko` must hold the patched byte at every patch site instead.
 - Its ABI check is the full one.
   It uses the sibling modules' own `Module.symvers` as a second symbol provider.
   It also requires `nvidia-modeset` to carry the NVKMS version of the public source.
 
 `install` records the result in `/var/lib/geforce-sriov/driver-build`.
-The record holds the versions of the host package, the Linux driver package and the public kernel module source, and a confirmation value.
-The value is `confirmed-inputs` when the host package, the Linux driver package, the source and every byte patch match the recorded digests and versions.
-Otherwise it is `unconfirmed`.
-A host version other than 580.159.01 is recorded as unconfirmed, and `install` prints the best-effort notice for it.
+The record holds the versions of the host package, the Linux driver package and the public kernel module source, the SHA-256 of each input and the modules built.
 `status` shows the record.
+
 The manual path below covers the plain build only.
 
 ## After a kernel or NVIDIA driver update
 
-The patch is not applied automatically, and DKMS does not know about it.
+DKMS does not know about the patch, and DKMS alone does not apply it.
 After an update:
 
 1. **New kernel, same driver.** DKMS builds a stock `nvidia.ko` for the new kernel.
    The kernel hook rebuilds the patched module for that kernel by itself.
-   If `status` shows its report, run `sudo geforce-sriov rebuild --kernel RELEASE`, then power the machine off and on.
-   On the manual path, repeat the rebuild with `KERNEL_UNAME` set to the new kernel and install the result before booting it.
+   If `status` shows a report, run `sudo geforce-sriov rebuild --kernel RELEASE`, then reboot the machine.
+   On the manual path, repeat the rebuild with `KERNEL_UNAME` set to the new kernel, and install the result before you boot it.
 2. **New NVIDIA driver version.** A reinstalled or upgraded host package installs a stock module.
-   A version without a recorded digest is built best effort when the code it patches is found.
-   See [Supported inputs](#supported-inputs) for details.
-   580.159.01 is the only confirmed version.
-   When an Ada card is selected and the code window of the Ada placement change is not found, `install` stops and installs nothing.
-   It names the confirmed version, 580.159.01.
-   Either keep the stock module, where the stall can return, or stay on 580.159.01.
+   `install` builds any 580.x version when it finds each patch site exactly once. See [Supported inputs](#supported-inputs) for details.
+   When a site is not found, `install` stops and installs nothing, and names the site.
+   Either keep the stock module, where the stall can return, or use another 580.x build, for example 580.159.01, one of the versions this release supports.
    Do not patch it by hand.
-
-   `geforce-sriov status` prints `driver: NVIDIA's driver X is not guaranteed to work; confirmed versions: 580.159.01.` for another host driver version.
-   This is not a failure.
-   It also reports whether the identity hook acts on the loaded build.
-   On any other build the hook passes every call through.
-3. **Replace the module only while no VF exists.** The simplest safe order is to install the patched file and power the machine off and on.
-   The boot loads the livepatch module and then `nvidia`, and the activate unit then creates the VFs on the patched module.
+3. **Replace the module only while no VF exists.** The simplest safe order is to install the patched file and reboot the machine.
+   The boot loads the livepatch module (see the [Glossary](glossary.md)) and then `nvidia`, and the activate unit creates the VFs on the patched module.
 
 `install` records the build it installed in `/var/lib/geforce-sriov/driver-build`.
-`status` compares the build ID of the installed `nvidia.ko` with that record and reports it.
-`activate` refuses when the record does not name the installed `nvidia.ko` for the running kernel.
-This includes a record written for another kernel.
-`install` on the running kernel rewrites the record.
-With no record at all (`--driver=skip`), `activate` only warns.
+`status` compares the build ID of the installed `nvidia.ko` with that record and reports the result.
+`activate` refuses when the record does not name the installed `nvidia.ko` for the running kernel. That includes a record written for another kernel. Running `rebuild` for the running kernel rewrites the record.
+With no record at all (`--skip-driver`), `activate` only warns.
 
 ## Reverting
 
-`geforce-sriov uninstall` restores the stock `nvidia.ko` when the installed module is still the one `install` wrote, and leaves a module that has changed since.
-It also points `libnvidia-vgpu.so` back at `libnvidia-vgpu.so.580.159.01`, removes the patched plugin copy and removes `/etc/modprobe.d/geforce-sriov-nvidia.conf`.
-Another file of yours that sets the option stays.
-After a successful restore it removes the running kernel's backup from `/var/lib/geforce-sriov/stock/`. It then removes `/var/lib/geforce-sriov/build/` and `/var/lib/geforce-sriov/stock/` when they are empty.
-For each other kernel whose backup stays, it prints a `restore <kernel release>: cp … && depmod -a <kernel release>` line. That line puts NVIDIA's module back for that kernel.
-Power the machine fully off, then on afterwards.
+`geforce-sriov uninstall` restores the stock `nvidia.ko` when the installed module is still the one `install` wrote. It leaves a module that has changed since.
+It also points `libnvidia-vgpu.so` back at the stock `libnvidia-vgpu.so.<version>`, removes the patched plugin copies, and removes `/etc/modprobe.d/geforce-sriov-nvidia.conf` and `/etc/modprobe.d/geforce-sriov-registry.conf`. Another file of yours that sets the option stays.
+After a successful restore, it removes the running kernel's backup from `/var/lib/geforce-sriov/stock/`. It then removes `/var/lib/geforce-sriov/build/` and `/var/lib/geforce-sriov/stock/` when they are empty.
+For each other kernel whose backup stays, it prints a restore command. The command copies that kernel's backup over NVIDIA's module and runs `depmod -a` for that kernel, which puts NVIDIA's module back there.
+Reboot the machine afterwards. The stock module refuses GeForce cards, so after a revert they have no NVIDIA driver until you install one that supports them.
 
 When restoring fails, `uninstall` exits 1 and keeps the driver-step script `geforce-sriov-driver` and the backup in `/var/lib/geforce-sriov/stock/`.
-It prints the reason and the two ways to finish by hand:
+It prints the reason and the ways to finish by hand:
 
 - Run `geforce-sriov-driver --restore` after fixing the failure.
 - Copy the kernel's backup over `nvidia.ko`, run `depmod -a <kernel release>`, and do the rest of the steps below.
 - If `geforce-sriov-driver` changed since install, `uninstall` does not run it.
-  Check the file, or restore the installed copy with `geforce-sriov install` and run `uninstall` again.
+  Check the file, or put the installed copy back as the message says, then run `uninstall` again.
   Alternatively, copy the backup as described above.
 
 To revert by hand:
@@ -493,33 +441,28 @@ To revert by hand:
 1. Copy the stock `nvidia.ko` (your backup, or `/var/lib/geforce-sriov/stock/<kernel release>/nvidia.ko`)
    back to the path `modinfo -k <kernel release> -n nvidia` prints, and run
    `depmod -a <kernel release>`.
-2. Point `libnvidia-vgpu.so` back at `libnvidia-vgpu.so.580.159.01` (for example
-   `ln -sfn libnvidia-vgpu.so.580.159.01 /usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so`).
-3. Remove `/etc/modprobe.d/geforce-sriov-nvidia.conf`.
-4. Power the machine fully off, then on.
+2. Point `libnvidia-vgpu.so` back at `libnvidia-vgpu.so.<version>` (for example
+   `ln -sfn libnvidia-vgpu.so.<version> /usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so`).
+3. Remove `/etc/modprobe.d/geforce-sriov-nvidia.conf`, and `/etc/modprobe.d/geforce-sriov-registry.conf` when it exists.
+4. Reboot the machine.
 
 Rebuilding from the untouched `/usr/src/nvidia-<version>` tree also works.
 
-To restore a stock object from a patched one, `geforce-sriov-patch revert PATCHED STOCK NEWOUTPUT`
-checks the pair first. For a host object with several revisions, run
-`geforce-sriov-patch ada revert PATCHED NEWOUTPUT` once for each `ada apply` of the host object, each time on the previous output.
-That is twice, or three times with the Ada placement change.
-Then run `revert` on the last output.
-See [Which revisions to make](#which-revisions-to-make) for the order.
+To restore a stock object from a patched one, `geforce-sriov-patch revert PATCHED STOCK NEWOUTPUT` checks the pair first. It handles the scheduler revision. For a host object with more revisions, use your stock copy of the object: the stock tree stays untouched.
 
 ## The manual path
 
 Choose the manual path if you prefer to change NVIDIA's files yourself.
-`geforce-sriov install --driver=skip` installs everything else and leaves NVIDIA's module, the plugin and the modprobe option to you.
-Do the steps below once, before the power cycle in the [installation guide](installation.md#cold-boot).
-On 580.159.01, `activate` refuses until the module, the plugin copy and the GSP-off option are in place.
-On another host driver version, which is **not guaranteed to work**, it warns and continues.
-Adapt the paths.
+
+`sudo ./geforce-sriov setup --skip-driver` in the source folder installs everything else and leaves NVIDIA's module, the plugin and the modprobe option to you.
+Do the steps below once, before the reboot in the [installation guide](getting-started.md#first-boot).
+`activate` refuses until the module, the plugin copy and the `NVreg_EnableGpuFirmware=0` option are in place.
+Adapt the paths to your system.
 
 ### Rebuild NVIDIA's module
 
 The vGPU-KVM host package installed with DKMS places its kernel source in `/usr/src/nvidia-<version>`. The closed object is at `nvidia/nv-kernel.o_binary`.
-Build the patched module from a copy of that tree and keep the stock tree untouched.
+Build the patched module from a copy of that tree, and leave the stock tree untouched.
 
 ```sh
 GS=$HOME/geforce-sriov       # this repository, after `make`; adapt
@@ -531,31 +474,33 @@ cd /var/tmp/nvidia-$VER-patched
 "$GS"/driver/geforce-sriov-patch apply nvidia/nv-kernel.o_binary /var/tmp/nv-kernel.o_binary.patched
 "$GS"/driver/geforce-sriov-patch ada apply /var/tmp/nv-kernel.o_binary.patched /var/tmp/nv-kernel.o_binary.gate
 "$GS"/driver/geforce-sriov-patch ada apply /var/tmp/nv-kernel.o_binary.gate /var/tmp/nv-kernel.o_binary.ada
-# Only when an Ada card is selected: the Ada placement change (row 6)
+# Only when an Ada card has host use: the Ada placement change (row 3)
 "$GS"/driver/geforce-sriov-patch ada apply /var/tmp/nv-kernel.o_binary.ada /var/tmp/nv-kernel.o_binary.place
-# Without the placement step (no Ada card), install the .ada file; with it, use the .place file in its place
-cp /var/tmp/nv-kernel.o_binary.ada nvidia/nv-kernel.o_binary   # with an Ada card: cp /var/tmp/nv-kernel.o_binary.place nvidia/nv-kernel.o_binary
-"$GS"/driver/geforce-sriov-patch ada inspect nvidia/nv-kernel.o_binary   # after rows 1-3 only: row 6: ada-placement: …; file at input state; after the full chain: row 6: ada-placement: …; file at output state
+# Only when an Ada card is selected: the Ada slot change (row 4), on the .place file, or on the .ada file without host use
+"$GS"/driver/geforce-sriov-patch ada apply /var/tmp/nv-kernel.o_binary.place /var/tmp/nv-kernel.o_binary.slot --row ada-slot
+# Copy the last file you made into the tree: .ada without an Ada card, .slot with one
+cp /var/tmp/nv-kernel.o_binary.slot nvidia/nv-kernel.o_binary   # without an Ada card: cp /var/tmp/nv-kernel.o_binary.ada nvidia/nv-kernel.o_binary
+"$GS"/driver/geforce-sriov-patch ada inspect nvidia/nv-kernel.o_binary   # after rows 1-2 only: row 3 (ada-placement) is at its input state; after the placement step: row 3 is at its output state
 
 make -j"$(nproc)" NV_EXCLUDE_BUILD_MODULES= KERNEL_UNAME="$(uname -r)" modules
 ```
 
-For 580.159.01, the first `inspect` prints:
+The first `inspect` reports that the file is stock and names the stall workaround, with the function and the file offset it found.
 
-```text
-580.159.01: stock; stall workaround; function _nv052453rm; file offset 0x9f2588
-```
+The first `ada apply` reports row 1 (`module-gate`) at its input state, and the second reports row 2 (`vf-count`) at its input state.
+With the placement step, the next one reports row 3 (`ada-placement`) at its input state, and the slot step reports row 4 (`ada-slot`) at its input state.
+The plain `inspect` refuses the final file, because that file carries more than the scheduler change.
 
-The first `ada apply` prints `row 2: module-gate: …; file at input state`, and the second prints `row 3: vf-count: …; file at input state`.
-With the placement step the next one prints `row 6: ada-placement: …; file at input state`.
-The plain `inspect` refuses the final file, because it carries more than the scheduler change.
+Skip both Ada steps on a host with no Ada card.
+With an Ada card, make the slot step always, and the placement step only when the card has host use (the host display on it, or host CUDA). Without the placement step the card keeps NVIDIA's fixed slots, and a host program in the slot of a stopped VM keeps that VM from starting. Without the slot step a fixed slot is larger than the scaled counts allow.
 
-Skip the placement step on a host with no Ada card.
-With an Ada card, leaving it out gives NVIDIA's fixed slots: a host program in the slot of a stopped VM keeps that VM from starting.
+With a Blackwell card, make the two Blackwell VF count changes on the last file before you copy it into the tree: `"$GS"/driver/geforce-sriov-patch ada apply INPUT NEWOUTPUT --row blackwell-vf-count-1 --vf-count N`, then the same with `--row blackwell-vf-count-2` on its output. N is the card's VF count, or the largest count when there are several Blackwell cards. See [The ada commands](#the-ada-commands).
+
+Make the type table acceptance change last, on the object of the steps before it and before you copy it into the tree: `"$GS"/driver/geforce-sriov-patch ada apply INPUT NEWOUTPUT --row type-table-accept`. Without it NVIDIA's daemon drops every scaled entry of the type table.
 
 The build writes `nvidia.ko` and `nvidia-vgpu-vfio.ko` to the top of the copied tree.
 Only `nvidia.ko` contains the patched object, so the installed `nvidia-vgpu-vfio.ko` stays as it is.
-Compare the result with a stock build before installing it. See [Compare with a stock build](#compare-with-a-stock-build).
+Compare the result with a stock build before you install it. See [Compare with a stock build](#compare-with-a-stock-build).
 
 ### Install the patched module
 
@@ -568,36 +513,27 @@ cp /var/tmp/nvidia-$VER-patched/nvidia.ko "$M"
 sha256sum "$M" /var/tmp/nvidia-$VER-patched/nvidia.ko   # both sums must be equal
 ```
 
-- Keep the backup outside `/lib/modules`, so `depmod` and `modprobe` never pick it up.
-- Replacing the file under the same name needs no `depmod`. If `modinfo -n` names a compressed file
-  (`nvidia.ko.xz`, `nvidia.ko.zst`), skip the two `cp` lines. Move that file to your backup location,
-  copy the patched module into the same directory as `nvidia.ko`, and run `depmod <kernel>`.
+- Keep the backup outside `/lib/modules`, so `depmod` and `modprobe` do not pick it up.
+- Replacing the file under the same name needs no `depmod`. If `modinfo -n` names a compressed file (`nvidia.ko.xz`, `nvidia.ko.zst`), skip the two `cp` lines. Move that file to your backup location, copy the patched module into the same directory as `nvidia.ko`, and run `depmod <kernel>`.
 - One driver serves every GPU in the host, so the patched module applies to all of them.
 - The patched module is built for one kernel, so rebuild it for each kernel you boot.
 
 ### Make and place the plugin copy
 
-Make the two plugin revisions in order on a copy of the stock plugin.
-The stock plugin is `libnvidia-vgpu.so.580.159.01`, SHA-256 `7e52b76d…`.
-Make the placement change first, then the framebuffer change on its output.
-Check each result against its plugin row of [Revisions](#revisions).
-Put the final copy next to the stock plugin under a name of your choice, and point the symlink `libnvidia-vgpu.so` at it:
+Make the OpenGL change on a copy of the stock plugin, `libnvidia-vgpu.so.<version>`.
+Name the result `libnvidia-vgpu.so.<version>.geforce-sriov`, put it next to the stock plugin, and point the symlink `libnvidia-vgpu.so` at it. Do not use another name: NVIDIA's plugins all share one SONAME, so `ldconfig` can point the link at any `libnvidia-vgpu.so.*` file in that directory, and a later `install` or `rebuild` refuses while another such file sits there.
 
 ```sh
-"$GS"/driver/geforce-sriov-patch ada apply libnvidia-vgpu.so.580.159.01 /var/tmp/libnvidia-vgpu.so.placement
-sha256sum /var/tmp/libnvidia-vgpu.so.placement    # 7ddfad45…
-"$GS"/driver/geforce-sriov-patch ada apply /var/tmp/libnvidia-vgpu.so.placement /var/tmp/libnvidia-vgpu.so.patched
-sha256sum /var/tmp/libnvidia-vgpu.so.patched      # aa4fdeb5…, the patched plugin copy
+# The OpenGL change (row 8)
+"$GS"/driver/geforce-sriov-patch ada apply libnvidia-vgpu.so.$VER /var/tmp/libnvidia-vgpu.so.patched --row plugin-gr-caps
 ```
 
-The first `ada apply` prints `row 4: plugin-mixed: …; file at input state`, and the second prints `row 5: plugin-div4: …; file at input state`.
-Only the second file is the copy to install.
-`activate` refuses the first one.
+`ada apply` reports the row at its input state.
+Only the `.patched` file is the copy to install.
 
-### Turn GSP off
+### Run on the host CPU
 
-The driver must run with GSP off, so that it runs on the CPU.
+The driver must run on the host CPU.
 Load the module with `NVreg_EnableGpuFirmware=0`, for example with `options nvidia NVreg_EnableGpuFirmware=0` in a file in `/etc/modprobe.d/`.
-On 580.159.01 `activate` refuses otherwise.
-On another host driver version, which is **not guaranteed to work**, it warns.
-A later `install` without `--driver=skip` accepts and keeps an existing file that sets the option to `0`. It refuses one that sets any other value.
+`activate` refuses otherwise.
+A later `install` without `--skip-driver` accepts and keeps an existing file that sets the option to `0`. It refuses one that sets any other value.

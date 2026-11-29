@@ -10,7 +10,7 @@
 # DISPLAY and CUDA are 0 or 1; neither set is the plain build and refuses here.
 # A component the host tree already contains, a shared common file that differs,
 # an existing DEST and an unsafe archive all refuse before DEST is created.
-# idx 39 must already have been applied to the host object by the caller.
+# The caller copies its patched host object into DEST after staging.
 #
 # gs_stage_manifest DISPLAY CUDA H P prints the staged module list, then one
 # stamp and define record per module; nvkms-core is an object inside
@@ -189,7 +189,7 @@ gs_stage_tree() (
     python3 - "$host/common" "$companion/common" "$work/tree/common" <<'PY' || return 3
 import os, shutil, sys
 from pathlib import Path
-host, extra, dst = map(Path, sys.argv[1:])
+host, extra, dst = map(Path, sys.argv[1:4])
 try:
     for base, dirs, files in os.walk(extra, followlinks=False):
         for name in dirs + files:

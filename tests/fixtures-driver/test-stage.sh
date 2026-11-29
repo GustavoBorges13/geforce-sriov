@@ -114,17 +114,34 @@ for patch in patches.glob('*.patch'):
 PY
 cp -a "$tmp/patch-tree" "$tmp/applied"
 gs_apply_source_patch "$tmp/applied" "$root/driver-patches/gpu-allow.patch"
-gs_apply_source_patch "$tmp/applied" "$root/driver-patches/allocation-threshold.patch"
-grep -F '#define KMALLOC_LIMIT 131072' "$tmp/applied/nvidia/os-interface.c" >/dev/null
 grep -F 'gs_gpu_selected(gpu_info->gpuInfo.gpu_id)' "$tmp/applied/nvidia-drm/nvidia-drm-drv.c" >/dev/null
+grep -F 'module_param_named(gpu_allow, gs_gpu_allow, charp, 0444);' "$tmp/applied/nvidia-modeset/nvidia-modeset-linux.c" >/dev/null
+grep -F 'if (!gs_gpu_selected(gpuId)) {' "$tmp/applied/nvidia-modeset/nvidia-modeset-linux.c" >/dev/null
+gs_apply_source_patch "$tmp/applied" "$root/driver-patches/client-accept.patch"
+grep -F 'MODULE_INFO(gs_client_accept, GS_CLIENT_ACCEPT);' "$tmp/applied/nvidia/nv.c" >/dev/null
+grep -F 'gs_v->cmd = NV_RM_API_VERSION_CMD_RELAXED;' "$tmp/applied/nvidia/nv.c" >/dev/null
 # A second application refuses: the anchors it needs are gone.
+rc=0; gs_apply_source_patch "$tmp/applied" "$root/driver-patches/client-accept.patch" 2>"$tmp/error" || rc=$?
+[ "$rc" -eq 3 ] && grep -F 'found 0' "$tmp/error" >/dev/null
 rc=0; gs_apply_source_patch "$tmp/applied" "$root/driver-patches/gpu-allow.patch" 2>"$tmp/error" || rc=$?
 [ "$rc" -eq 3 ] && grep -F 'found 0' "$tmp/error" >/dev/null
 # Unrelated leading lines shift every anchor and the patch still applies.
-mkdir -p "$tmp/shifted/nvidia-drm"
+mkdir -p "$tmp/shifted/nvidia"
+{ printf 'junk one\njunk two\njunk three\n'; cat "$tmp/patch-tree/nvidia/nv.c"; } > "$tmp/shifted/nvidia/nv.c"
+gs_apply_source_patch "$tmp/shifted" "$root/driver-patches/client-accept.patch"
+grep -F 'gs_v->cmd = NV_RM_API_VERSION_CMD_RELAXED;' "$tmp/shifted/nvidia/nv.c" >/dev/null
+mkdir -p "$tmp/shifted/nvidia-drm" "$tmp/shifted/nvidia-modeset"
 { printf 'junk one\njunk two\njunk three\n'; cat "$tmp/patch-tree/nvidia-drm/nvidia-drm-drv.c"; } > "$tmp/shifted/nvidia-drm/nvidia-drm-drv.c"
+{ printf 'junk one\njunk two\njunk three\n'; cat "$tmp/patch-tree/nvidia-modeset/nvidia-modeset-linux.c"; } > "$tmp/shifted/nvidia-modeset/nvidia-modeset-linux.c"
 gs_apply_source_patch "$tmp/shifted" "$root/driver-patches/gpu-allow.patch"
 grep -F 'gs_gpu_selected(gpu_info->gpuInfo.gpu_id)' "$tmp/shifted/nvidia-drm/nvidia-drm-drv.c" >/dev/null
+grep -F 'if (!gs_gpu_selected(gpuId)) {' "$tmp/shifted/nvidia-modeset/nvidia-modeset-linux.c" >/dev/null
+# A tree without the nvidia-modeset file is refused, and its nvidia-drm file is left as it was.
+mkdir -p "$tmp/no-modeset/nvidia-drm"
+cp "$tmp/patch-tree/nvidia-drm/nvidia-drm-drv.c" "$tmp/no-modeset/nvidia-drm/"
+rc=0; gs_apply_source_patch "$tmp/no-modeset" "$root/driver-patches/gpu-allow.patch" 2>"$tmp/error" || rc=$?
+[ "$rc" -eq 3 ] && grep -F 'nvidia-modeset/nvidia-modeset-linux.c: missing' "$tmp/error" >/dev/null
+cmp "$tmp/patch-tree/nvidia-drm/nvidia-drm-drv.c" "$tmp/no-modeset/nvidia-drm/nvidia-drm-drv.c"
 mkdir "$tmp/ambig"
 printf 'needle\nneedle\n' > "$tmp/ambig/a"
 cat > "$tmp/ambig.patch" <<'EOF'

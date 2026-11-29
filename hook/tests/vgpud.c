@@ -172,11 +172,11 @@ int main(int argc, char **argv)
 			       info.pci_revision_id, info.pci_ext_device_id, rc, err, status, q);
 			i += 6;
 		} else if (strcmp(op, "virt") == 0 && i + 3 < argc) {
-			struct gs_virt_mode vm = { .virtualization_mode = num(argv[i + 1]),
-						   .is_grid_build = 1 };
+			struct fix_virt_mode vm = { .virtualization_mode = num(argv[i + 1]),
+						    .is_grid_build = 1 };
 
-			rc = rm_control(GS_NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE, num(argv[i + 3]),
-					0, &vm, num(argv[i + 2]), &status, &err);
+			rc = rm_control(FIX_VIRT_MODE_CMD, num(argv[i + 3]), 0, &vm, num(argv[i + 2]),
+					&status, &err);
 			take_queries(q, sizeof(q), &nq, &nb);
 			printf(FIX_VIRT_LINE, vm.virtualization_mode, vm.is_grid_build, rc, err, status,
 			       q);

@@ -23,25 +23,22 @@
 #define FAKE_SUCCESS_ERRNO 114 /* EALREADY */
 
 /*
- * The hook's attribution queries (GPU_GET_ID, root GPU_GET_PCI_INFO, GET_NUM_SUBDEVICES,
- * FIND_SUBDEVICE_HANDLE) are answered from an object table file named by FAKE_ENV_TABLE:
+ * The hook's attribution queries (GPU_GET_ID, root GPU_GET_PCI_INFO) are answered from an
+ * object table file named by FAKE_ENV_TABLE:
  *
  *   sub HSUBDEVICE GPUID                 GPU_GET_ID on HSUBDEVICE answers GPUID
- *   dev HDEVICE NUMSUBDEVICES HSUBDEVICE NUM_SUBDEVICES / FIND_SUBDEVICE_HANDLE{0} on HDEVICE
- *                                        (HSUBDEVICE 0: no subdevice, FIND fails)
  *   gpu GPUID DOMAIN BUS SLOT            root GPU_GET_PCI_INFO for GPUID
- *   fault id|pci|num|find KEY KIND VALUE fault on that query; KEY is the hObject, or the gpuId
+ *   fault id|pci KEY KIND VALUE          fault on that query; KEY is the hObject, or the gpuId
  *                                        for pci. KIND: status (RM status VALUE), eio (the
- *                                        ioctl fails), count (numSubDevices VALUE), zero
- *                                        (hSubDevice 0, NV_OK), bus / slot (that field VALUE),
- *                                        echo (gpuId changed in the answer)
+ *                                        ioctl fails), bus / slot (that field VALUE), echo
+ *                                        (gpuId changed in the answer)
  *
  * A successful query sets errno to FAKE_QUERY_ERRNO, a different value from the daemon's.
  */
 #define FAKE_ENV_TABLE "GEFORCE_SRIOV_TEST_FAKE_TABLE"
 #define FAKE_QUERY_ERRNO 75     /* EOVERFLOW */
 #define FAKE_NV_ERR_OBJECT 0x57u /* test values, not NVIDIA's: unknown handle */
-#define FAKE_NV_ERR_ARG 0x1fu    /* unknown gpuId, wrong size, subDeviceInst != 0 */
+#define FAKE_NV_ERR_ARG 0x1fu    /* unknown gpuId, wrong size */
 
 /*
  * Exported by fake_driver.so and looked up by vgpud.c with dlsym:
@@ -62,6 +59,18 @@ typedef void (*fake_take_queries_fn)(char *buf, size_t len, unsigned int *querie
 #define FIX_REVISION 0xa1u
 #define FIX_STATUS_UNSET 0xdeadbeefu
 #define FIX_OTHER_CMD 0x20800110u /* some other subdevice control */
+
+/*
+ * NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE and its params (NvU32 + NvBool, padded to 8;
+ * ctrl0080gpu.h). The hook must pass this reply through unchanged: the stand-in daemon sends
+ * it so the tests catch a hook that still rewrites it or asks the driver about it.
+ */
+#define FIX_VIRT_MODE_CMD 0x00800289u
+struct fix_virt_mode {
+	uint32_t virtualization_mode;
+	uint8_t is_grid_build;
+};
+_Static_assert(sizeof(struct fix_virt_mode) == 8, "GET_VIRTUALIZATION_MODE params are 8 bytes");
 
 #define FIX_PCI_LINE "pci dev=%08x sub=%08x rev=%08x ext=%08x rc=%d errno=%d status=%x q=%s\n"
 #define FIX_VIRT_LINE "virt mode=%u grid=%u rc=%d errno=%d status=%x q=%s\n"

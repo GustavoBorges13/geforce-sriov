@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov @VERSION@: order VM autostart after activation. This never blocks it.
-# After= only orders: autostart waits until geforce-sriov-activate.service has finished, whether it
-# succeeded, failed or was skipped (no GPU selected, geforce_sriov.skip). It does not require the
-# unit. The leading '-' on ExecStartPre makes check's exit status ignored: check only logs which VFs
-# are not ready, in this unit's journal. A guest that uses no vGPU starts in every case.
-[Unit]
-After=geforce-sriov-activate.service
+# geforce-sriov @VERSION@: log at VM autostart which VFs are not ready. This never blocks it.
+# The ordering is geforce-sriov-activate-finish.service's own Before= on this unit: autostart waits
+# until the activation has finished, whether it succeeded, failed or was skipped (no GPU selected,
+# geforce_sriov.skip). The leading '-' on ExecStartPre makes check's exit status ignored: check only
+# logs which VFs are not ready, in this unit's journal. A guest that uses no vGPU starts in every case.
 
 [Service]
 ExecStartPre=-@BINDIR@/geforce-sriov check

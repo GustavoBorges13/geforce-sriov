@@ -352,10 +352,10 @@ static void redact_line(struct gs_redactor *r, struct sbuf *o, const char *s, si
 {
 	const char *p;
 
-	if (ci_find(s, n, "token") || ci_find(s, n, "license server") || ci_find(s, n, "licence server") ||
+	if (ci_find(s, n, "token") || ci_find(s, n, "license server") || ci_find(s, n, "license server") ||
 	    ci_find(s, n, "serveraddress") || ci_find(s, n, "featuretype") || ci_find(s, n, "gridd.conf")) {
-		sb_str(o, "<licence line removed>");
-		r->n_licence++;
+		sb_str(o, "<license line removed>");
+		r->n_license++;
 		return;
 	}
 	if ((p = ci_find(s, n, "serial"))) {
@@ -425,6 +425,15 @@ char *gs_report_log_filter(const char *log, unsigned int max, unsigned int *omit
 	}
 	*omitted = total > max ? total - max : 0;
 	return o.p;
+}
+
+/* The plain line for a VM start the driver refused for channel IDs (RM status 0x51), or NULL when the log has no such line. */
+const char *gs_report_chid_note(const char *log)
+{
+	if (!strstr(log, "kfifoChidMgrReserveSystemChids") && !strstr(log, "Failed to reserve channel IDs"))
+		return NULL;
+	return "a VM did not start because the GPU has no channel IDs left (the driver log has `Failed to reserve channel IDs`, status 0x51): "
+	       "stop another VM, or stop the host desktop on this card\n";
 }
 
 /* ---- collection --------------------------------------------------------- */
@@ -825,7 +834,8 @@ static void put_gpus(struct sbuf *b, const char *sys, const struct gs_config *cf
 		if (c.has_sriov)
 			sb_printf(b, ", sriov_totalvfs=%u, VFs enabled=%u", c.totalvfs, c.numvfs);
 		sb_str(b, "\n");
-		sb_printf(b, "  ARI: ari_enabled=%d, root port ARI forwarding supported=%d\n", c.ari_enabled, c.bridge_ari_fwd_supported);
+		sb_printf(b, "  ARI: ari_enabled=%d, root port ARI forwarding supported=%s\n", c.ari_enabled,
+			  c.bridge_ari_fwd_supported < 0 ? "unknown" : c.bridge_ari_fwd_supported ? "1" : "0");
 		sb_printf(b, "  IOMMU group: %s\n", c.iommu_group[0] ? c.iommu_group : "none");
 		put_bars(b, d, &above);
 		put_path(b, sys, &u[i].pf, live);
@@ -872,6 +882,7 @@ static void put_log(struct sbuf *b)
 	const char *journal[] = { "journalctl", "-k", "-b", "--no-pager", "--no-hostname", "-r", NULL };
 	const char *dmesg[] = { "dmesg", NULL };
 	unsigned int omitted;
+	const char *chid;
 	int rc, newest_first = 1;
 
 	if (!log) {
@@ -899,6 +910,8 @@ static void put_log(struct sbuf *b)
 		return;
 	}
 	lines = gs_report_log_filter(ordered, LOG_MAX_LINES, &omitted);
+	if ((chid = gs_report_chid_note(ordered)))
+		sb_str(b, chid);
 	free(ordered);
 	if (omitted)
 		sb_printf(b, "(%u earlier matching lines left out)\n", omitted);
@@ -921,7 +934,7 @@ static char *smi_lines(void)
 
 static void put_driver(struct sbuf *b, const char *sys, int live)
 {
-	char ver[64] = "", line[256];
+	char ver[64] = "";
 	struct gs_build bi;
 	struct gs_module_state m;
 	int have = gs_build_identity(NULL, live, &bi);
@@ -932,9 +945,7 @@ static void put_driver(struct sbuf *b, const char *sys, int live)
 	}
 	gs_nvidia_version(GS_LIVE_PROC, ver, sizeof(ver));
 	if (ver[0]) {
-		gs_version_format(gs_version_confirmed(GS_VERSION_HOST, ver) ? GS_VERSION_MSG_CONFIRMED : GS_VERSION_MSG_STATUS,
-				  ver, line, sizeof(line));
-		sb_printf(b, "NVIDIA host driver loaded: %s\n", line);
+		sb_printf(b, "NVIDIA host driver loaded: %s\n", ver);
 	} else {
 		sb_str(b, "NVIDIA host driver loaded: no\n");
 	}
@@ -983,7 +994,7 @@ static unsigned int vms_using(const char *proc, const struct gs_addr *vfs, unsig
 
 /*
  * The state line near the top of the block: how far this host is. A report taken right after the install shows "not yet
- * activated", which is fine to keep for later; the most useful one comes after the power cycle and a first VM.
+ * activated", which is fine to keep for later; the most useful one comes after the reboot and a first VM.
  */
 static void put_state(struct sbuf *b, const char *sys, const struct gs_config *cfg, int live)
 {
@@ -994,7 +1005,7 @@ static void put_state(struct sbuf *b, const char *sys, const struct gs_config *c
 		if (gs_exists(GS_ATTEMPT_MARKER))
 			tail = " (the activation lock is set)";
 		else if (gs_loaded_not_installed(sys, NULL))
-			tail = " (a power cycle is pending: the running nvidia module is not the installed build)";
+			tail = " (a reboot is pending: the running nvidia module is not the installed build)";
 	}
 	char where[512] = "";
 
@@ -1023,7 +1034,7 @@ static void put_state(struct sbuf *b, const char *sys, const struct gs_config *c
 	}
 	if (!total) {
 		sb_printf(b, "State: installed, not yet activated%s, VFs: 0, VMs using a VF now: none\n",
-			  tail[0] ? tail : " (a power cycle may be pending)");
+			  tail[0] ? tail : " (a reboot may be pending)");
 		return;
 	}
 	sb_printf(b, "State: active%s, VFs: %s", tail, where);
@@ -1032,6 +1043,60 @@ static void put_state(struct sbuf *b, const char *sys, const struct gs_config *c
 	else
 		sb_printf(b, ", VMs using a VF now: %u (a VM that ran earlier is not visible to the host)\n", vms);
 	(void)cards;
+}
+
+/* The VF count of each selected card: one line when every card has the same count from the same key, else one entry per card with the key. */
+static void put_vfs(struct sbuf *b, const struct gs_config *cfg)
+{
+	unsigned int first = 0;
+	int same = 1;
+
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		unsigned int v = gs_config_vfs_for(cfg, cfg->bdfs[i].str);
+
+		same &= i == 0 || v == first;
+		first = i == 0 ? v : first;
+	}
+	if (same && !cfg->ncard) {
+		sb_printf(b, "VFs per card: %u%s\n", cfg->nbdfs ? first : GS_DEFAULT_VFS, cfg->vfs ? " (set in the config)" : " (default)");
+		return;
+	}
+	sb_str(b, "VFs per card:");
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		const char *pf = cfg->bdfs[i].str;
+		unsigned int v = gs_config_vfs_for(cfg, pf);
+		int own = 0;
+
+		for (unsigned int k = 0; k < cfg->ncard; k++)
+			own |= strcmp(cfg->card[k].pf, pf) == 0 && cfg->card[k].vfs;
+		sb_printf(b, "%s %s=%u%s", i ? ";" : "", pf, v, own ? " (vfs.<address>)" : cfg->vfs ? " (vfs)" : " (default)");
+	}
+	sb_str(b, "\n");
+}
+
+/*
+ * The nvidia module of the installed build in the software section: its license and version and the NVRM line (live host
+ * only). Versions only, so the redaction has nothing of it to remove.
+ */
+static void put_module(struct sbuf *b, const struct gs_build *bi, int live)
+{
+	if (live && bi && bi->release[0]) {
+		const char *const lic[] = { "modinfo", "-k", bi->release, "-F", "license", "nvidia", NULL };
+		const char *const ver[] = { "modinfo", "-k", bi->release, "-F", "version", "nvidia", NULL };
+		char l[128] = "", v[128] = "", nv[512] = "", p[GS_PATH_MAX];
+
+		gs_run_capture(lic, l, sizeof(l));
+		gs_run_capture(ver, v, sizeof(v));
+		l[strcspn(l, "\n")] = '\0';
+		v[strcspn(v, "\n")] = '\0';
+		sb_printf(b, "nvidia module for %s: license %s, version %s\n", bi->release, l[0] ? l : "not readable", v[0] ? v : "not readable");
+		if (!gs_pathf(p, sizeof(p), "%s/driver/nvidia/version", GS_LIVE_PROC) && gs_read_attr(p, nv, sizeof(nv)) == 0 && nv[0]) {
+			nv[strcspn(nv, "\n")] = '\0';
+			sb_printf(b, "NVRM version: %s\n", nv);
+		} else {
+			sb_str(b, "NVRM version: not loaded\n");
+		}
+	}
 }
 
 /* The body of the report, before redaction. The caller frees it. */
@@ -1045,10 +1110,12 @@ char *gs_report_body(const struct gs_report_opts *o)
 	char err[512], v[256], *smi = NULL, *text;
 	const char *cfg_path = NULL;
 	struct capture_job job;
+	struct gs_build bi;
 
 	memset(&dopts, 0, sizeof(dopts));
 	dopts.sysroot = o->sysroot;
 	dopts.config_path = o->config_path;
+	dopts.build = o->build;
 	sb_put(&b, "", 0);
 	if (gs_diag_config(&dopts, &cfg, &cfg_path, err, sizeof(err))) {
 		gs_config_defaults(&cfg);
@@ -1108,7 +1175,8 @@ char *gs_report_body(const struct gs_report_opts *o)
 	sb_str(&b, "\n== Software and settings ==\n");
 	put_driver(&b, sys, live);
 	put_changed(&b, &cfg);
-	sb_printf(&b, "VFs per card: %u%s\n", gs_config_vfs(&cfg), cfg.vfs ? " (set in the config)" : " (default)");
+	put_module(&b, gs_build_identity(o->build, live, &bi) ? &bi : NULL, live);
+	put_vfs(&b, &cfg);
 
 	sb_str(&b, "\n== geforce-sriov status ==\n");
 	job.fn = job_status;
@@ -1135,7 +1203,7 @@ char *gs_report_body(const struct gs_report_opts *o)
 
 static const char *const report_removed_fmt =
 	"Removed before this report was written: IP addresses (%u), MAC addresses (%u), serial numbers (%u),\n"
-	"GPU UUIDs (%u), host and user names (%u) and licence lines (%u).\n";
+	"GPU UUIDs (%u), host and user names (%u) and license lines (%u).\n";
 
 int gs_cmd_report(const struct gs_report_opts *o)
 {
@@ -1155,7 +1223,7 @@ int gs_cmd_report(const struct gs_report_opts *o)
 
 	sb_str(&out, "~~~text\n");
 	sb_printf(&out, "geforce-sriov compatibility report (geforce-sriov %s)\n", GS_VERSION);
-	sb_printf(&out, report_removed_fmt, r.n_ip, r.n_mac, r.n_serial, r.n_uuid, r.n_name, r.n_licence);
+	sb_printf(&out, report_removed_fmt, r.n_ip, r.n_mac, r.n_serial, r.n_uuid, r.n_name, r.n_license);
 	sb_str(&out, "Not included: anything from inside the guests. The issue form asks for those.\n\n");
 	/* A line that starts with a fence would end the block early. */
 	for (const char *s = clean; *s;) {
@@ -1177,11 +1245,11 @@ int gs_cmd_report(const struct gs_report_opts *o)
 			free(out.p);
 			return GS_EXIT_FAIL;
 		}
-		printf("Report written to %s. Paste its whole contents into the compatibility report form.\n", o->out_path);
+		printf("Report written to %s. Paste its whole contents into the form: " GS_REPORT_FORM_URL "\n", o->out_path);
 	} else {
 		fwrite(out.p, 1, out.len, stdout);
 		if (isatty(1))
-			fprintf(stderr, "\nCopy everything from the first ~~~text line to the last ~~~ line into the compatibility report form.\n");
+			fprintf(stderr, "\nCopy everything from the first ~~~text line to the last ~~~ line into the form: " GS_REPORT_FORM_URL "\n");
 	}
 	free(out.p);
 	return GS_EXIT_OK;

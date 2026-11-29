@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* Table of measured revisions of 1 to 16 bytes. Each row acts only on the exact
- * file whose whole-file SHA-256 was measured before or after the revision. */
+/* The byte revisions of the NVIDIA host object and plugin. Every site is found by its code in the
+ * file in hand (the locators below); no version, digest or offset of a build is recorded. */
 #include "ada.h"
 #include "elf_reader.h"
+#include "grcaps.h"
 #include "insn_find.h"
 #include "patch.h"
 #include <stdarg.h>
@@ -12,45 +13,22 @@
 #include <string.h>
 
 static const struct gs_ada_revision revisions[] = {
-	{"module-gate",
-	 "nvidia host kernel object (580.159.01, proprietary, CPU-side mode); input state is the stock object; output state is the gate-only object, not the supported NVIDIA host driver setup",
-	 "580.159.01",
-	 "4e3abe645b6873ed478adea6a06c6955352ff06186849edeea536c9630596449",
-	 "ed3efee68582f4fa9f120cf6c28138d8642db93ff0e6ba07ab0d6d7bf1b9823b",
-	 0xd654ef, 2, {0x75, 0x7f}, {0x90, 0x90}, 0, "rm_is_supported_device", 0x1cf},
-	{"module-gate",
-	 "nvidia host kernel object (580.159.01, proprietary, CPU-side mode); input state is the object with the scheduler patch; output state is the supported NVIDIA host driver setup",
-	 "580.159.01",
-	 "ce8a485bfaeebca3a9609f9415a6df81c160a0a53509aec093bc3361a6d12701",
-	 "f5b788cdb3e06aed18860cc6cf950dcc13143bd831d90d8e9c4bf9e744426f12",
-	 0xd654ef, 2, {0x75, 0x7f}, {0x90, 0x90}, 1, "rm_is_supported_device", 0x1cf},
-	{"vf-count",
-	 "nvidia host kernel object (580.159.01, proprietary, CPU-side mode); input state carries the probe-gate patch and the scheduler patch; output state reports 4 total VFs",
-	 "580.159.01",
-	 "f5b788cdb3e06aed18860cc6cf950dcc13143bd831d90d8e9c4bf9e744426f12",
-	 "946b27b8bcf0f08285335f47904516860c65b726619e5a36d89785981c70ba29",
-	 0x126644, 4, {0x0f, 0xb7, 0x45, 0x06}, {0x31, 0xc0, 0xb0, 0x04}, 1, "_nv039075rm", 0x44},
-	{"plugin-mixed",
-	 "NVIDIA vGPU plugin shared library (580.159.01); input state is the stock plugin; output state is the input of plugin-div4, not the installed copy",
-	 "580.159.01",
-	 "7e52b76dc7ca8490e7ffbc1fd724f5db07f3791a3a2ec07f2d595bf05abdcaa7",
-	 "7ddfad458bbfdb0c4d6902a9e045bd15c84f63aea19314f3d3a60967224b73c6",
-	 0x8fc17, 15,
-	 {0x4c, 0x39, 0xc1, 0x0f, 0x84, 0x08, 0x03, 0x00, 0x00, 0x48, 0x8d, 0x05, 0x91, 0x78, 0x2d},
-	 {0x48, 0x8b, 0x93, 0x60, 0x2b, 0x00, 0x00, 0x48, 0x89, 0x4a, 0x08, 0xe9, 0x01, 0x03, 0x00}, 0, NULL, 0},
-	{"plugin-div4",
-	 "NVIDIA vGPU plugin shared library (580.159.01); input state carries plugin-mixed; output state divides the Ada host framebuffer by 4 VFs and is the patched plugin copy for Ada and Ampere hosts",
-	 "580.159.01",
-	 "7ddfad458bbfdb0c4d6902a9e045bd15c84f63aea19314f3d3a60967224b73c6",
-	 "aa4fdeb5288b5e56e7d4972466813d78e10cfb428fcf62fb53b84fec718cf07c",
-	 0xa5f28, 6, {0x8b, 0xbb, 0xd0, 0x29, 0x00, 0x00}, {0xbf, 0x04, 0x00, 0x00, 0x00, 0x90}, 1, NULL, 0},
-	{"ada-placement",
-	 "nvidia host kernel object (580.159.01, proprietary, CPU-side mode); input state is the final object of the plain chain; output state stores 0 instead of 1 as homogeneousPlacementSupported (the immediate of `movb $0x1,0x134c3a(%rsi,%rax,1)` becomes `movb $0x0,...` in _nv042355rm), so an Ada VM takes one contiguous free piece of video memory when it starts; applied only when an Ada card is selected",
-	 "580.159.01",
-	 "946b27b8bcf0f08285335f47904516860c65b726619e5a36d89785981c70ba29",
-	 "20eaebcac4f5220d21f64bcd5145143abe8f806a25cb9e249088a1b98df7d157",
-	 0xd3a86, 1, {0x01}, {0x00}, 1, "_nv042355rm", 0x7f6}
+	{"module-gate", "nvidia host kernel object (proprietary, CPU-side mode); the probe gate refuses a host the driver does not support: the branch after its test is replaced by two NOPs"},
+	{"vf-count", "nvidia host kernel object; the SR-IOV total VF count the driver reads from the device is replaced by 4"},
+	{"ada-placement", "nvidia host kernel object; homogeneousPlacementSupported is stored as 0 instead of 1, so an Ada VM takes one contiguous free piece of video memory when it starts; applied only when a selected Ada card has host use (host display or host CUDA)"},
+	/* Not in the chain (CHAIN_COUNT): admitted by name, for a selected Ada card. */
+	{"ada-slot", "nvidia host kernel object; the branch that takes a GSP host to the GSP guest framebuffer formula becomes a jump, and the heap term of that formula (gspHeapSize) becomes seven NOPs, so a CPU-side host sizes each Ada VM's slot as its share of the framebuffer less the host reservation, at most the type's framebuffer; both sites are written together; applied only when an Ada card is selected"},
+	/* Not in the chain: admitted by name, for a selected Blackwell card. */
+	{"blackwell-vf-count-1", "nvidia host kernel object; the first of two Blackwell functions that cache the SR-IOV total VF count has its read replaced by the configured VF count (16 at most); applied only when a Blackwell card is selected"},
+	{"blackwell-vf-count-2", "nvidia host kernel object; the second of two Blackwell functions that cache the SR-IOV total VF count has its read replaced by the configured VF count (16 at most); applied only when a Blackwell card is selected"},
+	/* Not in the chain: admitted by name, for the scaled type table. */
+	{"type-table-accept", "nvidia host kernel object; the test of the status returned by the type-table check becomes xor %eax,%eax, so nvidia-vgpud accepts the scaled VF counts; applied on every build"},
+	/* Not in the chain: admitted by name, for a host display GPU that is an Ada or Ampere card. */
+	{"display-idx39", "nvidia host kernel object; on a vGPU host NVIDIA's driver sets one display-engine register bit that a host without vGPU clears, and with it set an Ada card's display never starts: the call to the vGPU-host check in that routine becomes xor %eax,%eax (and its relocation R_X86_64_NONE), so the bit keeps the state of a host without vGPU; applied only when the host display GPU is an Ada or Ampere card"},
+	/* Not in the chain: admitted by name; the driver step applies it on every plugin copy. */
+	{"plugin-gr-caps", "NVIDIA vGPU plugin shared library; bit 2 of byte 1 of the GR caps table the plugin sends a VF's guest is cleared, so guest OpenGL programs no longer pause for about 300 ms at a time: one call (or store) is redirected to a 12-byte (or 19-byte) trampoline in the zero padding after the code segment, which then takes that padding in; the only plugin row"}
 };
+#define CHAIN_COUNT 3
 #define REVISION_COUNT (sizeof(revisions) / sizeof(revisions[0]))
 
 static int fail(char *e, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -67,39 +45,6 @@ static int fail(char *e, size_t n, const char *fmt, ...)
 	return -1;
 }
 
-/* Width has already been admitted by admit_size. */
-static int bytes_equal(const struct gs_ada_revision *r, const unsigned char *data, const unsigned char *want)
-{
-	return !memcmp(data + r->site, want, r->width);
-}
-
-/* Size has already been admitted; hash is the whole-file digest of data. */
-static int classify(const struct gs_ada_revision *r, const unsigned char *data, const char *hash, char *err, size_t errlen)
-{
-	if (!strcmp(hash, r->input_sha)) {
-		if (!bytes_equal(r, data, r->old_bytes))
-			return fail(err, errlen, "input SHA-256 matches but the bytes at the patch site are not the recorded original bytes");
-		return 0;
-	}
-	if (!strcmp(hash, r->output_sha)) {
-		if (!bytes_equal(r, data, r->new_bytes))
-			return fail(err, errlen, "output SHA-256 matches but the bytes at the patch site are not the recorded patched bytes");
-		return 1;
-	}
-	return fail(err, errlen, "SHA-256 matches neither the recorded input nor the recorded output of this byte patch");
-}
-
-static int admit_size(const struct gs_ada_revision *r, const unsigned char *data, size_t size, char *err, size_t errlen)
-{
-	if (!r || (!data && size))
-		return fail(err, errlen, "missing byte patch or data");
-	if (r->width == 0 || r->width > sizeof(r->old_bytes))
-		return fail(err, errlen, "patch width is outside 1 to 16 bytes");
-	if (r->site > size || size - r->site < r->width)
-		return fail(err, errlen, "file is smaller than the patch site");
-	return 0;
-}
-
 size_t gs_ada_revision_count(void)
 {
 	return REVISION_COUNT;
@@ -110,134 +55,23 @@ const struct gs_ada_revision *gs_ada_revision_at(size_t index)
 	return index < REVISION_COUNT ? &revisions[index] : NULL;
 }
 
-int gs_ada_state(const struct gs_ada_revision *r, const unsigned char *data, size_t size, char *err, size_t errlen)
-{
-	char hash[65];
-
-	if (admit_size(r, data, size, err, errlen))
-		return -1;
-	gs_sha256(data, size, SIZE_MAX, hash);
-	return classify(r, data, hash, err, errlen);
-}
-
-/* Moves the buffer from state `from` to the other state, restoring the
- * previous width bytes if the resulting whole-file digest is not `expect`. */
-static int rewrite(const struct gs_ada_revision *r, unsigned char *data, size_t size, int from,
-		   const unsigned char *to, const char *expect, char *err, size_t errlen)
-{
-	unsigned char prev[sizeof(r->old_bytes)];
-	char hash[65];
-	int st = gs_ada_state(r, data, size, err, errlen);
-
-	if (st < 0)
-		return -1;
-	if (st != from)
-		return fail(err, errlen, from == 0 ? "apply requires the unpatched input; this file is already patched"
-						   : "revert requires the patched output; this file is not patched");
-	memcpy(prev, data + r->site, r->width);
-	memcpy(data + r->site, to, r->width);
-	gs_sha256(data, size, SIZE_MAX, hash);
-	if (strcmp(hash, expect)) {
-		memcpy(data + r->site, prev, r->width);
-		return fail(err, errlen, "resulting SHA-256 does not match the recorded digest; buffer restored");
-	}
-	return 0;
-}
-
-int gs_ada_apply(const struct gs_ada_revision *r, unsigned char *data, size_t size, char *err, size_t errlen)
-{
-	if (!r)
-		return fail(err, errlen, "missing byte patch");
-	return rewrite(r, data, size, 0, r->new_bytes, r->output_sha, err, errlen);
-}
-
-int gs_ada_revert(const struct gs_ada_revision *r, unsigned char *data, size_t size, char *err, size_t errlen)
-{
-	if (!r)
-		return fail(err, errlen, "missing byte patch");
-	return rewrite(r, data, size, 1, r->old_bytes, r->input_sha, err, errlen);
-}
-
-/* Returns the row whose input_sha (state 0) or output_sha (state 1) equals hash, or NULL;
- * *many is set when more than one row matches on that side. */
-static const struct gs_ada_revision *match(const struct gs_ada_revision *rows, size_t count,
-					   const char *hash, int state, int *many)
-{
-	const struct gs_ada_revision *pick = NULL;
-	size_t i;
-
-	*many = 0;
-	for (i = 0; i < count; i++) {
-		if (strcmp(hash, state ? rows[i].output_sha : rows[i].input_sha))
-			continue;
-		if (pick)
-			*many = 1;
-		pick = &rows[i];
-	}
-	return pick;
-}
-
-int gs_ada_find_in(const struct gs_ada_revision *rows, size_t count, const unsigned char *data, size_t size,
-		   int mode, const struct gs_ada_revision **out, int *state, char *err, size_t errlen)
-{
-	const struct gs_ada_revision *pick = NULL;
-	char hash[65];
-	int st = 0, many = 0;
-
-	if (!out || !state || (!data && size) || (!rows && count))
-		return fail(err, errlen, "missing data, table or result pointers");
-	if (mode != GS_ADA_ANY && mode != GS_ADA_FORWARD && mode != GS_ADA_BACKWARD)
-		return fail(err, errlen, "unknown lookup direction");
-	gs_sha256(data, size, SIZE_MAX, hash);
-	if (mode != GS_ADA_BACKWARD)
-		pick = match(rows, count, hash, 0, &many);
-	if (!pick && mode != GS_ADA_FORWARD) {
-		pick = match(rows, count, hash, 1, &many);
-		st = 1;
-	}
-	if (!pick) {
-		if (mode == GS_ADA_FORWARD && match(rows, count, hash, 1, &many))
-			return fail(err, errlen, "already at output state and no supported byte patch takes this file as input; refusing to repatch or create output");
-		if (mode == GS_ADA_BACKWARD && match(rows, count, hash, 0, &many))
-			return fail(err, errlen, "not at output state of any supported byte patch; refusing to revert or create output");
-		return fail(err, errlen, "no supported byte patch matches this file's SHA-256");
-	}
-	if (many)
-		return fail(err, errlen, "SHA-256 matches more than one supported byte patch in this direction; refusing ambiguous selection");
-	if (admit_size(pick, data, size, err, errlen))
-		return -1;
-	if (!bytes_equal(pick, data, st ? pick->new_bytes : pick->old_bytes))
-		return fail(err, errlen, st ? "output SHA-256 matches but the bytes at the patch site are not the recorded patched bytes"
-					    : "input SHA-256 matches but the bytes at the patch site are not the recorded original bytes");
-	*out = pick;
-	*state = st;
-	return 0;
-}
-
-int gs_ada_find(const unsigned char *data, size_t size, int mode,
-		const struct gs_ada_revision **out, int *state, char *err, size_t errlen)
-{
-	return gs_ada_find_in(revisions, REVISION_COUNT, data, size, mode, out, state, err, errlen);
-}
-
-/* ------------------------------------------------------------ plugin locators
+/* ------------------------------------------------------------------ row sites
  *
- * Structural locators for the two libnvidia-vgpu.so rows, following the measured
- * shapes in RE-PLUGIN-LOCATORS.md. They use file bytes only: no symbol names, no
- * fixed offsets and no relocation tables. A .text address is sh_addr + index and
- * is used only to resolve RIP-relative and branch targets; the reported site is
- * always a file offset. Each locator must find exactly one site and re-derive
+ * Each locator follows the measured shapes of its row. They use file bytes only, and the
+ * reported site is always a file offset. Each locator must find exactly one site and re-derive
  * its operands from the matched code, or refuse. */
 
 struct plugin_site {
 	size_t site;              /* file offset of the first changed byte */
 	int state;                /* 0 = stock, 1 = already patched */
 	unsigned width;           /* bytes the edit writes */
-	unsigned divisor;         /* plugin-div4: divisor installed by this edit */
 	const char *function;     /* containing symbol, NULL when the row has no symbol anchor */
 	size_t function_offset;   /* site relative to that symbol */
 	unsigned char old_bytes[16];
 	unsigned char new_bytes[16];
+	unsigned vf_count;        /* blackwell-vf-count-N: the VF count loaded (found when patched) */
+	size_t site2;             /* ada-slot: file offset of its second site, the heap term (SLOT_HEAP_WIDTH bytes) */
+	size_t rela_entry;        /* display-idx39: file offset of the Elf64_Rela of its call */
 };
 
 /* ABSENT: the row has no locator for this input. NOTFOUND: the row's window is not in .text. It
@@ -260,272 +94,6 @@ static void put_i32(unsigned char *p, int32_t v)
 	p[1] = (unsigned char)(u >> 8);
 	p[2] = (unsigned char)(u >> 16);
 	p[3] = (unsigned char)(u >> 24);
-}
-
-static size_t count_bytes(const unsigned char *p, size_t n, const char *needle, size_t len)
-{
-	size_t i, hits = 0;
-
-	if (len == 0 || len > n)
-		return 0;
-	for (i = 0; i + len <= n; i++)
-		if (!memcmp(p + i, needle, len))
-			hits++;
-	return hits;
-}
-
-static size_t find_bytes(const unsigned char *p, size_t n, const char *needle, size_t len)
-{
-	size_t i;
-
-	for (i = 0; i + len <= n; i++)
-		if (!memcmp(p + i, needle, len))
-			return i;
-	return n;
-}
-
-static int text_section(const struct gs_elf *e, const unsigned char **bytes, size_t *size, uint64_t *addr,
-			char *err, size_t errlen)
-{
-	Elf64_Shdr sh;
-	size_t index;
-
-	if (gs_elf_section_by_name(e, ".text", &index, &sh, NULL, 0) || sh.sh_type != SHT_PROGBITS ||
-	    !(sh.sh_flags & SHF_EXECINSTR) || sh.sh_addr == 0 || sh.sh_size < 0x20)
-		return fail(err, errlen, "no mapped .text section (fully section-stripped object is unsupported)");
-	*bytes = e->data + sh.sh_offset;
-	*size = sh.sh_size;
-	*addr = sh.sh_addr;
-	return 0;
-}
-
-/* `cmp r64,r64` (REX.W, 39/3b, mod=11): returns the rm register or -1. */
-static int cmp_rm(const unsigned char *p, size_t n, size_t at)
-{
-	if (at + 3 > n)
-		return -1;
-	if (p[at] != 0x48 && p[at] != 0x49 && p[at] != 0x4c && p[at] != 0x4d)
-		return -1;
-	if (p[at + 1] != 0x39 && p[at + 1] != 0x3b)
-		return -1;
-	if ((p[at + 2] & 0xc0) != 0xc0)
-		return -1;
-	return p[at + 2] & 7;
-}
-
-static int plugin_placement(const struct gs_elf *e, struct plugin_site *out, char *err, size_t errlen)
-{
-	static const char full[] = "vmiop_log: (0x%x): placement_fb_length 0x%llx is not equal to allocation_size 0x%llx";
-	static const char tail[] = "is not equal to allocation_size 0x%llx";
-	static const char desc_or[] = "\x83\x48\x10\x02";
-	const unsigned char *text, *rodata;
-	Elf64_Shdr rsh;
-	size_t tn, rn, ridx, i, j, k, refs = 0, blocks = 0, ncand = 0, distinct = 0;
-	uint64_t taddr, raddr, log_va, log_lea = 0, target = 0;
-	uint64_t cand[16], cand_target[16];
-	int cand_state[16], cand_src[16];
-	int32_t cand_desc[16];
-	int state = 0, src = 0;
-	int32_t desc = 0;
-	size_t off;
-
-	if (gs_elf_section_by_name(e, ".rodata", &ridx, &rsh, NULL, 0) || rsh.sh_type != SHT_PROGBITS ||
-	    rsh.sh_addr == 0 || rsh.sh_size == 0)
-		return fail(err, errlen, "no .rodata section");
-	rodata = e->data + rsh.sh_offset;
-	rn = rsh.sh_size;
-	raddr = rsh.sh_addr;
-	if (count_bytes(rodata, rn, full, sizeof(full) - 1) == 1) {
-		log_va = raddr + find_bytes(rodata, rn, full, sizeof(full) - 1);
-	} else {
-		size_t hits = count_bytes(rodata, rn, tail, sizeof(tail) - 1);
-
-		if (hits != 1)
-			return fail(err, errlen, "%zu copies of the 'is not equal to allocation_size' log string (want 1)",
-				    hits);
-		log_va = raddr + find_bytes(rodata, rn, tail, sizeof(tail) - 1);
-	}
-
-	if (text_section(e, &text, &tn, &taddr, err, errlen))
-		return -1;
-	for (i = 0; i + 7 <= tn; i++) {
-		int64_t ref;
-
-		if (text[i] != 0x48 || text[i + 1] != 0x8d || text[i + 2] != 0x35)
-			continue;
-		ref = (int64_t)(taddr + i) + 7 + get_i32(text + i + 3);
-		if ((uint64_t)ref == log_va) {
-			log_lea = taddr + i;
-			refs++;
-		}
-	}
-	if (refs != 1)
-		return fail(err, errlen, "%zu lea rsi refs to the log string (want 1)", refs);
-
-	for (i = 0; i + 0x20 <= tn; i++) {
-		if (text[i] != 0x48 || text[i + 1] != 0x8b || text[i + 2] != 0x83)
-			continue;
-		for (k = i + 3; k + sizeof(desc_or) - 1 <= i + 0x18; k++)
-			if (!memcmp(text + k, desc_or, sizeof(desc_or) - 1))
-				break;
-		if (k + sizeof(desc_or) - 1 > i + 0x18)
-			continue;
-		blocks++;
-		target = taddr + i;
-		desc = get_i32(text + i + 3);
-		for (j = 0; j + 6 <= tn; j++) {
-			size_t len;
-			int64_t branch;
-
-			if (text[j] == 0x0f && text[j + 1] >= 0x80 && text[j + 1] <= 0x8f) {
-				len = 6;
-				branch = (int64_t)(taddr + j) + 6 + get_i32(text + j + 2);
-			} else if (text[j] == 0xe9) {
-				len = 5;
-				branch = (int64_t)(taddr + j) + 5 + get_i32(text + j + 1);
-			} else if (text[j] >= 0x70 && text[j] <= 0x7f) {
-				len = 2;
-				branch = (int64_t)(taddr + j) + 2 + (int8_t)text[j + 1];
-			} else {
-				continue;
-			}
-			if ((uint64_t)branch != target)
-				continue;
-			/* The error block that logs the string is the fall-through. */
-			if (!((uint64_t)(taddr + j) + len <= log_lea && log_lea <= (uint64_t)(taddr + j) + len + 0x40))
-				continue;
-			if (len == 6 && text[j + 1] == 0x84 && j >= 3 && cmp_rm(text, tn, j - 3) >= 0) {
-				if (ncand >= sizeof(cand) / sizeof(cand[0]))
-					return fail(err, errlen, "too many candidate sites (want 1)");
-				cand[ncand] = taddr + j - 3;
-				cand_target[ncand] = target;
-				cand_state[ncand] = 0;
-				cand_src[ncand] = cmp_rm(text, tn, j - 3);
-				cand_desc[ncand] = desc;
-				ncand++;
-			} else if (len == 5 && j >= 11 && !memcmp(text + j - 11, "\x48\x8b\x93", 3) &&
-				   !memcmp(text + j - 4, "\x48\x89\x4a\x08", 4)) {
-				if (ncand >= sizeof(cand) / sizeof(cand[0]))
-					return fail(err, errlen, "too many candidate sites (want 1)");
-				cand[ncand] = taddr + j - 11;
-				cand_target[ncand] = target;
-				cand_state[ncand] = 1;
-				cand_src[ncand] = 1;
-				cand_desc[ncand] = get_i32(text + j - 8);
-				ncand++;
-			}
-		}
-	}
-	if (blocks == 0)
-		return fail(err, errlen, "no memdesc update block (mov rax,[rbx+D]; or dword [rax+0x10],2)");
-	if (blocks > 8)
-		return fail(err, errlen, "%zu memdesc update blocks (implausible)", blocks);
-	if (ncand == 0)
-		return fail(err, errlen, "the branch that skips the 'is not equal to allocation_size' block was not found");
-	for (i = 0; i < ncand; i++) {
-		for (j = 0; j < i; j++)
-			if (cand[j] == cand[i])
-				break;
-		if (j == i)
-			distinct++;
-	}
-	if (distinct != 1)
-		return fail(err, errlen, "%zu candidate sites (want 1)", distinct);
-	state = cand_state[0];
-	src = cand_src[0];
-	desc = cand_desc[0];
-	target = cand_target[0];
-
-	if (desc != 0x2b58 && desc != 0x2b60 && desc != 0x2b68)
-		return fail(err, errlen, "memdesc pointer offset 0x%x is not a measured value", (unsigned)desc);
-	if (src != 1)
-		return fail(err, errlen, "compared source register is not rcx (rm=%d)", src);
-	off = (size_t)(cand[0] - taddr);
-	if (off + 16 > tn)
-		return fail(err, errlen, "site is truncated (want 16 bytes)");
-	if (state == 0) {
-		if (cmp_rm(text, tn, off) < 0 || text[off + 3] != 0x0f || text[off + 4] != 0x84)
-			return fail(err, errlen, "stock site is not 'cmp r64,r64; je rel32'");
-	} else if (memcmp(text + off, "\x48\x8b\x93", 3) != 0) {
-		return fail(err, errlen, "patched site is not 'mov rdx,[rbx+D]...'");
-	}
-
-	memcpy(out->new_bytes, "\x48\x8b\x93", 3);
-	put_i32(out->new_bytes + 3, desc);
-	memcpy(out->new_bytes + 7, "\x48\x89\x4a\x08\xe9", 5);
-	if (target < cand[0] + 16 ? cand[0] + 16 - target > 0x80000000ull : target - (cand[0] + 16) > 0x7fffffffull)
-		return fail(err, errlen, "jump target out of rel32 range");
-	put_i32(out->new_bytes + 12, (int32_t)(target - (cand[0] + 16)));
-	memcpy(out->old_bytes, text + off, 15);
-	if (text[off + 15] != out->new_bytes[15])
-		return fail(err, errlen, "byte at site+15 is 0x%02x, the rewrite needs 0x%02x", text[off + 15],
-			    out->new_bytes[15]);
-	out->site = (size_t)(text - e->data) + off;
-	out->state = state;
-	out->width = 16;
-	out->divisor = 0;
-	return 0;
-}
-
-static int plugin_div(const struct gs_elf *e, struct plugin_site *out, char *err, size_t errlen)
-{
-	static const unsigned char prefix[9] = {0x48, 0x89, 0xf8, 0x49, 0xf7, 0xf1, 0x48, 0x89, 0xf8};
-	static const unsigned char suffix[15] = {0x48, 0x29, 0xd0, 0x31, 0xd2, 0x48, 0x89, 0x83,
-						 0x70, 0x05, 0x00, 0x00, 0x48, 0xf7, 0xf7};
-	static const unsigned char type_info[5] = {0xba, 0x03, 0x01, 0x81, 0xa0};
-	const unsigned char *text;
-	size_t tn, i, hits = 0, site_off = 0;
-	uint64_t taddr;
-	int state = 0, seen = 0;
-	int32_t disp = 0;
-	uint32_t imm = 0;
-
-	if (text_section(e, &text, &tn, &taddr, err, errlen))
-		return -1;
-	for (i = 0; i + 30 <= tn; i++) {
-		if (memcmp(text + i, prefix, sizeof(prefix)) != 0)
-			continue;
-		if (memcmp(text + i + 15, suffix, sizeof(suffix)) != 0)
-			continue;
-		if (text[i + 9] == 0x8b && text[i + 10] == 0xbb) {
-			state = 0;
-			disp = get_i32(text + i + 11);
-		} else if (text[i + 9] == 0xbf && text[i + 14] == 0x90) {
-			state = 1;
-			imm = (uint32_t)text[i + 10] | (uint32_t)text[i + 11] << 8 | (uint32_t)text[i + 12] << 16 |
-			      (uint32_t)text[i + 13] << 24;
-		} else {
-			continue;
-		}
-		site_off = i + 9;
-		hits++;
-	}
-	if (hits == 0)
-		return fail(err, errlen, "the host-framebuffer division sequence (mov rax,rdi; div r9; mov rax,rdi; "
-					 "mov edi,<div>; ...; mov [rbx+0x570],rax; div rdi) was not found");
-	if (hits > 1)
-		return fail(err, errlen, "%zu division sequences (want 1)", hits);
-	if (state == 0 && disp != 0x29c8 && disp != 0x29d0)
-		return fail(err, errlen, "maxVgpus field offset 0x%x is not a measured value", (unsigned)disp);
-	if (state == 1 && imm != 2 && imm != 4 && imm != 8)
-		return fail(err, errlen, "installed divisor %u is not a measured value", imm);
-	for (i = site_off > 0x1000 ? site_off - 0x1000 : 0; i + sizeof(type_info) <= site_off; i++)
-		if (!memcmp(text + i, type_info, sizeof(type_info))) {
-			seen = 1;
-			break;
-		}
-	if (!seen)
-		return fail(err, errlen, "0xa0810103 (GET_VGPU_TYPE_INFO) is not within 0x1000 bytes before the site");
-	out->site = (size_t)(text - e->data) + site_off;
-	out->state = state;
-	out->width = 6;
-	out->divisor = state ? imm : 4;
-	memcpy(out->old_bytes, text + site_off, 6);
-	if (state)
-		memcpy(out->new_bytes, out->old_bytes, 6);
-	else
-		memcpy(out->new_bytes, "\xbf\x04\x00\x00\x00\x90", 6);
-	return 0;
 }
 
 /* ----------------------------------------------------------- object locators
@@ -843,7 +411,6 @@ static int locate_gate(const struct obj_ctx *c, struct plugin_site *out, char *e
 	out->site = c->toff + site + 7;
 	out->state = state;
 	out->width = 2;
-	out->divisor = 0;
 	memcpy(out->old_bytes, c->text + site + 7, 2);
 	memcpy(out->new_bytes, "\x90\x90", 2);
 	if (containing(c, site, &owner) == 1) {
@@ -947,7 +514,6 @@ static int locate_vf(const struct obj_ctx *c, struct plugin_site *out, char *err
 	out->site = c->toff + site;
 	out->state = state;
 	out->width = 4;
-	out->divisor = 0;
 	memcpy(out->old_bytes, c->text + site, 4);
 	memcpy(out->new_bytes, "\x31\xc0\xb0\x04", 4);
 	if (containing(c, site, &owner) == 1) {
@@ -960,43 +526,38 @@ static int locate_vf(const struct obj_ctx *c, struct plugin_site *out, char *err
 	return 0;
 }
 
-/* The code window of the ada-placement row: `head` bytes of unchanged code, then the row's changed
- * bytes (its `width` bytes), then `tail` bytes of unchanged code. The head and the tail make the
- * window unique. The window is searched in all of .text, in its stock form and in its patched form. */
-static const struct {
-	unsigned char head[24];
-	size_t head_len;
-	unsigned char tail[8];
-	size_t tail_len;
-} placement_window = {
-	/* imul $0x134f58,0x8(%rbp),%rax; mov 0x0(%rbp),%rsi; movb $imm,0x134c3a(%rsi,%rax,1); jmp */
-	{ 0x48, 0x69, 0x45, 0x08, 0x58, 0x4f, 0x13, 0x00, 0x48, 0x8b, 0x75, 0x00,
-	  0xc6, 0x84, 0x06, 0x3a, 0x4c, 0x13, 0x00 }, 19,
-	{ 0xe9, 0xd1, 0xf8, 0xff }, 4
+/* The code window of the ada-placement row, searched in all of .text in its stock form (imm 1) and its
+ * patched form (imm 0):
+ *   imul $0x134f58,<disp8>(%rbp),%rax; mov 0x0(%rbp),%R; movb $imm,0x134c3a(%R,%rax,1); jmp <rel32>
+ * The two struct constants are the layout of the placement table. What a build moves is masked: the
+ * displacement of the first operand, the register R (it must be the one that was loaded) and the jump. */
+#define PLACEMENT_IMM 19
+#define PLACEMENT_LEN 25
+static const unsigned char placement_code[PLACEMENT_LEN] = {
+	0x48, 0x69, 0x45, 0x00, 0x58, 0x4f, 0x13, 0x00, 0x48, 0x8b, 0x45, 0x00, 0xc6, 0x84, 0x00, 0x3a,
+	0x4c, 0x13, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00
+};
+static const unsigned char placement_mask[PLACEMENT_LEN] = {
+	0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0xff, 0xff, 0xff, 0xf8, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00
 };
 
-/* 0 located, -1 refused, GS_ADA_NOTFOUND when the window is not in .text, GS_ADA_ABSENT when the
- * row cannot carry a window. The whole .text is searched, so the build's function names do not
- * matter; the containing function, when a symbol holds the match, is reported as information. */
+/* 0 located, -1 refused, GS_ADA_NOTFOUND when the window is not in .text. The whole .text is
+ * searched, so the build's function names do not matter; the containing function, when a symbol
+ * holds the match, is reported as information. */
 static int locate_placement(const struct gs_ada_revision *r, const struct obj_ctx *c,
 			    struct plugin_site *out, char *err, size_t errlen)
 {
 	struct gs_insn_scope scope = { GS_INSN_SCOPE_TEXT, NULL };
 	struct gs_insn_match m[2];
-	unsigned char pat[2][32], mask[32];
-	size_t head = placement_window.head_len;
-	size_t len = head + r->width + placement_window.tail_len, k;
+	unsigned char pat[2][PLACEMENT_LEN];
+	size_t k;
 	int rc[2];
 
-	if (r->width == 0 || len > sizeof(pat[0]))
-		return GS_ADA_ABSENT;
-
-	memset(mask, 0xff, sizeof(mask));
 	for (k = 0; k < 2; k++) {
-		memcpy(pat[k], placement_window.head, head);
-		memcpy(pat[k] + head, k == 0 ? r->old_bytes : r->new_bytes, r->width);
-		memcpy(pat[k] + head + r->width, placement_window.tail, placement_window.tail_len);
-		rc[k] = gs_insn_find_unique(c->e, pat[k], mask, len, &scope, &m[k], err, errlen);
+		memcpy(pat[k], placement_code, PLACEMENT_LEN);
+		pat[k][PLACEMENT_IMM] = k == 0 ? 1 : 0;
+		rc[k] = gs_insn_find_unique(c->e, pat[k], placement_mask, PLACEMENT_LEN, &scope, &m[k], err, errlen);
 		if (rc[k] == GS_INSN_ERR)
 			return -1;
 	}
@@ -1008,16 +569,336 @@ static int locate_placement(const struct gs_ada_revision *r, const struct obj_ct
 		return GS_ADA_NOTFOUND;
 	}
 	k = rc[0] == GS_INSN_FOUND ? 0 : 1;
-	out->site = m[k].file_offset + head;
+	{
+		const unsigned char *at = c->e->data + m[k].file_offset;
+
+		/* The register the store addresses through is the one that was loaded: rsi/rdi in both (reg field vs base). */
+		if (((at[10] >> 3) & 7) != (at[14] & 7))
+			return fail(err, errlen, "window: the store of %s does not use the register that was loaded", r->name);
+	}
+	out->site = m[k].file_offset + PLACEMENT_IMM;
 	out->state = (int)k;
-	out->width = r->width;
-	out->divisor = 0;
-	memcpy(out->old_bytes, r->old_bytes, r->width);
-	memcpy(out->new_bytes, r->new_bytes, r->width);
+	out->width = 1;
+	out->old_bytes[0] = 1;
+	out->new_bytes[0] = 0;
 	out->function = m[k].func_name;
-	out->function_offset = m[k].func_name ? m[k].match_offset + head : 0;
+	out->function_offset = m[k].func_name ? m[k].match_offset + PLACEMENT_IMM : 0;
 	return 0;
 }
+
+/* The code window of the type-table-accept row, searched in all of .text in its stock form (test %eax,%eax)
+ * and its patched form (xor %eax,%eax):
+ *   mov 0x28(%rbp),%rdi; mov $0x20,%edx; lea 0x30(%rbp),%rsi; call <reloc>; test %eax,%eax; jne <rel32>;
+ *   mov 0x28(%rbp),%rdi; call <reloc>
+ * The jump target is what a build moves and is masked. */
+#define ACCEPT_SITE 18
+#define ACCEPT_LEN 35
+static const unsigned char accept_code[ACCEPT_LEN] = {
+	0x48, 0x8b, 0x7d, 0x28, 0xba, 0x20, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x75, 0x30, 0xe8, 0x00, 0x00,
+	0x00, 0x00, 0x85, 0xc0, 0x0f, 0x85, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x7d, 0x28, 0xe8, 0x00,
+	0x00, 0x00, 0x00
+};
+static const unsigned char accept_mask[ACCEPT_LEN] = {
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff
+};
+static const unsigned char accept_old[2] = { 0x85, 0xc0 }, accept_new[2] = { 0x31, 0xc0 };
+
+/* 0 located, -1 refused, GS_ADA_NOTFOUND when the window is not in .text. */
+static int locate_accept(const struct gs_ada_revision *r, const struct obj_ctx *c,
+			 struct plugin_site *out, char *err, size_t errlen)
+{
+	struct gs_insn_scope scope = { GS_INSN_SCOPE_TEXT, NULL };
+	struct gs_insn_match m[2];
+	unsigned char pat[2][ACCEPT_LEN];
+	size_t k;
+	int rc[2];
+
+	for (k = 0; k < 2; k++) {
+		memcpy(pat[k], accept_code, ACCEPT_LEN);
+		memcpy(pat[k] + ACCEPT_SITE, k == 0 ? accept_old : accept_new, sizeof(accept_old));
+		rc[k] = gs_insn_find_unique(c->e, pat[k], accept_mask, ACCEPT_LEN, &scope, &m[k], err, errlen);
+		if (rc[k] == GS_INSN_ERR)
+			return -1;
+	}
+	if (rc[0] == GS_INSN_MULTIPLE || rc[1] == GS_INSN_MULTIPLE || (rc[0] == GS_INSN_FOUND && rc[1] == GS_INSN_FOUND))
+		return fail(err, errlen, "unique: %zu windows of %s in .text (want 1)", m[0].count + m[1].count,
+			    r->name);
+	if (rc[0] == GS_INSN_NONE && rc[1] == GS_INSN_NONE) {
+		fail(err, errlen, "window: the code window of %s was not found in .text", r->name);
+		return GS_ADA_NOTFOUND;
+	}
+	k = rc[0] == GS_INSN_FOUND ? 0 : 1;
+	out->site = m[k].file_offset + ACCEPT_SITE;
+	out->state = (int)k;
+	out->width = sizeof(accept_old);
+	memcpy(out->old_bytes, accept_old, sizeof(accept_old));
+	memcpy(out->new_bytes, accept_new, sizeof(accept_new));
+	out->function = m[k].func_name;
+	out->function_offset = m[k].func_name ? m[k].match_offset + ACCEPT_SITE : 0;
+	return 0;
+}
+
+/* The ada-slot row has two sites, written together. The first is the branch that selects the guest framebuffer formula; its
+ * code window is searched in all of .text in its stock form (jne <rel32>) and its patched form (jmp <rel32 + 1>; nop, the
+ * same target), up to the per-instance reservation of the CPU-side formula:
+ *   jne <rel32>; mov (%rbx),%edx; mov %r12,%rsi; mov %R,%rdi; mov 0x200(%r12),%rax; call <rel32>; mov %R,%rdi;
+ *   mov %rax,%r13; call <rel32>; xor %edx,%edx; mov 0x18(%rbp),%rcx; mov 0x20(%rbp),%r10; mov 0x310(%rbx),%edi;
+ *   add %r13,%rax
+ * What a build moves is masked: the branch and call displacements and the register R (r14 or r15, the same in both
+ * moves). The branch must lead to the GSP block (mov %R,%rdi; call; mov 0x18(%rbp),%rcx; mov 0x20(%rbp),%r10;
+ * test %al,%al; je +0x50). The second site is the heap term of the GSP formula, sub 0x358(%rbx),%rax (gspHeapSize),
+ * replaced by seven NOPs; it is located by the pair with the reservation term that follows it,
+ * sub 0x358(%rbx),%rax; sub 0x360(%rbx),%rax (the first instruction alone is also in the GB100 builder), which must be
+ * in .text exactly once in either state, at SLOT_ARM bytes from the start of the GSP block, and in the same state as
+ * the branch. */
+#define SLOT_WIDTH 6
+#define SLOT_LEN 57
+#define SLOT_REG1 13
+#define SLOT_REG2 29
+static const unsigned char slot_code[SLOT_LEN] = {
+	0x0f, 0x85, 0x00, 0x00, 0x00, 0x00, 0x8b, 0x13, 0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xf7, 0x49, 0x8b,
+	0x84, 0x24, 0x00, 0x02, 0x00, 0x00, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xf7, 0x49, 0x89,
+	0xc5, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x48, 0x8b, 0x4d, 0x18, 0x4c, 0x8b, 0x55, 0x20,
+	0x8b, 0xbb, 0x10, 0x03, 0x00, 0x00, 0x4c, 0x01, 0xe8
+};
+static const unsigned char slot_mask[SLOT_LEN] = {
+	0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xf7, 0xff, 0xff,
+	0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+#define SLOT_GSP_LEN 20
+static const unsigned char slot_gsp[SLOT_GSP_LEN] = {
+	0x4c, 0x89, 0xf7, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x4d, 0x18, 0x4c, 0x8b, 0x55, 0x20, 0x84, 0xc0, 0x74, 0x50
+};
+static const unsigned char slot_gsp_mask[SLOT_GSP_LEN] = {
+	0xff, 0xff, 0xf7, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+#define SLOT_FORMULA_LEN 14
+#define SLOT_HEAP_WIDTH 7
+#define SLOT_ARM 0x9f
+static const unsigned char slot_formula[2][SLOT_FORMULA_LEN] = {
+	{ 0x48, 0x2b, 0x83, 0x58, 0x03, 0x00, 0x00, 0x48, 0x2b, 0x83, 0x60, 0x03, 0x00, 0x00 },
+	{ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x48, 0x2b, 0x83, 0x60, 0x03, 0x00, 0x00 }
+};
+static const unsigned char slot_formula_mask[SLOT_FORMULA_LEN] = {
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+
+/* 0 located, -1 refused, GS_ADA_NOTFOUND when the window is not in .text. */
+static int locate_slot(const struct gs_ada_revision *r, const struct obj_ctx *c, struct plugin_site *out,
+		       char *err, size_t errlen)
+{
+	struct gs_insn_scope scope = { GS_INSN_SCOPE_TEXT, NULL };
+	struct gs_insn_match m[2], fm[2];
+	unsigned char pat[2][SLOT_LEN], mask[2][SLOT_LEN];
+	const unsigned char *at;
+	int64_t target;
+	int32_t rel;
+	size_t k, i;
+	int rc[2];
+
+	for (k = 0; k < 2; k++) {
+		memcpy(pat[k], slot_code, SLOT_LEN);
+		memcpy(mask[k], slot_mask, SLOT_LEN);
+		if (k == 1) {
+			/* jmp rel32; nop: the opcode, the masked displacement, the nop. */
+			memcpy(pat[k], "\xe9\x00\x00\x00\x00\x90", SLOT_WIDTH);
+			memcpy(mask[k], "\xff\x00\x00\x00\x00\xff", SLOT_WIDTH);
+		}
+		rc[k] = gs_insn_find_unique(c->e, pat[k], mask[k], SLOT_LEN, &scope, &m[k], err, errlen);
+		if (rc[k] == GS_INSN_ERR)
+			return -1;
+	}
+	if (rc[0] == GS_INSN_MULTIPLE || rc[1] == GS_INSN_MULTIPLE || (rc[0] == GS_INSN_FOUND && rc[1] == GS_INSN_FOUND))
+		return fail(err, errlen, "unique: %zu windows of %s in .text (want 1)", m[0].count + m[1].count,
+			    r->name);
+	if (rc[0] == GS_INSN_NONE && rc[1] == GS_INSN_NONE) {
+		fail(err, errlen, "window: the code window of %s was not found in .text", r->name);
+		return GS_ADA_NOTFOUND;
+	}
+	k = rc[0] == GS_INSN_FOUND ? 0 : 1;
+	at = c->e->data + m[k].file_offset;
+	if (at[SLOT_REG1] != at[SLOT_REG2])
+		return fail(err, errlen, "window: the two moves to %%rdi of %s do not use one register", r->name);
+	/* Both forms reach the same target: jne at +6, jmp at +5 with the displacement one larger. */
+	rel = get_i32(at + (k == 0 ? 2 : 1));
+	if ((k == 0 && rel == INT32_MAX) || (k == 1 && rel == INT32_MIN))
+		return fail(err, errlen, "branch: the displacement of %s cannot be rewritten", r->name);
+	target = (int64_t)(m[k].file_offset - c->toff) + (k == 0 ? 6 : 5) + rel;
+	if (target < 0 || (uint64_t)target > c->tn - SLOT_GSP_LEN)
+		return fail(err, errlen, "branch: the branch of %s leaves .text", r->name);
+	for (i = 0; i < SLOT_GSP_LEN; i++)
+		if ((c->text[target + (int64_t)i] & slot_gsp_mask[i]) != (slot_gsp[i] & slot_gsp_mask[i]))
+			break;
+	if (i < SLOT_GSP_LEN || c->text[target + 2] != at[SLOT_REG1])
+		return fail(err, errlen, "branch: the branch of %s does not lead to the GSP block", r->name);
+	for (i = 0; i < 2; i++) {
+		rc[i] = gs_insn_find_unique(c->e, slot_formula[i], slot_formula_mask, SLOT_FORMULA_LEN, &scope, &fm[i], err,
+					    errlen);
+		if (rc[i] == GS_INSN_ERR)
+			return -1;
+	}
+	if (fm[0].count + fm[1].count != 1)
+		return fail(err, errlen, "formula: %zu GSP guest framebuffer formulas for %s in .text (want 1)",
+			    fm[0].count + fm[1].count, r->name);
+	i = rc[0] == GS_INSN_FOUND ? 0 : 1;
+	if (i != k)
+		return fail(err, errlen, "state: the branch of %s is %s and its heap term is %s; the file is partly edited",
+			    r->name, k ? "patched" : "stock", i ? "patched" : "stock");
+	if (fm[i].file_offset - c->toff != (uint64_t)target + SLOT_ARM)
+		return fail(err, errlen, "formula: the GSP guest framebuffer formula of %s is not at the GSP block + 0x%x",
+			    r->name, SLOT_ARM);
+	out->site2 = fm[i].file_offset;
+	out->site = m[k].file_offset;
+	out->state = (int)k;
+	out->width = SLOT_WIDTH;
+	if (k == 0) {
+		memcpy(out->old_bytes, at, SLOT_WIDTH);
+		memcpy(out->new_bytes, "\xe9\x00\x00\x00\x00\x90", SLOT_WIDTH);
+		put_i32(out->new_bytes + 1, rel + 1);
+	} else {
+		memcpy(out->new_bytes, at, SLOT_WIDTH);
+		memcpy(out->old_bytes, "\x0f\x85\x00\x00\x00\x00", SLOT_WIDTH);
+		put_i32(out->old_bytes + 2, rel - 1);
+	}
+	out->function = m[k].func_name;
+	out->function_offset = m[k].func_name ? m[k].match_offset : 0;
+	return 0;
+}
+
+/* The display-idx39 row: the call to the vGPU-host check in one display-engine routine, searched in all of .text in its stock
+ * form (call <reloc>) and its patched form (xor %eax,%eax; nop; nop; nop):
+ *   mov %eax,%r13d; test %eax,%eax; jne <rel32 below 0x100>; call <reloc>; test %al,%al; je +0x18
+ * The low byte of the branch displacement is what a build moves and is masked. The call's one relocation must be at the
+ * displacement with addend -4, name a function in .text other than the caller, and be R_X86_64_PC32 in the stock form and
+ * R_X86_64_NONE in the patched one (so the loader does not write over the patched bytes). A file with the bytes in one
+ * state and the relocation in the other is refused. */
+#define IDX39_CALL 11
+#define IDX39_WIDTH 5
+#define IDX39_LEN 20
+static const unsigned char idx39_code[IDX39_LEN] = {
+	0x41, 0x89, 0xc5, 0x85, 0xc0, 0x0f, 0x85, 0x00, 0x00, 0x00, 0x00, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x84, 0xc0, 0x74, 0x18
+};
+static const unsigned char idx39_mask[IDX39_LEN] = {
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+static const unsigned char idx39_old[IDX39_WIDTH] = { 0xe8, 0x00, 0x00, 0x00, 0x00 };
+static const unsigned char idx39_new[IDX39_WIDTH] = { 0x31, 0xc0, 0x90, 0x90, 0x90 };
+
+/* Bytes a relocation of this type writes; one unknown to this reader counts as 16, so that it overlaps. */
+static unsigned reloc_width(uint32_t type)
+{
+	switch (type) {
+	case R_X86_64_NONE:
+		return 0;
+	case R_X86_64_8:
+	case R_X86_64_PC8:
+		return 1;
+	case R_X86_64_16:
+	case R_X86_64_PC16:
+		return 2;
+	case R_X86_64_PC32:
+	case R_X86_64_32:
+	case R_X86_64_32S:
+	case R_X86_64_PLT32:
+	case R_X86_64_GOTPCREL:
+		return 4;
+	case R_X86_64_64:
+	case R_X86_64_PC64:
+		return 8;
+	default:
+		return 16;
+	}
+}
+
+/* 0 located, -1 refused, GS_ADA_NOTFOUND when the window is not in .text. */
+static int locate_idx39(const struct gs_ada_revision *r, const struct obj_ctx *c, struct plugin_site *out,
+			char *err, size_t errlen)
+{
+	struct gs_insn_scope scope = { GS_INSN_SCOPE_TEXT, NULL };
+	struct gs_insn_match m[2];
+	struct gs_elf_rela_iter it;
+	struct gs_elf_rela rel, chosen = { 0 };
+	struct gs_elf_sym caller, stub;
+	unsigned char pat[2][IDX39_LEN];
+	Elf64_Shdr sh;
+	uint64_t call;
+	size_t k, overlaps = 0;
+	int rc[2], more;
+
+	for (k = 0; k < 2; k++) {
+		memcpy(pat[k], idx39_code, IDX39_LEN);
+		memcpy(pat[k] + IDX39_CALL, k == 0 ? idx39_old : idx39_new, IDX39_WIDTH);
+		rc[k] = gs_insn_find_unique(c->e, pat[k], idx39_mask, IDX39_LEN, &scope, &m[k], err, errlen);
+		if (rc[k] == GS_INSN_ERR)
+			return -1;
+	}
+	if (rc[0] == GS_INSN_MULTIPLE || rc[1] == GS_INSN_MULTIPLE || (rc[0] == GS_INSN_FOUND && rc[1] == GS_INSN_FOUND))
+		return fail(err, errlen, "unique: %zu windows of %s in .text (want 1)", m[0].count + m[1].count, r->name);
+	if (rc[0] == GS_INSN_NONE && rc[1] == GS_INSN_NONE) {
+		fail(err, errlen, "window: the code window of %s was not found in .text", r->name);
+		return GS_ADA_NOTFOUND;
+	}
+	k = rc[0] == GS_INSN_FOUND ? 0 : 1;
+	call = m[k].file_offset - c->toff + IDX39_CALL;
+	if (containing(c, call, &caller) != 1)
+		return fail(err, errlen, "caller: the call of %s is not inside a function", r->name);
+	gs_elf_rela_begin(&it, c->text_index);
+	while ((more = gs_elf_rela_next(c->e, &it, &rel, NULL, 0)) > 0) {
+		unsigned w = reloc_width(rel.type);
+
+		/* NONE counts only as the call's own relocation in the patched form. */
+		if (!w && k == 1 && rel.offset == call + 1 && rel.addend == -4)
+			w = 4;
+		if (w && rel.offset < call + IDX39_WIDTH && (rel.offset >= call || call - rel.offset < w)) {
+			chosen = rel;
+			overlaps++;
+		}
+	}
+	if (more < 0)
+		return fail(err, errlen, "relocations: the relocation table of .text is malformed");
+	if (overlaps != 1)
+		return fail(err, errlen, "relocation: %zu relocations overlap the call of %s (want 1)", overlaps, r->name);
+	if (chosen.offset != call + 1 || chosen.addend != -4 || chosen.type != (k == 0 ? R_X86_64_PC32 : R_X86_64_NONE))
+		return fail(err, errlen, "state: the call of %s is %s and its relocation is not the %s one; the file is partly edited or "
+			    "not this code", r->name, k ? "patched" : "stock", k ? "R_X86_64_NONE" : "R_X86_64_PC32");
+	if (gs_elf_symbol(c->e, chosen.sym, &stub, NULL, 0) || stub.type != STT_FUNC || stub.shndx != c->text_index ||
+	    stub.index == caller.index)
+		return fail(err, errlen, "relocation: the call of %s does not name another function in .text", r->name);
+	if (gs_elf_section(c->e, chosen.section, &sh, NULL, NULL, 0))
+		return fail(err, errlen, "relocation: the relocation section of %s cannot be read", r->name);
+	out->site = m[k].file_offset + IDX39_CALL;
+	out->state = (int)k;
+	out->width = IDX39_WIDTH;
+	memcpy(out->old_bytes, idx39_old, IDX39_WIDTH);
+	memcpy(out->new_bytes, idx39_new, IDX39_WIDTH);
+	out->rela_entry = (size_t)sh.sh_offset + chosen.index * sizeof(Elf64_Rela);
+	out->function = caller.name;
+	out->function_offset = (size_t)(call - caller.value);
+	return 0;
+}
+
+/* plugin-gr-caps: the locator of grcaps.c, which also finds the trampoline and the segment size the edit writes. */
+static int locate_grcaps(const unsigned char *data, size_t size, struct plugin_site *out, char *err, size_t errlen)
+{
+	struct gs_grcaps_site g;
+
+	if (gs_grcaps_locate(data, size, &g, err, errlen))
+		return -1;
+	memset(out, 0, sizeof(*out));
+	out->site = g.site;
+	out->state = g.state;
+	out->width = g.width;
+	memcpy(out->old_bytes, g.old_bytes, g.width);
+	memcpy(out->new_bytes, g.new_bytes, g.width);
+	return 0;
+}
+
+static int locate_bw(const struct gs_ada_revision *r, const struct obj_ctx *c, struct plugin_site *out,
+		     char *err, size_t errlen);
 
 /* One row's structural locator, when one has been established for it. */
 static int locate(const struct gs_ada_revision *r, const unsigned char *data, size_t size,
@@ -1027,7 +908,9 @@ static int locate(const struct gs_ada_revision *r, const unsigned char *data, si
 	Elf64_Ehdr h;
 
 	if (strcmp(r->name, "module-gate") == 0 || strcmp(r->name, "vf-count") == 0 ||
-	    strcmp(r->name, "ada-placement") == 0) {
+	    strcmp(r->name, "ada-placement") == 0 || strncmp(r->name, "blackwell-vf-count-", 19) == 0 ||
+	    strcmp(r->name, "type-table-accept") == 0 || strcmp(r->name, "ada-slot") == 0 ||
+	    strcmp(r->name, "display-idx39") == 0) {
 		struct obj_ctx ctx;
 
 		/* Only a relocatable object can carry these sites. */
@@ -1043,70 +926,44 @@ static int locate(const struct gs_ada_revision *r, const unsigned char *data, si
 			return locate_gate(&ctx, out, err, errlen);
 		if (strcmp(r->name, "vf-count") == 0)
 			return locate_vf(&ctx, out, err, errlen);
+		if (strncmp(r->name, "blackwell-vf-count-", 19) == 0)
+			return locate_bw(r, &ctx, out, err, errlen);
+		if (strcmp(r->name, "type-table-accept") == 0)
+			return locate_accept(r, &ctx, out, err, errlen);
+		if (strcmp(r->name, "ada-slot") == 0)
+			return locate_slot(r, &ctx, out, err, errlen);
+		if (strcmp(r->name, "display-idx39") == 0)
+			return locate_idx39(r, &ctx, out, err, errlen);
 		return locate_placement(r, &ctx, out, err, errlen);
 	}
-	if (strcmp(r->name, "plugin-mixed") != 0 && strcmp(r->name, "plugin-div4") != 0)
+	if (strcmp(r->name, "plugin-gr-caps") != 0)
 		return GS_ADA_ABSENT;
-	/* Only a shared object can carry these sites; another container is not this row's input. */
+	/* Only a shared object can carry this site; another container is not this row's input. */
 	if (size < sizeof(h))
 		return GS_ADA_ABSENT;
 	memcpy(&h, data, sizeof(h));
 	if (memcmp(h.e_ident, ELFMAG, SELFMAG) != 0 || h.e_ident[EI_CLASS] != ELFCLASS64 ||
 	    h.e_ident[EI_DATA] != ELFDATA2LSB || h.e_type != ET_DYN)
 		return GS_ADA_ABSENT;
-	if (gs_elf_open_shared(data, size, &e, err, errlen))
-		return -1;
-	return strcmp(r->name, "plugin-mixed") == 0 ? plugin_placement(&e, out, err, errlen)
-						    : plugin_div(&e, out, err, errlen);
+	return locate_grcaps(data, size, out, err, errlen);
 }
 
 int gs_ada_admit_in(const struct gs_ada_revision *rows, size_t count, const unsigned char *data, size_t size,
 		    int mode, struct gs_ada_found *out, char *err, size_t errlen)
 {
-	struct gs_ada_found digest = { 0 };
-	struct plugin_site site = { 0 }, other_site = { 0 };
-	const struct gs_ada_revision *pick = NULL, *known = NULL, *located = NULL, *refused = NULL, *other = NULL;
-	const struct gs_ada_revision *missing = NULL;
-	char missing_reason[256] = { 0 };
-	const struct gs_ada_revision *bad_div = NULL;
-	unsigned bad_divisor = 0;
-	char detail[256] = { 0 }, reason[256] = { 0 }, first_reason[256] = { 0 }, hash[65];
+	struct plugin_site site = { 0 };
+	const struct gs_ada_revision *located = NULL, *refused = NULL, *other = NULL, *missing = NULL;
+	char missing_reason[256] = { 0 }, reason[256] = { 0 }, first_reason[256] = { 0 };
 	size_t i;
-	int st = 0, rc;
+	int rc;
 
 	if (!out || (!data && size) || (!rows && count))
 		return fail(err, errlen, "missing data, table or result pointers");
-	if (mode != GS_ADA_ANY && mode != GS_ADA_FORWARD && mode != GS_ADA_BACKWARD)
+	if (mode != GS_ADA_ANY && mode != GS_ADA_FORWARD)
 		return fail(err, errlen, "unknown lookup direction");
 
-	/* Digest path first: exactly the rules of gs_ada_find_in. */
-	if (!gs_ada_find_in(rows, count, data, size, mode, &pick, &st, detail, sizeof(detail))) {
-		digest.row = pick;
-		digest.state = st;
-		digest.admission = GS_ADA_DIGEST;
-		digest.site = pick->site;
-		digest.width = pick->width;
-		digest.divisor = 0;
-		digest.function = pick->function;
-		digest.function_offset = pick->function_offset;
-		memcpy(digest.old_bytes, pick->old_bytes, sizeof(digest.old_bytes));
-		memcpy(digest.new_bytes, pick->new_bytes, sizeof(digest.new_bytes));
-		*out = digest;
-		return 0;
-	}
-	/* A digest that names a row is an integrity failure: never retry structurally. */
-	gs_sha256(data, size, SIZE_MAX, hash);
-	for (i = 0; i < count; i++)
-		if (!strcmp(hash, rows[i].input_sha) || !strcmp(hash, rows[i].output_sha)) {
-			known = &rows[i];
-			break;
-		}
-	if (known)
-		return fail(err, errlen, "anchor ada.%s: %s", known->name, detail);
-
-	/* Structural path: every row's locator must be complete, and the first row in
-	 * table order that is in the requested state is the one applied (the table is
-	 * an ordered chain). */
+	/* Every row's locator must be complete, and the first row in table order that is in the
+	 * requested state is the one applied (the table is an ordered chain). */
 	for (i = 0; i < count; i++) {
 		struct plugin_site s = { 0 };
 
@@ -1127,94 +984,219 @@ int gs_ada_admit_in(const struct gs_ada_revision *rows, size_t count, const unsi
 			}
 			continue;
 		}
-		if (rc == 0 && mode == GS_ADA_FORWARD && s.divisor && s.divisor != 4 && !bad_div) {
-			bad_div = &rows[i];
-			bad_divisor = s.divisor;
-		}
-		if ((mode == GS_ADA_FORWARD && s.state == 0) || (mode == GS_ADA_BACKWARD && s.state == 1) ||
-		    mode == GS_ADA_ANY) {
-			/* ANY prefers an input-state row, as the digest path does; among rows
-			 * in the same state the first input-state row and the last output-state
-			 * row are reported, which is the chain position. */
+		if (mode == GS_ADA_ANY || s.state == 0) {
+			/* ANY prefers an input-state row; among rows in the same state the first
+			 * input-state row and the last output-state row are reported, which is the
+			 * chain position. */
 			if (!located || s.state < site.state || (s.state == 1 && site.state == 1)) {
 				located = &rows[i];
 				site = s;
 			}
 		} else if (!other) {
 			other = &rows[i];
-			other_site = s;
 		}
 	}
 	if (refused)
 		return fail(err, errlen, "anchor ada.%s: %s", refused->name, first_reason);
-	if (bad_div)
-		return fail(err, errlen, "anchor ada.%s: installed divisor %u is not the recorded 4", bad_div->name,
-			    bad_divisor);
 	/* A window that is missing refuses a forward step when no row is located or when the located
 	 * row comes after it in the chain: the chain cannot be followed past a missing step. */
 	if (missing && mode == GS_ADA_FORWARD && (!located || missing < located))
 		return fail(err, errlen, "anchor ada.%s: %s", missing->name, missing_reason);
 	if (located) {
-		if (mode == GS_ADA_BACKWARD)
-			return fail(err, errlen, "anchor ada.%s: structural revert cannot restore the replaced "
-						 "bytes; revert requires the recorded digest", located->name);
 		out->row = located;
 		out->state = site.state;
-		out->admission = GS_ADA_ANCHOR;
 		out->site = site.site;
 		out->width = site.width;
-		out->divisor = site.divisor;
 		out->function = site.function;
 		out->function_offset = site.function_offset;
+		out->vf_count = site.vf_count;
 		memcpy(out->old_bytes, site.old_bytes, sizeof(out->old_bytes));
 		memcpy(out->new_bytes, site.new_bytes, sizeof(out->new_bytes));
 		return 0;
 	}
-	if (other) {
-		if (other_site.divisor && other_site.divisor != 4)
-			return fail(err, errlen, "anchor ada.%s: already at output state with divisor %u (the "
-						 "recorded byte patch installs 4)", other->name, other_site.divisor);
-		return fail(err, errlen, "anchor ada.%s: %s", other->name,
-			    mode == GS_ADA_FORWARD ? "already at output state" : "not at output state");
-	}
+	if (other)
+		return fail(err, errlen, "anchor ada.%s: already at output state", other->name);
 	if (missing)
 		return fail(err, errlen, "anchor ada.%s: %s", missing->name, missing_reason);
-	return fail(err, errlen, "anchor ada.unknown: no recipe matches this input and no structural locator "
-				 "is implemented for it");
+	return fail(err, errlen, "anchor ada.unknown: this file is neither a NVIDIA host object nor a vGPU plugin");
 }
 
 int gs_ada_admit(const unsigned char *data, size_t size, int mode, struct gs_ada_found *out, char *err,
 		 size_t errlen)
 {
-	return gs_ada_admit_in(revisions, REVISION_COUNT, data, size, mode, out, err, errlen);
+	return gs_ada_admit_in(revisions, CHAIN_COUNT, data, size, mode, out, err, errlen);
 }
 
-int gs_ada_edit(struct gs_ada_found *f, unsigned char *data, size_t size, int revert, char *err, size_t errlen)
+int gs_ada_edit(struct gs_ada_found *f, unsigned char *data, size_t size, char *err, size_t errlen)
 {
-	unsigned char prev[16];
-	char hash[65];
-
 	if (!f || (!data && size))
 		return fail(err, errlen, "missing edit or data");
 	if (f->width == 0 || f->width > sizeof(f->old_bytes))
 		return fail(err, errlen, "patch width is outside 1 to 16 bytes");
 	if (f->site > size || size - f->site < f->width)
 		return fail(err, errlen, "file is smaller than the patch site");
-	if (revert ? f->state != 1 : f->state != 0)
-		return fail(err, errlen, revert ? "revert requires the patched output; this file is not patched"
-						: "apply requires the unpatched input; this file is already patched");
-	if (revert && f->admission == GS_ADA_ANCHOR)
-		return fail(err, errlen, "structural revert cannot restore the replaced bytes; revert requires the "
-					 "recorded digest");
-	memcpy(prev, data + f->site, f->width);
-	memcpy(data + f->site, revert ? f->old_bytes : f->new_bytes, f->width);
-	if (f->admission == GS_ADA_DIGEST) {
-		gs_sha256(data, size, SIZE_MAX, hash);
-		if (strcmp(hash, revert ? f->row->input_sha : f->row->output_sha)) {
-			memcpy(data + f->site, prev, f->width);
-			return fail(err, errlen, "resulting SHA-256 does not match the recorded digest; buffer restored");
-		}
+	if (f->state != 0)
+		return fail(err, errlen, "apply requires the unpatched input; this file is already patched");
+	/* plugin-gr-caps writes a trampoline and the segment size besides its site: the locator finds them again in this file. */
+	if (f->row && strcmp(f->row->name, "plugin-gr-caps") == 0) {
+		struct gs_grcaps_site g;
+
+		if (gs_grcaps_locate(data, size, &g, err, errlen))
+			return -1;
+		if (g.state != 0 || g.site != f->site)
+			return fail(err, errlen, "plugin-gr-caps: the file is not the one its site was found in");
+		gs_grcaps_write(data, &g);
+		f->state = 1;
+		return 0;
 	}
-	f->state = revert ? 0 : 1;
+	/* ada-slot also writes its second site, the heap term: the locator finds it again in this file. */
+	if (f->row && strcmp(f->row->name, "ada-slot") == 0) {
+		struct plugin_site s = { 0 };
+
+		if (locate(f->row, data, size, &s, err, errlen))
+			return -1;
+		if (s.state != 0 || s.site != f->site)
+			return fail(err, errlen, "ada-slot: the file is not the one its site was found in");
+		memset(data + s.site2, 0x90, SLOT_HEAP_WIDTH);
+	}
+	/* display-idx39 also turns its call's relocation into R_X86_64_NONE: the locator finds the entry again in this file. */
+	if (f->row && strcmp(f->row->name, "display-idx39") == 0) {
+		struct plugin_site s = { 0 };
+		Elf64_Rela rela;
+
+		if (locate(f->row, data, size, &s, err, errlen))
+			return -1;
+		if (s.state != 0 || s.site != f->site)
+			return fail(err, errlen, "display-idx39: the file is not the one its site was found in");
+		memcpy(&rela, data + s.rela_entry, sizeof(rela));
+		rela.r_info = ELF64_R_INFO(ELF64_R_SYM(rela.r_info), R_X86_64_NONE);
+		memcpy(data + s.rela_entry, &rela, sizeof(rela));
+	}
+	memcpy(data + f->site, f->new_bytes, f->width);
+	f->state = 1;
+	return 0;
+}
+
+/* ------------------------------------------------------- Blackwell VF-count rows
+ *
+ * One Blackwell function (two, one per SR-IOV capability layout, with the same code) reads the
+ * capability's total-VF word and stores it as the RM's cached VF count:
+ *   mov $A,%esi; call *; test %eax,%eax; jne
+ *   SITE: movzwl 0x6(%rbp),%eax            <- replaced by: xor %eax,%eax; mov $N,%al
+ *   lea 0x4(%rbp),%rdx; mov $A+8,%esi; mov %rbx,%rdi; mov %eax,D(%rbx); mov X(%rbx),%rax; call *;
+ *   test %eax,%eax; jne; movzwl 0x4(%rbp),%eax; xor %esi,%esi; lea 3(%rbp),%rcx; lea 8(%rbp),%rdx;
+ *   mov %rbx,%rdi; mov %eax,D+4(%rbx); call <reloc>
+ * A is the capability's config offset and is whatever the build has, tied to the second read by
+ * A+8; D and X are masked (D+4 must follow D). Nothing else is a constant of a build. The Ada VF
+ * reader has the same first instruction but another continuation, and does not match. The window is
+ * searched in all of .text in its stock and patched (N = 1..GS_BW_VF_MAX) forms; exactly two are
+ * required and the two rows take them in ascending .text order. */
+#define BW_VF_SITES 2
+
+static int bw_match(const struct obj_ctx *c, size_t s, int *state, unsigned *vfs)
+{
+	static const unsigned char stock[4] = { 0x0f, 0xb7, 0x45, 0x06 };
+	static const unsigned char mid[5] = { 0x48, 0x8d, 0x55, 0x04, 0xbe };
+	static const unsigned char tail[17] = { 0x0f, 0xb7, 0x45, 0x04, 0x31, 0xf6, 0x48, 0x8d, 0x4d, 0x03,
+						0x48, 0x8d, 0x55, 0x08, 0x48, 0x89, 0xdf };
+	const unsigned char *t = c->text;
+	unsigned char needle[5] = { 0xbe };
+	uint32_t a, b;
+
+	if (s < 0x30 || s + 70 > c->tn)
+		return 0;
+	if (memcmp(t + s, stock, 4) == 0) {
+		*state = 0;
+		*vfs = 0;
+	} else if (t[s] == 0x31 && t[s + 1] == 0xc0 && t[s + 2] == 0xb0 && t[s + 3] >= 1 && t[s + 3] <= GS_BW_VF_MAX) {
+		*state = 1;
+		*vfs = t[s + 3];
+	} else {
+		return 0;
+	}
+	if (memcmp(t + s + 4, mid, 5) != 0 || memcmp(t + s + 13, "\x48\x89\xdf\x89\x83", 5) != 0 ||
+	    memcmp(t + s + 22, "\x48\x8b\x83", 3) != 0 || memcmp(t + s + 34, "\x85\xc0\x0f\x85", 4) != 0 ||
+	    memcmp(t + s + 42, tail, sizeof(tail)) != 0 || memcmp(t + s + 59, "\x89\x83", 2) != 0 ||
+	    memcmp(t + s - 8, "\x85\xc0\x0f\x85", 4) != 0)
+		return 0;
+	if ((int32_t)get_i32(t + s + 61) != (int32_t)get_i32(t + s + 18) + 4)
+		return 0;
+	b = (uint32_t)get_i32(t + s + 9);
+	a = b - 8;
+	needle[1] = a & 0xff;
+	needle[2] = (a >> 8) & 0xff;
+	needle[3] = (a >> 16) & 0xff;
+	needle[4] = (a >> 24) & 0xff;
+	if (call_after(c, s - 13, 1) != s - 13 || call_after(c, s + 29, 1) != s + 29 ||
+	    call_after(c, s + 65, 1) != s + 65 || find_in(c, s - 0x30, s - 13, needle, 5) == SIZE_MAX)
+		return 0;
+	return 1;
+}
+
+static int locate_bw(const struct gs_ada_revision *r, const struct obj_ctx *c, struct plugin_site *out,
+		     char *err, size_t errlen)
+{
+	size_t p, n = 0, sites[BW_VF_SITES + 1], want = (size_t)(r->name[strlen(r->name) - 1] - '0'), site;
+	struct gs_elf_sym owner;
+	int state;
+	unsigned vfs;
+
+	for (p = 0x30; p + 70 <= c->tn; p++) {
+		if (!bw_match(c, p, &state, &vfs))
+			continue;
+		if (n < BW_VF_SITES + 1)
+			sites[n] = p;
+		n++;
+	}
+	if (n == 0) {
+		fail(err, errlen, "window: the Blackwell VF-count window (`movzwl 0x6(%%rbp),%%eax` between two "
+				  "config reads 8 bytes apart, then the second read's store and call) was not found "
+				  "in .text");
+		return GS_ADA_NOTFOUND;
+	}
+	if (n != BW_VF_SITES)
+		return fail(err, errlen, "unique: %zu Blackwell VF-count windows in .text (want %d)", n, BW_VF_SITES);
+	site = sites[want - 1];
+	(void)bw_match(c, site, &state, &vfs);
+	out->site = c->toff + site;
+	out->state = state;
+	out->width = 4;
+	out->vf_count = state ? vfs : GS_BW_VF_DEFAULT;
+	memcpy(out->old_bytes, c->text + site, 4);
+	memcpy(out->new_bytes, "\x31\xc0\xb0", 3);
+	out->new_bytes[3] = (unsigned char)out->vf_count;
+	if (state)
+		memcpy(out->new_bytes, out->old_bytes, 4);
+	if (containing(c, site, &owner) == 1) {
+		out->function = owner.name;
+		out->function_offset = site - owner.value;
+	} else {
+		out->function = NULL;
+		out->function_offset = 0;
+	}
+	return 0;
+}
+
+int gs_ada_admit_row(const char *name, const unsigned char *data, size_t size, int mode, struct gs_ada_found *out,
+		     char *err, size_t errlen)
+{
+	size_t i;
+
+	for (i = 0; i < REVISION_COUNT; i++)
+		if (name && strcmp(revisions[i].name, name) == 0)
+			return gs_ada_admit_in(&revisions[i], 1, data, size, mode, out, err, errlen);
+	return fail(err, errlen, "no revision named %s", name ? name : "(null)");
+}
+
+int gs_ada_set_vf_count(struct gs_ada_found *f, unsigned n, char *err, size_t errlen)
+{
+	if (!f || !f->row || strncmp(f->row->name, "blackwell-vf-count-", 19) != 0)
+		return fail(err, errlen, "a VF count applies only to a blackwell-vf-count row");
+	if (n < 1 || n > GS_BW_VF_MAX)
+		return fail(err, errlen, "the VF count must be 1 to %d", GS_BW_VF_MAX);
+	if (f->state != 0)
+		return fail(err, errlen, "the file is already patched with a VF count of %u", f->vf_count);
+	f->vf_count = n;
+	f->new_bytes[3] = (unsigned char)n;
 	return 0;
 }

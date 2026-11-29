@@ -1,5 +1,80 @@
 # Changelog
 
+## [0.5.0] - 2026-11-28
+
+This release adds Blackwell cards, the `vm` commands and a guest tools disc. `setup` now shows one plan for the whole host before it changes anything.
+
+### Breaking changes
+
+- Uninstall any other version first. `install` and `setup` refuse while another version of geforce-sriov is installed: run that version's own `sudo geforce-sriov uninstall`, reboot, then install this one. See [Another version installed](docs/upgrade-uninstall.md#another-version-installed).
+- Ada guests now use the R580 guest drivers, like Ampere and Blackwell guests. See [Supported versions](docs/getting-started.md#supported-versions).
+- The host display is off by default on every GPU, as on NVIDIA's vGPU host. A monitor on the boot display GPU goes dark once geforce-sriov takes the GPU, and you reach the host over SSH or the Proxmox VE web interface. `setup` warns before you confirm. To keep the console, run `sudo geforce-sriov setup --display=boot-gpu`. See [The host display and NVIDIA's defaults](docs/host.md#the-host-display-and-nvidias-defaults).
+- The `display` setting takes `boot-gpu` or `off`. `boot-gpu` does what `display=boot` did in 0.4.x. `auto`, `on` and `boot` are gone, because NVIDIA's display module hangs when it takes a GPU that is not the boot display. A config file that still holds one of them is refused: edit the line to `display=boot-gpu` or `display=off`.
+- The `host_desktop` setting takes `on` or `off`, and `on` needs `display=boot-gpu`. `auto` is gone, and a config file that holds it is refused. See [Host desktop](docs/host.md#host-desktop).
+- On Proxmox VE, Proxmox sets each VF's vGPU type at VM start and clears it at stop. Attach VFs with `mdev=`: `sudo geforce-sriov vm attach VM` corrects an attachment without it. See [Create a VM](docs/vms.md#create-a-vm).
+- On a host that is set up, change settings with `setup`. `install` refuses other changes.
+- Without a terminal, `setup` shows the plan and changes nothing. Add `--no-prompt` to apply it. See [Without a terminal](docs/configuration.md#without-a-terminal).
+- `setup` takes NVIDIA's drivers only from NVIDIA's vGPU software download (`--vgpu-bundle PATH`). `--host-driver`, `--linux-driver` and `--windows-driver` are gone, and `setup` no longer downloads NVIDIA's GeForce Linux driver. See [What to download](docs/getting-started.md#what-to-download).
+- The config keys `type_ada`, `type_ampere` and `type_blackwell` are gone. Set a card's vGPU type with `sudo geforce-sriov setup --type`, which writes `type.ADDRESS`. `--type` is an option of `setup` only. See [Choosing a vGPU type](docs/configuration.md#choosing-a-vgpu-type).
+
+### Added
+
+- Blackwell cards: the GeForce RTX 50 series and the Blackwell RTX PRO cards, with up to 16 VFs per card. See [Blackwell](docs/blackwell.md).
+- One NVIDIA download. `setup` finds NVIDIA's vGPU software for Linux KVM and takes the host driver and both guest drivers from it. See [What to download](docs/getting-started.md#what-to-download).
+- Every R580 build is supported: any 580.x host driver, with the guest drivers of the same release. A build whose code differs is refused before anything changes, with the reason. See [Supported versions](docs/getting-started.md#supported-versions).
+- A guest tools disc for Linux and Windows guests. It installs NVIDIA's guest driver from the disc, writes the driver setting the guest needs and patches a few NVIDIA guest files, asking before each step. `setup` builds the disc on the host with the guest drivers from your download. See [Guest tools](docs/vms.md#guest-tools).
+- In a Windows guest, the guest tools turn off Fast Startup and block driver installs for the vGPU device, so that Windows Update does not replace NVIDIA's guest driver. Both are asked, and uninstall undoes both. See [Windows guest](docs/vms.md#windows-guest).
+- In a Linux guest, the guest tools install NVIDIA's proprietary kernel module and the packages NVIDIA's installer needs. They also keep NVIDIA's DKMS rebuild working on newer guest kernels. See [Linux guest](docs/vms.md#linux-guest).
+- You set up your own NVIDIA license. The guest tools only change NVIDIA's guest driver files so that your license works in a VM on this host. See [License the guest](docs/getting-started.md#license-the-guest).
+- `vm attach`, `vm detach`, `vm check`, `vm list` and `vm guest-tools` give a VM a VF and the guest tools disc, take them away and check the attachment, on Proxmox VE and libvirt. For plain QEMU, `vm attach --print` prints the lines to add. See [VM helpers](docs/vms.md#vm-helpers).
+- Each card gets 4 VFs by default, or fewer when its memory holds fewer VMs of its vGPU type, and a default vGPU type that lets all of its VFs run at once. See [The default type](docs/configuration.md#the-default-type).
+- NVIDIA's vGPU daemon offers each card only the vGPU types that fit its memory, each with a count scaled to the card. The driver build carries a change that lets the daemon accept these counts, which also relaxes the check that ties a published type to its card. See [The vGPU type list](docs/configuration.md#the-vgpu-type-list).
+- `check` reports a vGPU type table that is out of date or that NVIDIA's daemon refused, a card whose memory `nvidia-smi` cannot read, and a VM that got less video memory than its type. Each line names the fix. See [Counts and the limits that lower them](docs/configuration.md#counts-and-the-limits-that-lower-them).
+- Settings for one card: its VF count, its vGPU type, its frame-rate cap and its scheduler. See [Per-card choices](docs/configuration.md#per-card-choices).
+- Mixed vGPU sizes on one card the host does not use. See [Mixed sizes](docs/configuration.md#mixed-sizes).
+- NVIDIA's vGPU schedulers: best effort, equal share and fixed share. The host display and host CUDA run only on a card with best effort, and `setup` warns or refuses when they meet. See [Choosing the vGPU scheduler](docs/configuration.md#choosing-the-vgpu-scheduler).
+- A frame-rate cap switch per card. On Proxmox VE, a keeper restores the cap after each VM stop. See [Frame-rate cap](docs/configuration.md#frame-rate-cap).
+- `setup`, `vm attach` and `check` warn when VMs would leave the host display too little video memory. See [The host display's video memory](docs/configuration.md#the-host-displays-video-memory).
+- Host CUDA also installs NVENC, NVDEC, OptiX and OpenCL, and the host desktop installs the rest of NVIDIA's default desktop libraries and programs. A file of another package in the way is set aside and put back later. See [Host CUDA](docs/host.md#host-cuda) and [Host desktop](docs/host.md#host-desktop).
+- How to use host CUDA in a container. See [Host CUDA in a container](docs/host.md#host-cuda-in-a-container).
+- OpenGL programs in a guest no longer pause from time to time. See [What install does](docs/driver-patch.md#what-install-does).
+- `install` refuses while `nova_core` or `nova` is loaded. On Proxmox VE, the docs use Proxmox's own helper for the host prerequisites. See [Before you start](docs/getting-started.md#before-you-start).
+- A page that lists every part geforce-sriov installs and changes. See [What geforce-sriov installs and changes](docs/components.md).
+
+### Changed
+
+- `setup` shows one plan with each card's vGPU type and scheduler, has a Customize page for every setting and asks you to accept NVIDIA's license before NVIDIA's installer runs.
+- `status` prints a table of the selected cards with the VFs in use, and `setup` has a page for one card. See [One card's view and page](docs/configuration.md#one-cards-view-and-page).
+- `--help` lists the main commands, and `--help-all` shows every command and option.
+- A command that changes the host refuses without root and prints the command with `sudo`.
+- `check`, `status` and `setup` say when Proxmox's own SR-IOV unit is enabled and print the command that turns it off.
+- `uninstall` keeps the build inputs, so a later install uses them again. A failed `install` puts back the files it replaced.
+- `activate` and `check` stop at once, naming the card, when NVIDIA reports a card that vGPU does not support.
+- `install` refuses, and `setup` asks to stop the display manager, only when a graphical session uses an NVIDIA GPU. A frame-rate cap change on an active host needs no display manager stop. See [Display clients](docs/host.md#display-clients).
+- An Ada card the host does not use keeps NVIDIA's fixed slot for each VM, sized as on NVIDIA's datacenter boards. On an Ada card with host use, each VM takes free video memory. Turning host use on or off rebuilds NVIDIA's driver. See [VM video memory](docs/ada.md#vm-video-memory).
+- Turning the host console on or off rebuilds NVIDIA's modules. With the boot display GPU selected, power the machine off and on afterwards, not a reboot. See [The display change](docs/driver-patch.md#the-display-change).
+- With the host display on, NVIDIA's display modules drive the boot display GPU only.
+- `check` and activation name `sudo geforce-sriov rebuild` when the driver build no longer matches what the host needs, for example after the boot display GPU moved.
+- Three changes of NVIDIA's behavior are retired, so NVIDIA's defaults apply. See [Host console and host CUDA builds](docs/driver-patch.md#host-console-and-host-cuda-builds).
+- The boot activation runs as two units around NVIDIA's vGPU daemons, so the daemons start once and the boot journal shows no failed NVIDIA units. See [Systemd units](docs/configuration.md#systemd-units).
+- On a boot with `geforce_sriov.skip`, `nvidia-vgpud` does not start and `check` reports not ready. See [Turn features off](docs/recovery.md#turn-features-off).
+- A changed VF count takes effect at the next boot. A higher Blackwell count set in the config file by hand also needs `sudo geforce-sriov rebuild`. See [Module parameters](docs/configuration.md#module-parameters).
+- The identity hook changes only the identity of a selected card. See [The identity hook](docs/technical-reference.md#the-identity-hook).
+- The help and `status` say that the ARI and MSI-X switches apply to Ampere and Ada cards. A Blackwell card shows both itself. See [Configuration file](docs/configuration.md#configuration-file).
+
+### Fixed
+
+- A program that uses the GPU early in the boot no longer stops the boot activation.
+- A host whose boot display GPU is not selected keeps its normal display.
+- With the host display off, activation releases the boot display GPU's firmware framebuffer before it removes the card.
+- The display manager no longer restarts in a loop after a failed boot activation.
+- The GeForce card's HDMI audio keeps its driver after the VFs are enabled.
+- The docs and `uninstall` say to run NVIDIA's `nvidia-uninstall` only with no VM running and no VFs, because NVIDIA's uninstaller can crash the host while VFs exist.
+- Another `libnvidia-vgpu.so.*` file next to NVIDIA's plugin can no longer take over the plugin link. `install` and `rebuild` refuse while one is there and name it.
+- `uninstall` removes the identity hook's folder.
+- `vm attach --vf` refuses a VF that another VM names, and says how to free it. See [When attach refuses](docs/vms.md#when-attach-refuses).
+- On a host kernel that builds module BTF, NVIDIA's DKMS build no longer fails: `install` sets the execute bit that NVIDIA's installer leaves off.
+
 ## [0.4.4] - 2026-11-22
 
 ### Fixed
@@ -25,12 +100,12 @@ This release keeps NVIDIA's driver away from GPUs you gave to other drivers, rel
 
 ### Upgrading from 0.4.0
 
-Run `sudo geforce-sriov uninstall` from 0.4.0, power the machine off and on, then install 0.4.1. See [Upgrading](docs/installation.md#upgrading).
+Run `sudo geforce-sriov uninstall` from 0.4.0, power the machine off and on, then install 0.4.1. See [Another version installed](docs/upgrade-uninstall.md#another-version-installed).
 
 ### Breaking changes
 
 - NVIDIA's driver now loads after your own driver rules, so a service that needs it early should wait for `geforce-sriov-activate.service`.
-- A monitor on any selected GPU now shows the host console. Set `display=boot` to keep the 0.4.0 behaviour.
+- A monitor on any selected GPU now shows the host console. Set `display=boot` to keep the 0.4.0 behavior.
 
 ### Added
 
@@ -49,7 +124,7 @@ This release gives Ada VMs a better way to get video memory and lets the GPU dra
 
 ### Upgrading from 0.3.0
 
-Upgrade if you use an Ada card or if the boot display GPU is one of your selected cards. To upgrade, run `sudo geforce-sriov uninstall` from 0.3.0, power the machine off and on, then install 0.4.0. See [Upgrading](docs/installation.md#upgrading). To go back, do the same steps in the other direction.
+Upgrade if you use an Ada card or if the boot display GPU is one of your selected cards. To upgrade, run `sudo geforce-sriov uninstall` from 0.3.0, power the machine off and on, then install 0.4.0. See [Another version installed](docs/upgrade-uninstall.md#another-version-installed). To go back, do the same steps in the other direction.
 
 ### Breaking changes
 
@@ -122,17 +197,17 @@ This beta release lets the boot display GPU serve VFs, adds host CUDA, and repla
 
 ### Known limitations
 
-- Blackwell is not expected to work.
-- Host driver versions other than 580.159.01 are not guaranteed to work.
+- Blackwell is not supported.
+- Host driver 580.159.01 is the supported version; other versions run on a best-effort basis.
 - On an Ada card, the reserved slots limit host programs. See [Ada](docs/ada.md#known-limits).
 
 ## [0.2.2] - 2026-11-10
 
-This release makes the driver step stricter about which NVIDIA module flavour it accepts.
+This release makes the driver step stricter about which NVIDIA module flavor it accepts.
 
 ### Added
 
-- The driver step refuses an installed open-flavour NVIDIA module and explains how to install the proprietary one.
+- The driver step refuses an installed open-flavor NVIDIA module and explains how to install the proprietary one.
 
 ### Changed
 
@@ -183,7 +258,7 @@ This release adds Ada support, guided setup and automatic activation at boot.
 ### Known limitations
 
 - Loading `nvidia` binds every NVIDIA card on the host, so select every card a mixed host uses.
-- Blackwell is not expected to work.
+- Blackwell is not supported.
 
 ## [0.1.0]
 
@@ -199,4 +274,4 @@ Initial release with the `geforce-sriov` command, the livepatch module, the iden
 ### Known limitations
 
 - Hardware ARI decoding does not work, so the VF count defaults to 4.
-- NVIDIA's vGPU host driver and guest licences are not included, so you must supply both.
+- NVIDIA's vGPU host driver and guest licenses are not included, so you must supply both.

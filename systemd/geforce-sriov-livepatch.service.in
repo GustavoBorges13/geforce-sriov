@@ -6,19 +6,19 @@
 # geforce-sriov-activate.service, after udev has processed the devices present at boot,
 # so a driver you gave another GPU (vfio-pci, a driver_override rule) is already in place.
 # Removing and rescanning cards, loading NVIDIA's modules and enabling VFs belong to
-# geforce-sriov-activate.service, which runs the whole transaction once per boot.
+# geforce-sriov-activate.service and geforce-sriov-activate-finish.service, one transaction per boot.
 # Runs before systemd-udevd starts (the kernel's uevents wait in
-# systemd-udevd-kernel.socket) and before NVIDIA's services; of the geforce-sriov units only this
-# one is ordered before them. The package maps the NVIDIA
+# systemd-udevd-kernel.socket) and before NVIDIA's services, as geforce-sriov-activate.service does.
+# The package maps the NVIDIA
 # PCI aliases away, so no modalias load can bind a selected physical function.
-# `geforce-sriov livepatch --boot` refuses when the module has other parameters, no GPU is
+# `geforce-sriov livepatch` refuses when the module has other parameters, no GPU is
 # selected, or the guard is from this boot or has an unknown boot ID. A previous-boot guard
 # remains set but does not block this early load.
 #
 # One-boot escape hatch: add `geforce_sriov.skip` to the kernel command line. Nothing here loads
 # a module then, and because the package maps the NVIDIA PCI aliases away, udev will not load
 # nvidia either; run `modprobe nvidia` by hand if the driver is needed on that boot.
-# The unit is enabled by `geforce-sriov install --device BDF` only; installing
+# The unit is enabled when setup (or install) selects a GPU; installing
 # never starts it.
 [Unit]
 Description=geforce-sriov: load the SR-IOV livepatch before udev
@@ -36,7 +36,7 @@ ConditionKernelCommandLine=!geforce_sriov.skip
 
 [Service]
 Type=oneshot
-ExecStart=@BINDIR@/geforce-sriov livepatch --boot
+ExecStart=@BINDIR@/geforce-sriov livepatch
 RemainAfterExit=yes
 # 300 s covers one bounded module load (60 s) and the 10 s livepatch wait, with room for a
 # delayed root filesystem;

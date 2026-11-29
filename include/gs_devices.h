@@ -7,8 +7,8 @@
  * unchanged in the kernel and in user space.
  *
  * Every entry is one exact, reviewed PCI device ID. There are no ranges: an ID
- * that is not listed (Turing, Blackwell, an unreleased part, or any other ID)
- * gets nothing from any component.
+ * that is not listed (Turing, an unreleased part, or any other ID) gets nothing
+ * from any component.
  *
  * What an entry claims, and what it does not
  * ------------------------------------------
@@ -30,12 +30,12 @@
  * Fields
  * ------
  * device            PCI device ID (vendor is always GS_VENDOR_NVIDIA)
- * sriov_pos         hidden (unlinked) SR-IOV extended capability offset
- * ari_pos           hidden ARI extended capability offset
- * msix_pos          MSI-X capability offset in the standard chain
- * msix_hide_pos     config dword whose bit GS_MSIX_HIDE_BIT unlinks MSI-X
+ * sriov_pos         hidden (unlinked) SR-IOV extended capability offset; 0 on Blackwell (not hidden)
+ * ari_pos           hidden ARI extended capability offset; 0 on Blackwell
+ * msix_pos          MSI-X capability offset in the standard chain; 0 on Blackwell
+ * msix_hide_pos     config dword whose bit GS_MSIX_HIDE_BIT unlinks MSI-X; 0 on Blackwell
  * totalvfs          hardware TotalVFs in the public dumps of this ID (the
- *                   card's own default; the module reads the real register)
+ *                   card's own default; the module reads the real register); 0 on Blackwell: read from the card
  * generation        enum gs_generation; it decides the vGPU target
  * laptop            1 on a laptop row (GS_AMPERE_LAPTOP_ENTRY, GS_ADA_LAPTOP_ENTRY):
  *                   the CLI adds its laptop power guards (runtime D3cold) for it
@@ -44,20 +44,28 @@
 #ifndef GS_DEVICES_H
 #define GS_DEVICES_H
 
-#define GS_VERSION		"0.4.4"
+#define GS_VERSION		"0.5.0"
 #define GS_VENDOR_NVIDIA	0x10deu
 
 /*
- * VFs per card when no count is configured (module parameter vfs, config key
- * vfs=). ARI is enabled in software, but ARI decoding in the GPU does not
- * work, so with larger counts the module refuses to load if the card's VF
- * layout check fails (gs_vf_geometry_check() refuses VFs beyond function 7
- * of the PF's slot).
+ * VFs per card when no count is configured, on every generation (module parameter vfs, config keys vfs= and
+ * vfs.<address>=; 4 is the default, not a cap).
  */
 #define GS_DEFAULT_VFS		4u
 
-/* Largest VF count that can be configured: the largest totalvfs in the table. */
+/* Size of every VF array and the most VFs a key, a flag or a module parameter accepts: the ARI limit of the PCI function space. */
 #define GS_VFS_MAX		16u
+
+/*
+ * The most VFs one card of a generation may present (gs_generation_vf_ceiling()), from whether the GPU decodes ARI function numbers:
+ *   no  (Ampere, Ada)  GS_VFS_CEILING_HIDDEN, 4: the GPU decodes function bits 2:0 only and the hidden SR-IOV header puts the first
+ *                      VF at function 4, so functions 4-7 of the PF's slot are the VFs that exist.
+ *   yes (Blackwell)    GS_VFS_MAX: the first VF is at function 2 and the card decodes ARI function numbers behind a port that
+ *                      forwards ARI (measured: 8 VFs on functions 2-9, three guests on functions 7-9). The count a
+ *                      card can present is derived at run time below this bound: the free functions of its slot with or without
+ *                      ARI and the address space above it (gs_card_vfs()).
+ */
+#define GS_VFS_CEILING_HIDDEN		4u
 
 /*
  * Most physical functions one module load / one config may list. Big hosts carry 8 or 10 GPUs and
@@ -88,6 +96,8 @@
  * (docs/ampere.md#known-limits).
  */
 #define GS_SLOT_FNS		8u
+/* The functions an ARI bus is judged over: the width of the occupied masks (the largest ceiling, 16 VFs from function 2, ends at function 17). */
+#define GS_ARI_FNS		32u
 
 /*
  * 0x41C bit 29 is NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP in NVIDIA's GA102 XVE
@@ -104,45 +114,47 @@
 /* PCI capability ID of MSI-X. */
 #define GS_CAP_ID_MSIX		0x11u
 
-enum gs_generation { GS_AMPERE, GS_ADA };
+enum gs_generation { GS_AMPERE, GS_ADA, GS_BLACKWELL };
 
-/* Per-VF sizes in bytes, not the aggregate PF resource rows. */
-struct gs_vf_bar_size {
-	unsigned int bar;
-	unsigned long long bytes;
-	int prefetchable;
-	const char *source;
-};
+/*
+ * Per-generation traits. All code asks these, never a device ID. Each says what it rests on.
+ */
 
-/* Returns 1 for a known layout and 0 for no entry. */
-static inline int gs_vf_bar_size_lookup(unsigned int generation, unsigned int bar,
-					struct gs_vf_bar_size *out)
+/*
+ * Does the card hide its SR-IOV, ARI and MSI-X capabilities so that the livepatch and a remove and rescan are
+ * needed: 1 on Ampere and Ada (hidden headers at the table's offsets), 0 on Blackwell, whose standard capability
+ * chain shows all three (RTX 5060 Ti, GB206: SR-IOV, ARI and MSI-X linked, TotalVFs 1, first VF offset 2).
+ */
+static inline int gs_generation_hidden_caps(unsigned int generation)
 {
-	static const unsigned long long sizes[] = { 262144ull, 268435456ull, 33554432ull };
-	unsigned int index;
-	const char *source;
+	return generation == GS_AMPERE || generation == GS_ADA;
+}
 
-	if (generation == GS_AMPERE)
-		source = "RTX 3080 Arm I PF resource rows";
-	else if (generation == GS_ADA)
-		source = "RTX 4070 SUPER prepared PF resource rows (ada-4070-survey)";
-	else
-		return 0;
-	if (bar == 0)
-		index = 0;
-	else if (bar == 1)
-		index = 1;
-	else if (bar == 3)
-		index = 2;
-	else
-		return 0;
-	if (out) {
-		out->bar = bar;
-		out->bytes = sizes[index];
-		out->prefetchable = bar != 0;
-		out->source = source;
-	}
-	return 1;
+/*
+ * Does a card of the generation decode the 8-bit ARI function number, so that its VFs may land beyond function 7? Blackwell:
+ * yes, with ARI forwarding on the port above it (measured: 8 VFs on functions 2-9, three guests with CUDA).
+ * Ampere and Ada: no, they decode function bits 2:0 only.
+ */
+static inline int gs_generation_ari_decoding(unsigned int generation)
+{
+	return generation == GS_BLACKWELL;
+}
+
+/* The most VFs one card of the generation may present: 4 without ARI decoding, GS_VFS_MAX with it (derived per card below it). */
+static inline unsigned int gs_generation_vf_ceiling(unsigned int generation)
+{
+	return gs_generation_ari_decoding(generation) ? GS_VFS_MAX : GS_VFS_CEILING_HIDDEN;
+}
+
+/*
+ * Does the host display of a card of the generation need the display-idx39 row: 1 on Ada and Ampere, 0 on Blackwell. On a vGPU
+ * host NVIDIA's driver sets one display-engine register bit that a host without vGPU clears; with it set, an Ada card's display
+ * core never fetches (measured, boot 6), and Ampere has the form 0.4.x shipped. A Blackwell card drives the host desktop with
+ * the bit set (measured), so it keeps NVIDIA's behaviour.
+ */
+static inline int gs_generation_display_idx39(unsigned int generation)
+{
+	return generation == GS_AMPERE || generation == GS_ADA;
 }
 
 struct gs_device {
@@ -189,21 +201,38 @@ struct gs_device {
 #define GS_ADA_LAPTOP_ENTRY(dev, dname, pname, tvfs) GS_ADA_ROW(dev, dname, pname, tvfs, 1)
 
 /*
+ * Blackwell (GB20x): the SR-IOV, ARI and MSI-X capabilities are in the standard chain, so the row carries no
+ * hidden-capability offsets (0) and no hardware TotalVFs (0: read it from the card, sriov_totalvfs). The rows are
+ * the GeForce and RTX PRO device IDs that NVIDIA does not list for vGPU. The four boards that carry their own vGPU
+ * identity (2BB3, 2BB5, 2BB9, 2C3A) are not rows. Laptop and embedded rows may show no SR-IOV capability; such a
+ * card is refused at selection. Every row is presented as the generation's target (gs_targets[]).
+ */
+#define GS_BLACKWELL_ROW(dev, dname, pname, lap) \
+	{ (dev), 0u, 0u, 0u, 0u, 0u, GS_BLACKWELL, (lap), (dname), (pname) }
+#define GS_BLACKWELL_ENTRY(dev, dname, pname) GS_BLACKWELL_ROW(dev, dname, pname, 0)
+#define GS_BLACKWELL_LAPTOP_ENTRY(dev, dname, pname) GS_BLACKWELL_ROW(dev, dname, pname, 1)
+
+/*
  * The vGPU target of each generation: a <pgpu> devId of the stock
- * vgpuConfig.xml of 580.159.01 whose subsystemId is 0x0 (matches any), so
- * the board's own subsystem is kept. GA102 cards share the RTX A6000's die
- * and AD102 cards the RTX 6000 Ada's; every other die is presented as the
- * same target. No profile is filtered against the card's real framebuffer:
- * the target's profiles, up to 48 GiB, are offered to cards with less memory.
+ * vgpuConfig.xml of 580.159.01. subsystem 0 keeps the board's own subsystem (Ampere and Ada: the xml entry's
+ * subsystemId is 0x0, which matches any); a non-zero subsystem is presented with the device ID. GA102 cards share the
+ * RTX A6000's die and AD102 cards the RTX 6000 Ada's; every other die is presented as the same target. The target's profiles
+ * go up to 48 GiB; nvidia-vgpud reads a copy of the table without the ones larger than the selected cards of the target
+ * (src/typetable.c).
+ *
+ * Blackwell is presented as the RTX PRO 6000 Blackwell Server Edition, 2bb5 / 204e, for the whole generation (run on a GB206
+ * with the CPU-RM host driver and type 1519, DC-3Q).
  */
 struct gs_target {
 	unsigned short device;
 	const char *name;
+	unsigned short subsystem;
 };
 
 static const struct gs_target gs_targets[] = {
-	[GS_AMPERE] = { 0x2230, "RTX A6000" },
-	[GS_ADA] = { 0x26b1, "RTX 6000 Ada" },
+	[GS_AMPERE] = { 0x2230, "RTX A6000", 0 },
+	[GS_ADA] = { 0x26b1, "RTX 6000 Ada", 0 },
+	[GS_BLACKWELL] = { 0x2bb5, "RTX PRO 6000 Blackwell Server Edition", 0x204e },
 };
 
 #define GS_GENERATION_COUNT (sizeof(gs_targets) / sizeof(gs_targets[0]))
@@ -216,7 +245,7 @@ static const struct gs_target gs_targets[] = {
  * offsets as the desktop rows of its generation, with TotalVFs 16 on Ampere
  * and 1 on Ada. They take the desktop path; the laptop flag only adds the
  * CLI's power guards, because a laptop GPU can be powered off (D3cold). No
- * laptop has been run in our lab. Laptop IDs without a dump are in their own
+ * laptop has been tested. Laptop IDs without a dump are in their own
  * block at the end of the table.
  */
 static const struct gs_device gs_devices[] = {
@@ -343,6 +372,49 @@ static const struct gs_device gs_devices[] = {
 	GS_ADA_LAPTOP_ENTRY(0x28ba, "AD107", "RTX 500 Ada Generation Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x28bb, "AD107", "RTX 500 Ada Generation Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x28e3, "AD107", "GeForce RTX 3050 A Laptop GPU", 1u),
+
+	/* GB202 */
+	GS_BLACKWELL_ENTRY(0x2b85, "GB202", "GeForce RTX 5090"),
+	GS_BLACKWELL_ENTRY(0x2b87, "GB202", "GeForce RTX 5090 D"),
+	GS_BLACKWELL_ENTRY(0x2b8c, "GB202", "GeForce RTX 5090 D v2"),
+	GS_BLACKWELL_ENTRY(0x2bb1, "GB202GL", "RTX PRO 6000 Blackwell Workstation Edition"),
+	GS_BLACKWELL_ENTRY(0x2bb4, "GB202GL", "RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+	/* GB203 */
+	GS_BLACKWELL_ENTRY(0x2c02, "GB203", "GeForce RTX 5080"),
+	GS_BLACKWELL_ENTRY(0x2c05, "GB203", "GeForce RTX 5070 Ti"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c18, "GB203M", "GeForce RTX 5090 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c19, "GB203M", "GeForce RTX 5080 Laptop GPU"),
+	GS_BLACKWELL_ENTRY(0x2c31, "GB203GL", "RTX PRO 4500 Blackwell"),
+	GS_BLACKWELL_ENTRY(0x2c33, "GB203GL", "RTX PRO 4000 Blackwell SFF Edition"),
+	GS_BLACKWELL_ENTRY(0x2c34, "GB203GL", "RTX PRO 4000 Blackwell"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c38, "GB203GLM", "RTX PRO 5000 Blackwell Generation Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c39, "GB203GLM", "RTX PRO 4000 Blackwell Generation Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c58, "GB203M", "GeForce RTX 5090 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c59, "GB203M", "GeForce RTX 5080 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c77, "GB203GLM", "RTX PRO 5000 Blackwell Embedded GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2c79, "GB203GLM", "RTX PRO 4000 Blackwell Embedded GPU"),
+	/* GB206 */
+	GS_BLACKWELL_ENTRY(0x2d04, "GB206", "GeForce RTX 5060 Ti"),
+	GS_BLACKWELL_ENTRY(0x2d05, "GB206", "GeForce RTX 5060"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d18, "GB206M", "GeForce RTX 5070 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d19, "GB206M", "GeForce RTX 5060 Laptop GPU"),
+	GS_BLACKWELL_ENTRY(0x2d30, "GB206GL", "RTX PRO 2000 Blackwell"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d39, "GB206GLM", "RTX PRO 2000 Blackwell Generation Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d58, "GB206M", "GeForce RTX 5070 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d59, "GB206M", "GeForce RTX 5060 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d79, "GB206GLM", "RTX PRO 2000 Blackwell Embedded GPU"),
+	/* GB207 */
+	GS_BLACKWELL_ENTRY(0x2d83, "GB207", "GeForce RTX 5050"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2d98, "GB207M", "GeForce RTX 5050 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2db8, "GB207GLM", "RTX PRO 1000 Blackwell Generation Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2db9, "GB207GLM", "RTX PRO 500 Blackwell Generation Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2dd8, "GB207M", "GeForce RTX 5050 Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2df9, "GB207GLM", "RTX PRO 500 Blackwell Embedded GPU"),
+	/* GB205 */
+	GS_BLACKWELL_ENTRY(0x2f04, "GB205", "GeForce RTX 5070"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2f18, "GB205M", "GeForce RTX 5070 Ti Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2f38, "GB205GLM", "RTX PRO 3000 Blackwell Generation Laptop GPU"),
+	GS_BLACKWELL_LAPTOP_ENTRY(0x2f58, "GB205M", "GeForce RTX 5070 Ti Laptop GPU"),
 };
 
 #define GS_DEVICE_COUNT (sizeof(gs_devices) / sizeof(gs_devices[0]))
@@ -365,6 +437,8 @@ static inline const char *gs_generation_name(unsigned int generation)
 		return "Ampere";
 	case GS_ADA:
 		return "Ada";
+	case GS_BLACKWELL:
+		return "Blackwell";
 	}
 	return "unknown";
 }
@@ -373,6 +447,17 @@ static inline const char *gs_generation_name(unsigned int generation)
 static inline const struct gs_target *gs_target_of(const struct gs_device *d)
 {
 	return &gs_targets[d->generation];
+}
+
+/*
+ * 1 when a card of this generation shows SR-IOV in its standard chain with a TotalVFs register below the count the package
+ * presents (Blackwell), so the livepatch raises the count the kernel shows through blackwell_bdfs/blackwell_vfs and NVIDIA's
+ * CPU-RM module takes the VFs the kernel enables. Ada and Ampere hide their capability, and the livepatch presents the
+ * table's count through bdfs.
+ */
+static inline int gs_generation_host_totalvfs_patch(unsigned int generation)
+{
+	return generation == GS_BLACKWELL;
 }
 
 /*
@@ -386,17 +471,18 @@ static inline int gs_ext_cap_hdr_is(unsigned int hdr, unsigned int id,
 }
 
 /*
- * The most VFs geforce-sriov may present for a card whose hardware TotalVFs
- * register reads @raw: @raw itself, except that a raw value of exactly 1 (the
- * count most Ada dumps report) counts as GS_DEFAULT_VFS on Ada. 0 stays 0: it
- * may mean no usable VF resources, and no dump shows it.
+ * The most VFs geforce-sriov may present for a card whose hardware TotalVFs register reads @raw: @raw itself, except
+ * that a raw value of exactly 1 (the count most Ada dumps report) counts as GS_DEFAULT_VFS on Ada, never more than the
+ * generation's ceiling (gs_generation_vf_ceiling()). The livepatch module presents the count.
+ * 0 stays 0: it may mean no usable VF resources, and no dump shows it.
  */
 static inline unsigned int gs_vf_ceiling(const struct gs_device *d,
 					 unsigned int raw)
 {
-	if (raw == 1 && d->generation == GS_ADA)
-		return GS_DEFAULT_VFS;
-	return raw;
+	unsigned int c = raw == 1 && d->generation == GS_ADA ? GS_DEFAULT_VFS : raw;
+	unsigned int g = gs_generation_vf_ceiling(d->generation);
+
+	return c < g ? c : g;
 }
 
 /*
@@ -413,31 +499,47 @@ static inline unsigned int gs_vf_limit(const struct gs_device *d,
 }
 
 /*
+ * The TotalVFs/InitialVFs value the kernel is shown for a PF whose SR-IOV capability is in the standard chain
+ * (Blackwell): the card's own value @raw, raised to @vfs when @raw is smaller. A raw 0 stays 0: it may mean no usable VF
+ * resources. Never lowers a value. The CLI passes a @vfs it derived from the card (gs_blackwell_raise()), never a
+ * constant.
+ */
+static inline unsigned int gs_vf_raise(unsigned int raw, unsigned int vfs)
+{
+	return raw && raw < vfs ? vfs : raw;
+}
+
+/*
  * Where SR-IOV puts the VFs of a PF at function 0 of a slot: VF i is routing
  * ID PF + offset + i * stride (PCIe Base Spec, SR-IOV First VF Offset and VF
- * Stride; Linux pci_iov_virtfn_devfn()). Every listed card is held to the
- * conservative rule that it decodes only function bits 2:0 (GS_SLOT_FNS):
- * every VF must land on functions 1-7 of the PF's own slot, on a function
- * no other device already uses.
+ * Stride; Linux pci_iov_virtfn_devfn()). A card without ARI decoding (Ampere,
+ * Ada) is held to the conservative rule that it decodes only function bits
+ * 2:0 (GS_SLOT_FNS): every VF must land on functions 1-7 of the PF's own slot,
+ * on a function no other device already uses. A Blackwell card behind a port
+ * that forwards ARI (gs_generation_ari_decoding()) decodes the 8-bit function
+ * number: its VFs may land on functions up to GS_ARI_FNS - 1 of the bus
+ * (measured: functions 8 and 9). The mask has bit n for function n.
  */
 enum gs_vf_geometry {
 	GS_GEOM_OK = 0,
 	GS_GEOM_OFFSET_ZERO,	/* VF0 would be the PF itself */
 	GS_GEOM_STRIDE_ZERO,	/* several VFs on one function */
-	GS_GEOM_BEYOND_SLOT,	/* a VF beyond function 7 of the PF's slot */
+	GS_GEOM_BEYOND_SLOT,	/* a VF beyond the last function the card decodes (7, or GS_ARI_FNS - 1 with ARI) */
 	GS_GEOM_COLLISION,	/* a VF on a function that is already in use */
 	GS_GEOM_NUMVFS_MISMATCH,	/* NumVFs reads back another value */
 };
 
 /*
  * Check @numvfs VFs at first VF offset @offset and stride @stride (register
- * values, 16 bits) against @occupied, the mask of functions of the slot that
- * are already in use (bit n = function n). @numvfs 0 places no VF and is OK.
- * Never overflows, and loops at most GS_SLOT_FNS - 1 times.
+ * values, 16 bits) against @occupied, the mask of functions of the bus that
+ * are already in use (bit n = function n), when the card decodes @fns functions
+ * (GS_SLOT_FNS, or GS_ARI_FNS with ARI). @numvfs 0 places no VF and is OK.
+ * Never overflows, and loops at most @fns - 1 times.
  */
 static inline enum gs_vf_geometry
-gs_vf_geometry_check(unsigned int numvfs, unsigned int offset,
-		     unsigned int stride, unsigned int occupied)
+gs_vf_geometry_check_fns(unsigned int numvfs, unsigned int offset,
+			 unsigned int stride, unsigned int occupied,
+			 unsigned int fns)
 {
 	unsigned int i, fn;
 
@@ -447,15 +549,23 @@ gs_vf_geometry_check(unsigned int numvfs, unsigned int offset,
 		return GS_GEOM_OFFSET_ZERO;
 	if (numvfs > 1 && !stride)
 		return GS_GEOM_STRIDE_ZERO;
-	if (offset > GS_SLOT_FNS - 1 ||
+	if (offset > fns - 1 ||
 	    (numvfs > 1 &&
-	     stride > (GS_SLOT_FNS - 1 - offset) / (numvfs - 1)))
+	     stride > (fns - 1 - offset) / (numvfs - 1)))
 		return GS_GEOM_BEYOND_SLOT;
-	/* Now offset + stride * (numvfs - 1) <= 7, so numvfs <= 7. */
+	/* Now offset + stride * (numvfs - 1) < fns, so the loop runs at most fns - 1 times. */
 	for (i = 0, fn = offset; i < numvfs; i++, fn += stride)
 		if (occupied & (1u << fn))
 			return GS_GEOM_COLLISION;
 	return GS_GEOM_OK;
+}
+
+/* The rule of every card without ARI decoding: functions 1-7 of the PF's slot. */
+static inline enum gs_vf_geometry
+gs_vf_geometry_check(unsigned int numvfs, unsigned int offset,
+		     unsigned int stride, unsigned int occupied)
+{
+	return gs_vf_geometry_check_fns(numvfs, offset, stride, occupied, GS_SLOT_FNS);
 }
 
 /*
@@ -488,7 +598,7 @@ static inline const char *gs_vf_geometry_text(enum gs_vf_geometry g)
 	case GS_GEOM_STRIDE_ZERO:
 		return "VF stride 0 puts every VF on one function";
 	case GS_GEOM_BEYOND_SLOT:
-		return "a VF would land beyond function 7 of the PF's slot (such a function may answer as the PF or its audio function)";
+		return "a VF would land beyond the last function the card decodes (function 7 of the PF's slot without ARI; a function past it may answer as the PF or its audio function)";
 	case GS_GEOM_COLLISION:
 		return "a VF would land on a function another device already uses";
 	case GS_GEOM_NUMVFS_MISMATCH:
@@ -642,6 +752,72 @@ static inline int gs_parse_pf_bdf_list(const char *s, struct gs_bdf *out,
 		if (*s++ != ',')
 			return -1;
 	}
+}
+
+/*
+ * The livepatch module's pf_vfs parameter: "address=N,address=N", the address of a PF listed in bdfs or blackwell_bdfs (as
+ * gs_parse_pf_bdf_list() reads them), once, N with no sign or leading zero: 1 to GS_VFS_CEILING_HIDDEN for a PF of bdfs (no ARI
+ * decoding), 1 to GS_VFS_MAX for a PF of blackwell_bdfs (whose count the CLI derives per card). It gives that PF its own VF
+ * count. A PF it does not name gets @vfs (PFs of bdfs) or @bw_default (PFs of blackwell_bdfs). One parser for the module and for
+ * the tests, so what the CLI writes is what the module reads.
+ */
+enum gs_pf_vfs_result { GS_PF_VFS_OK = 0, GS_PF_VFS_SYNTAX, GS_PF_VFS_NOT_LISTED, GS_PF_VFS_TWICE };
+
+static inline int gs_pf_vfs_same(const struct gs_bdf *a, const struct gs_bdf *b)
+{
+	return a->domain == b->domain && a->bus == b->bus && a->devfn == b->devfn;
+}
+
+static inline enum gs_pf_vfs_result
+gs_parse_pf_vfs(const char *s, const struct gs_bdf *sel, unsigned int nsel, const struct gs_bdf *bw, unsigned int nbw,
+		unsigned int *sel_vfs, unsigned int *bw_vfs, unsigned int vfs, unsigned int bw_default)
+{
+	unsigned int i;
+
+	for (i = 0; i < nsel; i++)
+		sel_vfs[i] = 0;
+	for (i = 0; i < nbw; i++)
+		bw_vfs[i] = 0;
+	while (*s) {
+		unsigned int v = 0, digits = 0, *slot = (unsigned int *)0;
+		struct gs_bdf b;
+
+		if (!gs_parse_pf_bdf_at(&s, &b) || *s++ != '=')
+			return GS_PF_VFS_SYNTAX;
+		if (*s == '0')
+			return GS_PF_VFS_SYNTAX;
+		for (; *s >= '0' && *s <= '9' && digits < 3; s++, digits++)
+			v = v * 10 + (unsigned int)(*s - '0');
+		if (!digits || v < 1 || v > GS_VFS_MAX)
+			return GS_PF_VFS_SYNTAX;
+		for (i = 0; i < nsel; i++)
+			if (gs_pf_vfs_same(&sel[i], &b))
+				slot = &sel_vfs[i];
+		if (slot && v > GS_VFS_CEILING_HIDDEN)
+			return GS_PF_VFS_SYNTAX;
+		for (i = 0; i < nbw; i++)
+			if (gs_pf_vfs_same(&bw[i], &b))
+				slot = &bw_vfs[i];
+		if (!slot)
+			return GS_PF_VFS_NOT_LISTED;
+		if (*slot)
+			return GS_PF_VFS_TWICE;
+		*slot = v;
+		if (*s == ',') {
+			s++;
+			if (!*s)
+				return GS_PF_VFS_SYNTAX;
+		} else if (*s) {
+			return GS_PF_VFS_SYNTAX;
+		}
+	}
+	for (i = 0; i < nsel; i++)
+		if (!sel_vfs[i])
+			sel_vfs[i] = vfs;
+	for (i = 0; i < nbw; i++)
+		if (!bw_vfs[i])
+			bw_vfs[i] = bw_default;
+	return GS_PF_VFS_OK;
 }
 
 #endif /* GS_DEVICES_H */

@@ -32,9 +32,9 @@ case $kernel in ''|.*|*/*) exit 0 ;; esac
 
 # `--retry` is run by apt after dpkg (/etc/apt/apt.conf.d/99geforce-sriov): the headers of a kernel can be installed after its
 # image, and not every distribution runs header_postinst.d for them. Every installed kernel (it has an image in /boot) that has
-# its headers and no build of ours gets the build (also a kernel whose build still carries the guest framebuffer cap of an earlier
-# build). A kernel reported as missing headers or as missing NVIDIA's own module is tried again; a build that failed for another
-# reason is not: `status` names it and the command that fixes it. When there is nothing to build this returns at once, and it
+# its headers and no build of ours gets the build. A kernel reported as missing headers or as missing NVIDIA's own module is
+# tried again; a build that failed for another reason is not: `status` names it and the command that fixes it. When there is
+# nothing to build this returns at once, and it
 # never fails apt.
 if [ "$kernel" = --retry ]; then
     [ -x "$cli" ] && [ -f "$state/driver-build" ] || exit 0
@@ -48,15 +48,14 @@ if [ "$kernel" = --retry ]; then
         [ -e "/boot/vmlinuz-$k" ] || [ -e "/lib/modules/$k/vmlinuz" ] || continue
         # The published record names the kernel of the latest build (any kernel, not the running one): that is its build record, and
         # every other kernel's is $state/driver-builds/KERNEL. A kernel that has its build is left alone while NVIDIA's module for it
-        # is still installed for that kernel (a headers reinstall or a removed module needs the build again), unless that build still
-        # carries the guest framebuffer cap of an earlier build.
+        # is still installed for that kernel (a headers reinstall or a removed module needs the build again).
         own=
         if [ "$k" = "$current" ]; then
             own=$state/driver-build
         elif [ -e "$state/driver-builds/$k" ]; then
             own=$state/driver-builds/$k
         fi
-        if [ -n "$own" ] && ! grep -q '^guest_fb=1$' "$own" 2>/dev/null && stock_module "$k"; then
+        if [ -n "$own" ] && stock_module "$k"; then
             continue
         fi
         if [ -f "$failed/$k" ] && ! grep -q -e '^the headers of kernel ' -e "^NVIDIA's own module for kernel " "$failed/$k" 2>/dev/null; then
@@ -75,7 +74,7 @@ if [ "$kernel" = --retry ]; then
 fi
 log=$logs/$kernel.log
 [ -x "$cli" ] || exit 0
-# No driver step has run here (install --driver=skip): there is nothing to build again.
+# No driver step has run here (setup --skip-driver): there is nothing to build again.
 [ -f "$state/driver-build" ] || exit 0
 
 say() {
@@ -135,7 +134,8 @@ logger -t geforce-sriov-kernel-hook -f "$log" >/dev/null 2>&1 || true
 if [ "$rc" -eq 0 ]; then
     rm -f "$failed/$kernel" 2>/dev/null
     if [ "$kernel" = "$(uname -r 2>/dev/null)" ]; then
-        say "NVIDIA's module for kernel $kernel is built; the first boot into it needs a power cycle (details: $log)"
+        # The running kernel: DKMS's stock module is what is loaded. The first boot into the new kernel loads the built one: a reboot (warm reboots are measured to bring the GPUs up)
+        say "NVIDIA's module for kernel $kernel is built; the first boot into it loads it, so reboot the machine (details: $log)"
     else
         say "NVIDIA's module for kernel $kernel is built; it is used when the machine boots that kernel (details: $log)"
     fi

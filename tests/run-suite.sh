@@ -7,7 +7,7 @@
 # OUTDIR/NAME.log, the exit status to OUTDIR/NAME.rc, a one-line summary (the last line the suite
 # printed and its run time) to OUTDIR/NAME.summary. The log is printed in one piece when the suite
 # ends, so that `make -jN` does not interleave suites. Only the processes this script starts are
-# ever signalled; nothing is killed by name.
+# ever signaled; nothing is killed by name.
 set -u
 out=$1 name=$2
 shift 2

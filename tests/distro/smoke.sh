@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Smoke tests of the kernel-install plugin (Fedora) and the pacman hook (Arch) in Docker containers.
+# Smoke tests in Docker containers: the kernel-install plugin (Fedora) and the pacman hook (Arch).
 #   tests/distro/smoke.sh arch|fedora|all [LOGDIR]
 # They need Docker and, for the container's own packages (systemd-udev on Fedora), network. They are not part of `make check`.
 # Logs go to LOGDIR (default: tests/distro/logs).
@@ -13,7 +13,7 @@ mkdir -p "$logdir"
 status=0
 run() { # $1 name, $2 image
 	printf '== %s (%s)\n' "$1" "$2"
-	if docker run --rm -v "$root:/src:ro" "$2" sh "/src/tests/distro/$1-inner.sh" >"$logdir/$1.log" 2>&1; then
+	if docker run --rm --tmpfs /tmp:rw,exec,size=4g -v "$root:/src:ro" "$2" sh "/src/tests/distro/$1-inner.sh" >"$logdir/$1.log" 2>&1; then
 		tail -n 1 "$logdir/$1.log"
 	else
 		grep -E '^FAIL|distro smoke' "$logdir/$1.log" || tail -n 20 "$logdir/$1.log"

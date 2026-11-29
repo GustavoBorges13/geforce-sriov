@@ -28,7 +28,7 @@ state=$tmp/state
 stubs=$tmp/stubs
 mkdir -p "$bin" "$state" "$stubs"
 # The headers directory and the wait between tries are the fixture's own, so that nothing outside the tree is read and no test sleeps.
-sed -e "s|@BINDIR@|$bin|g" -e "s|@STATE@|$state|g" -e "s|@VERSION@|0.4.4|g" \
+sed -e "s|@BINDIR@|$bin|g" -e "s|@STATE@|$state|g" -e "s|@VERSION@|0.5.0|g" \
 	-e "s|/boot/vmlinuz-|$tmp/boot/vmlinuz-|g" -e "s|/lib/modules/|$tmp/modules/|g" -e "s|sleep 10|sleep 0|" "$template" >"$tmp/hook"
 for k in 7.0.99-1-pve 7.0.99-2-pve; do
 	mkdir -p "$tmp/modules/$k/build"
@@ -85,11 +85,11 @@ chmod 755 "$stubs/uname"
 
 run() {
 	rc=0
-	env -i PATH="$stubs:/usr/sbin:/usr/bin:/sbin:/bin" sh "$tmp/hook" "$@" >"$tmp/out" 2>&1 </dev/null || rc=$?
+	/usr/bin/env -i PATH="$stubs:/usr/sbin:/usr/bin:/sbin:/bin" sh "$tmp/hook" "$@" >"$tmp/out" 2>&1 </dev/null || rc=$?
 	out=$(cat "$tmp/out")
 }
 
-# No driver step has run here (install --driver=skip): nothing to build, nothing reported.
+# No driver step has run here (setup --skip-driver): nothing to build, nothing reported.
 echo 0 >"$tmp/mode"
 run 7.0.99-1-pve
 check "no build record: the hook succeeds" test "$rc" -eq 0
@@ -127,7 +127,8 @@ check "second run: the record exists" test -f "$state/driver-builds/7.0.99-1-pve
 # One apt run can configure two kernels: each keeps its own log.
 run 7.0.99-2-pve
 check "two kernels: both logs are kept" test -f "$state/kernel-hook-logs/7.0.99-1-pve.log" -a -f "$state/kernel-hook-logs/7.0.99-2-pve.log"
-check "the running kernel: the first boot into it needs a power cycle" contains "$out" "the first boot into it needs a power cycle"
+check "the running kernel: the first boot into it loads it" contains "$out" "the first boot into it loads it, so reboot the machine"
+rm -f "$tmp/calls"
 
 # The headers are not there: nothing is built, and the report says what to install.
 rm -f "$tmp/calls" "$state/kernel-hook-failed/7.0.99-3-pve"
@@ -205,7 +206,7 @@ check "retry, that failure is not tried at every apt run" test ! -e "$tmp/calls"
 mv "$state/driver-build" "$state/driver-build.away"
 newkernel 7.0.99-10-pve 1 1
 run --retry
-check "retry, no build record (install --driver=skip, or uninstalled): nothing is built" test "$rc" -eq 0 -a ! -e "$tmp/calls"
+check "retry, no build record (setup --skip-driver, or uninstalled): nothing is built" test "$rc" -eq 0 -a ! -e "$tmp/calls"
 mv "$state/driver-build.away" "$state/driver-build"
 : >"$state/driver-builds/7.0.99-10-pve"
 
@@ -287,20 +288,7 @@ sleep 1
 touch -d '2001-01-01 00:00:00' "$tmp/modules/7.0.99-16-pve/build/Makefile"
 run --retry
 check "published record names that kernel, its NVIDIA module is gone: DKMS is asked and the build is made again" test "$(cat "$tmp/dkmscalls")" = "dkms autoinstall -k 7.0.99-16-pve" -a "$(cat "$tmp/calls")" = "rebuild --kernel 7.0.99-16-pve"
-printf 'kernel=7.0.99-2-pve\nguest_fb=1\n' >"$state/driver-build"
-rm -f "$tmp/calls" "$state/kernel-hook-failed/7.0.99-2-pve"
-run --retry
-check "published record of the running kernel, built with the cap: the build is made again" test "$(cat "$tmp/calls")" = "rebuild --kernel 7.0.99-2-pve"
 echo "kernel=7.0.14-16-pve" >"$state/driver-build"
-
-# A kernel built by an earlier build of this version that carried the guest framebuffer cap is built again, once.
-printf 'kernel=7.0.99-4-pve\nguest_fb=1\n' >"$state/driver-builds/7.0.99-4-pve"
-rm -f "$tmp/calls"
-run --retry
-check "retry, a record with guest_fb=1: the build is made again" test "$(cat "$tmp/calls")" = "rebuild --kernel 7.0.99-4-pve"
-rm -f "$tmp/calls"
-run --retry
-check "retry, the new record has no cap: nothing more is built" test ! -e "$tmp/calls"
 
 # The image of an Arch or Fedora kernel is in its own directory under /lib/modules, not in /boot/vmlinuz-RELEASE.
 newkernel 7.0.99-13-pve 1 0
@@ -314,7 +302,7 @@ check "retry, the image is in the kernel's own directory: the build is made" tes
 plugin=$tmp/90-geforce-sriov.install
 hookbin=$tmp/pluginbin
 mkdir -p "$hookbin"
-sed -e "s|@BINDIR@|$hookbin|g" -e "s|@VERSION@|0.4.4|g" "$here/../../scripts/geforce-sriov-kernel-install.install" >"$plugin"
+sed -e "s|@BINDIR@|$hookbin|g" -e "s|@VERSION@|0.5.0|g" "$here/../../scripts/geforce-sriov-kernel-install.install" >"$plugin"
 chmod 755 "$plugin"
 check "plugin: every placeholder is replaced" test -z "$(grep '@[A-Z]' "$plugin" || true)"
 check "plugin: valid shell" sh -n "$plugin"

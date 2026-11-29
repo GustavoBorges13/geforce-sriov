@@ -3,8 +3,14 @@
 /driver/geforce-sriov-patch
 /src/gs_versions.inc
 /src/gs_versions.inc.tmp
+/src/gs_guest_tree.inc
+/src/gs_guest_tree.inc.tmp
+/scripts/gs-driver-limits.sh
+/scripts/gs-driver-limits.sh.tmp
 /hook/libgeforce_sriov.so
 /hook/build/
+/geforce-sriov-guest-tools-*.iso*
+/dist/
 /tests/test_*
 !/tests/test_*.c
 !/tests/test_*.h
@@ -23,12 +29,26 @@ modules.order
 Module.symvers
 .cache.mk
 
-# Staging and NVIDIA artifacts that must never be committed
+# Staging and NVIDIA artifacts that must never be committed (tests/docs/test-no-nvidia-files.sh checks git and the release tarball)
 /stage/
 *.run
+*_grid_win*.exe
+*.deb
+*.rpm
+NVIDIA-GRID-*.zip
+NVIDIA-GRID-*/
 nv-kernel.o_binary
 vgpuConfig.xml
 
 # make check logs and the summary of make check-report
 /check-out/
 /check-report.txt
+
+# make trace-v044: this tree's trace and the normalized copies
+/trace-v044/
+
+# Python bytecode
+__pycache__/
+
+# Lab settings of the hardware scripts (tests/hw/lab.env.example is the template)
+/tests/hw/lab.env

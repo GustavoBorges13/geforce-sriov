@@ -113,6 +113,44 @@ static const struct row {
 	{ 0x28ba, GS_ADA, "AD107", 1, 1 },
 	{ 0x28bb, GS_ADA, "AD107", 1, 1 },
 	{ 0x28e3, GS_ADA, "AD107", 1, 1 },
+	/* Blackwell: TotalVFs is read from the card, so the table holds 0. */
+	{ 0x2b85, GS_BLACKWELL, "GB202", 0, 0 },
+	{ 0x2b87, GS_BLACKWELL, "GB202", 0, 0 },
+	{ 0x2b8c, GS_BLACKWELL, "GB202", 0, 0 },
+	{ 0x2bb1, GS_BLACKWELL, "GB202GL", 0, 0 },
+	{ 0x2bb4, GS_BLACKWELL, "GB202GL", 0, 0 },
+	{ 0x2c02, GS_BLACKWELL, "GB203", 0, 0 },
+	{ 0x2c05, GS_BLACKWELL, "GB203", 0, 0 },
+	{ 0x2c18, GS_BLACKWELL, "GB203M", 0, 1 },
+	{ 0x2c19, GS_BLACKWELL, "GB203M", 0, 1 },
+	{ 0x2c31, GS_BLACKWELL, "GB203GL", 0, 0 },
+	{ 0x2c33, GS_BLACKWELL, "GB203GL", 0, 0 },
+	{ 0x2c34, GS_BLACKWELL, "GB203GL", 0, 0 },
+	{ 0x2c38, GS_BLACKWELL, "GB203GLM", 0, 1 },
+	{ 0x2c39, GS_BLACKWELL, "GB203GLM", 0, 1 },
+	{ 0x2c58, GS_BLACKWELL, "GB203M", 0, 1 },
+	{ 0x2c59, GS_BLACKWELL, "GB203M", 0, 1 },
+	{ 0x2c77, GS_BLACKWELL, "GB203GLM", 0, 1 },
+	{ 0x2c79, GS_BLACKWELL, "GB203GLM", 0, 1 },
+	{ 0x2d04, GS_BLACKWELL, "GB206", 0, 0 },
+	{ 0x2d05, GS_BLACKWELL, "GB206", 0, 0 },
+	{ 0x2d18, GS_BLACKWELL, "GB206M", 0, 1 },
+	{ 0x2d19, GS_BLACKWELL, "GB206M", 0, 1 },
+	{ 0x2d30, GS_BLACKWELL, "GB206GL", 0, 0 },
+	{ 0x2d39, GS_BLACKWELL, "GB206GLM", 0, 1 },
+	{ 0x2d58, GS_BLACKWELL, "GB206M", 0, 1 },
+	{ 0x2d59, GS_BLACKWELL, "GB206M", 0, 1 },
+	{ 0x2d79, GS_BLACKWELL, "GB206GLM", 0, 1 },
+	{ 0x2d83, GS_BLACKWELL, "GB207", 0, 0 },
+	{ 0x2d98, GS_BLACKWELL, "GB207M", 0, 1 },
+	{ 0x2db8, GS_BLACKWELL, "GB207GLM", 0, 1 },
+	{ 0x2db9, GS_BLACKWELL, "GB207GLM", 0, 1 },
+	{ 0x2dd8, GS_BLACKWELL, "GB207M", 0, 1 },
+	{ 0x2df9, GS_BLACKWELL, "GB207GLM", 0, 1 },
+	{ 0x2f04, GS_BLACKWELL, "GB205", 0, 0 },
+	{ 0x2f18, GS_BLACKWELL, "GB205M", 0, 1 },
+	{ 0x2f38, GS_BLACKWELL, "GB205GLM", 0, 1 },
+	{ 0x2f58, GS_BLACKWELL, "GB205M", 0, 1 },
 };
 #define NROWS (sizeof(rows) / sizeof(rows[0]))
 
@@ -148,7 +186,7 @@ static void test_constants(void)
 {
 	CHECK(GS_DEFAULT_VFS == 4);
 	CHECK(GS_VFS_MAX == 16);
-	CHECK(strcmp(GS_VERSION, "0.4.4") == 0);
+	CHECK(strcmp(GS_VERSION, "0.5.0") == 0);
 	CHECK(GS_MAX_PFS == 32);
 	CHECK(GS_VENDOR_NVIDIA == 0x10de);
 	CHECK(GS_MSIX_HIDE_BIT == 29);
@@ -160,9 +198,10 @@ static void test_constants(void)
 	/* GS_MAX_PFS addresses, GS_MAX_PFS - 1 commas, one NUL. */
 	CHECK(GS_BDF_LIST_STR_SIZE ==
 	      GS_MAX_PFS * (GS_BDF_STR_SIZE - 1) + (GS_MAX_PFS - 1) + 1);
-	CHECK(GS_GENERATION_COUNT == 2);
+	CHECK(GS_GENERATION_COUNT == 3);
 	CHECK(strcmp(gs_generation_name(GS_AMPERE), "Ampere") == 0);
 	CHECK(strcmp(gs_generation_name(GS_ADA), "Ada") == 0);
+	CHECK(strcmp(gs_generation_name(GS_BLACKWELL), "Blackwell") == 0);
 	CHECK(strcmp(gs_generation_name(7), "unknown") == 0);
 }
 
@@ -175,6 +214,11 @@ static void test_targets(void)
 	CHECK(strcmp(gs_targets[GS_AMPERE].name, "RTX A6000") == 0);
 	CHECK(gs_targets[GS_ADA].device == 0x26b1);
 	CHECK(strcmp(gs_targets[GS_ADA].name, "RTX 6000 Ada") == 0);
+	CHECK(gs_targets[GS_BLACKWELL].device == 0x2bb5);
+	CHECK(strcmp(gs_targets[GS_BLACKWELL].name, "RTX PRO 6000 Blackwell Server Edition") == 0);
+	/* Ampere and Ada keep the board's own subsystem (0); Blackwell presents 204e. */
+	CHECK(gs_targets[GS_AMPERE].subsystem == 0 && gs_targets[GS_ADA].subsystem == 0);
+	CHECK(gs_targets[GS_BLACKWELL].subsystem == 0x204e);
 	/* A target ID is never itself a table key. */
 	for (i = 0; i < GS_GENERATION_COUNT; i++)
 		CHECK(gs_device_lookup(gs_targets[i].device) == NULL);
@@ -182,13 +226,37 @@ static void test_targets(void)
 		CHECK_DEV(&gs_devices[i], gs_target_of(&gs_devices[i]) == &gs_targets[gs_devices[i].generation]);
 }
 
+/* The per-generation traits, for every generation and for a value that is no generation. Hidden capabilities: Ampere and Ada. */
+static void test_generation_traits(void)
+{
+	static const struct trait {
+		unsigned int gen;
+		int hidden;
+	} t[] = {
+		{ GS_AMPERE, 1 },
+		{ GS_ADA, 1 },
+		{ GS_BLACKWELL, 0 },
+		{ 7, 0 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+		CHECK(gs_generation_hidden_caps(t[i].gen) == t[i].hidden);
+	/* The traits follow the generation of every row, never the ID. */
+	for (i = 0; i < NROWS; i++) {
+		const struct gs_device *d = gs_device_lookup(rows[i].id);
+
+		CHECK(d && gs_generation_hidden_caps(d->generation) == (rows[i].gen != GS_BLACKWELL ? 1 : 0));
+	}
+}
+
 static void test_table_entries(void)
 {
-	unsigned int i, j, ampere = 0, ada = 0;
+	unsigned int i, j, ampere = 0, ada = 0, blackwell = 0;
 
 	/* The independent list and the table hold the same rows: same count, each list row found. */
 	CHECK(GS_DEVICE_COUNT == NROWS);
-	CHECK(GS_DEVICE_COUNT == 97);
+	CHECK(GS_DEVICE_COUNT == 134);
 	for (i = 0; i < NROWS; i++) {
 		const struct gs_device *d = gs_device_lookup(rows[i].id);
 
@@ -209,10 +277,13 @@ static void test_table_entries(void)
 		CHECK_DEV(d, d->die && d->die[0]);
 		CHECK_DEV(d, d->name && (strncmp(d->name, "GeForce RTX ", 12) == 0 || strncmp(d->name, "GeForce MX", 10) == 0 ||
 					 strncmp(d->name, "RTX ", 4) == 0));
-		/* The configurable range covers every card's hardware default. */
-		CHECK_DEV(d, d->totalvfs >= 1 && d->totalvfs <= GS_VFS_MAX);
-		/* The kernel module has no path for a row without these positions. */
-		CHECK_DEV(d, d->sriov_pos && d->ari_pos && d->msix_pos && d->msix_hide_pos);
+		/* The configurable range covers every card's hardware default; Blackwell rows read it from the card (0). */
+		CHECK_DEV(d, d->generation == GS_BLACKWELL ? d->totalvfs == 0 : d->totalvfs >= 1 && d->totalvfs <= GS_VFS_MAX);
+		/* The kernel module has no path for a row without these positions; Blackwell shows the capabilities and has none. */
+		if (d->generation == GS_BLACKWELL)
+			CHECK_DEV(d, !d->sriov_pos && !d->ari_pos && !d->msix_pos && !d->msix_hide_pos);
+		else
+			CHECK_DEV(d, d->sriov_pos && d->ari_pos && d->msix_pos && d->msix_hide_pos);
 
 		switch (d->generation) {
 		case GS_AMPERE:
@@ -230,11 +301,15 @@ static void test_table_entries(void)
 			/* Same hide register as Ampere: the module clears 0x41C bit 29. */
 			CHECK_DEV(d, d->msix_pos == 0xc8 && d->msix_hide_pos == 0x41c);
 			break;
+		case GS_BLACKWELL:
+			blackwell++;
+			CHECK_DEV(d, d->die[0] == 'G' && d->die[1] == 'B' && d->die[2] == '2');
+			break;
 		default:
 			CHECK_DEV(d, !"generation out of range");
 		}
 	}
-	CHECK(ampere == 59 && ada == 38);
+	CHECK(ampere == 59 && ada == 38 && blackwell == 37);
 }
 
 static void test_lookup(void)
@@ -247,11 +322,11 @@ static void test_lookup(void)
 		0x2c3a, 0x2330,
 		/* next to the workstation rows */
 		0x27b0, 0x27b3, 0x28b1, 0x24b1, 0x2570, 0x2572,
-		/* Blackwell GeForce */
-		0x2b85, 0x2c02, 0x2c05, 0x2d04, 0x2d05, 0x2f04,
+		/* Blackwell boards that carry their own vGPU identity or are not listed for the package */
+		0x2bb3, 0x2bb9, 0x2c09,
 		/* laptop IDs without a reviewed dump, and other IDs without reviewed evidence */
-		0x2c18, 0x2d19,
-		0x2f18, 0x2d98, 0x2b87, 0x2808, 0x2414, 0x24c9,
+		0x2808, 0x2414, 0x24c9, 0x2901, 0x2941, 0x2e12, 0x3182,
+		0x2f19, 0x2d97,
 		/* audio functions and nonsense */
 		0x228b, 0x0000, 0xffff, 0x10de,
 	};
@@ -300,7 +375,7 @@ static void test_lookup(void)
 
 		for (i = 0; i < GS_DEVICE_COUNT; i++)
 			flagged += gs_devices[i].laptop;
-		CHECK(flagged == 60);
+		CHECK(flagged == 82);
 	}
 
 	for (i = 0; i < sizeof(absent) / sizeof(absent[0]); i++) {
@@ -325,6 +400,9 @@ static void test_vf_limit(void)
 	if (!amp || !ada)
 		return;
 
+	/* The default is 4; the ceiling is 4 without ARI decoding (Ampere, Ada) and GS_VFS_MAX on Blackwell, whose count is derived per card. */
+	for (i = 0; i < GS_GENERATION_COUNT; i++)
+		CHECK(gs_generation_vf_ceiling(i) == (gs_generation_ari_decoding(i) ? GS_VFS_MAX : 4u));
 	/* The 10de:2206 row: hardware 16, default count 4. */
 	CHECK(amp->totalvfs == 16);
 	CHECK(gs_vf_limit(amp, amp->totalvfs, GS_DEFAULT_VFS) == 4);
@@ -336,12 +414,12 @@ static void test_vf_limit(void)
 	CHECK(gs_vf_limit(amp, 1, GS_DEFAULT_VFS) == 1);
 	CHECK(gs_vf_limit(amp, 0, GS_DEFAULT_VFS) == 0);
 
-	/* A configured count is presented, never above the hardware value. */
+	/* A configured count is presented, never above the hardware value nor the generation's ceiling of 4. */
 	CHECK(gs_vf_limit(amp, 16, 2) == 2);
 	CHECK(gs_vf_limit(amp, 16, 1) == 1);
-	CHECK(gs_vf_limit(amp, 16, 8) == 8);
-	CHECK(gs_vf_limit(amp, 16, 16) == 16);
-	CHECK(gs_vf_limit(amp, 8, 16) == 8);
+	CHECK(gs_vf_limit(amp, 16, 8) == 4);
+	CHECK(gs_vf_limit(amp, 16, 16) == 4);
+	CHECK(gs_vf_limit(amp, 3, 16) == 3);
 	CHECK(gs_vf_limit(amp, 0, 16) == 0);
 
 	/* Ada: exactly 1 counts as 4; 0 stays 0; other values are only capped by the count. */
@@ -353,7 +431,7 @@ static void test_vf_limit(void)
 	/* The raise follows a lower count but never exceeds 4. */
 	CHECK(gs_vf_limit(ada, 1, 2) == 2);
 	CHECK(gs_vf_limit(ada, 1, 16) == 4);
-	CHECK(gs_vf_limit(ada, 16, 16) == 16);
+	CHECK(gs_vf_limit(ada, 16, 16) == 4);
 
 	/*
 	 * No entry, raw value or count ever gives more than the count, nor more
@@ -376,10 +454,10 @@ static void test_vf_limit(void)
 }
 
 /*
- * The module's load-time check with each configurable count on the GA102
- * layout (hardware TotalVFs 16, first VF offset 4, stride 1, PF and audio at
- * functions 0-1): counts 1-4 pass; every count above 4 is refused at load,
- * and again when the kernel would set up that many VFs.
+ * The module's load-time check with each configurable count on the GA102 layout (hardware TotalVFs 16, first VF offset 4,
+ * stride 1, PF and audio at functions 0-1): the count presented is held to the generation's ceiling of 4, which is the
+ * count that fits; every count above 4 asked of the layout itself is refused at load, and again when the kernel would set up
+ * that many VFs. That is why the ceiling is one table value.
  */
 static void test_vf_count_guard(void)
 {
@@ -391,15 +469,46 @@ static void test_vf_count_guard(void)
 		return;
 	for (vfs = 1; vfs <= GS_VFS_MAX; vfs++) {
 		limit = gs_vf_limit(amp, amp->totalvfs, vfs);
-		CHECK(limit == vfs);
-		if (vfs <= GS_DEFAULT_VFS) {
-			CHECK(gs_vf_geometry_check(limit, 4, 1, 0x03) == GS_GEOM_OK);
-			CHECK(gs_vf_setup_check(limit, limit, 4, 1, 0x03) == GS_GEOM_OK);
-		} else {
-			CHECK(gs_vf_geometry_check(limit, 4, 1, 0x03) == GS_GEOM_BEYOND_SLOT);
-			CHECK(gs_vf_setup_check(limit, limit, 4, 1, 0x03) == GS_GEOM_BEYOND_SLOT);
+		CHECK(limit == (vfs < GS_VFS_CEILING_HIDDEN ? vfs : GS_VFS_CEILING_HIDDEN));
+		CHECK(gs_vf_geometry_check(limit, 4, 1, 0x03) == GS_GEOM_OK);
+		CHECK(gs_vf_setup_check(limit, limit, 4, 1, 0x03) == GS_GEOM_OK);
+		if (vfs > GS_VFS_CEILING_HIDDEN) {
+			CHECK(gs_vf_geometry_check(vfs, 4, 1, 0x03) == GS_GEOM_BEYOND_SLOT);
+			CHECK(gs_vf_setup_check(vfs, vfs, 4, 1, 0x03) == GS_GEOM_BEYOND_SLOT);
 		}
 	}
+}
+
+/*
+ * The module's pf_vfs parameter, parsed by the header function the module uses: a PF named gets its own count, a PF not named
+ * gets the list's. Each case names the failure it detects: a count applied to the wrong PF, a PF that is not listed accepted,
+ * and a malformed text taken as a partial map.
+ */
+static void test_pf_vfs(void)
+{
+	struct gs_bdf sel[2], bw[1];
+	unsigned int s[2], b[1];
+
+	CHECK(gs_parse_pf_bdf_list("0000:03:00.0,0000:04:00.0", sel, 2) == 2 && gs_parse_pf_bdf_list("0000:05:00.0", bw, 1) == 1);
+	CHECK(gs_parse_pf_vfs("", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_OK && s[0] == 4 && s[1] == 4 && b[0] == 6);
+	CHECK(gs_parse_pf_vfs("0000:04:00.0=2", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_OK && s[0] == 4 && s[1] == 2 && b[0] == 6);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=1,0000:04:00.0=3,0000:05:00.0=2", sel, 2, bw, 1, s, b, 4, 4) == GS_PF_VFS_OK && s[0] == 1 &&
+	      s[1] == 3 && b[0] == 2);
+	CHECK(gs_parse_pf_vfs("0000:05:00.0=4", sel, 2, bw, 1, s, b, 4, 4) == GS_PF_VFS_OK && b[0] == 4);
+	CHECK(gs_parse_pf_vfs("0000:05:00.0=16", sel, 2, bw, 1, s, b, 4, 4) == GS_PF_VFS_OK && b[0] == 16);
+	CHECK(gs_parse_pf_vfs("0000:05:00.0=17", sel, 2, bw, 1, s, b, 4, 4) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=5", sel, 2, bw, 1, s, b, 4, 4) == GS_PF_VFS_SYNTAX); /* a PF of bdfs (no ARI decoding) takes at most 4 */
+	CHECK(gs_parse_pf_vfs("0000:06:00.0=2", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_NOT_LISTED);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=2,0000:03:00.0=3", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_TWICE);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=0", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=17", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=02", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=1000", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=2,", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0=2;0000:04:00.0=2", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.1=2", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
+	CHECK(gs_parse_pf_vfs("0000:03:00.0", sel, 2, bw, 1, s, b, 4, 6) == GS_PF_VFS_SYNTAX);
 }
 
 static void test_ext_cap_hdr(void)
@@ -737,8 +846,8 @@ static void test_vf_geometry_states(void)
 }
 
 /*
- * Ada presents 4 from a hardware 1 (at most vfs); every other hardware
- * count, on Ada and on Ampere, is only capped by vfs.
+ * Ada presents 4 from a hardware 1 (at most vfs); every other hardware count, on Ada and on Ampere, is capped by vfs and by
+ * the generation's ceiling (Ampere 4, Ada 4, Blackwell 6: one table value each).
  */
 static void test_default_vf_count(void)
 {
@@ -747,23 +856,60 @@ static void test_default_vf_count(void)
 	for (i = 0; i < GS_DEVICE_COUNT; i++) {
 		const struct gs_device *d = &gs_devices[i];
 
+		if (d->generation == GS_BLACKWELL) {
+			/* The count is read from the card; a raw 1 stays 1 (the Ada rule does not apply); a larger one is held to the Blackwell bound. */
+			for (vfs = 1; vfs <= GS_VFS_MAX; vfs++) {
+				CHECK_DEV(d, gs_vf_limit(d, 1, vfs) == 1);
+				CHECK_DEV(d, gs_vf_limit(d, 8, vfs) == (vfs < 8 ? vfs : 8));
+				CHECK_DEV(d, gs_vf_limit(d, 40, vfs) == vfs);
+			}
+			continue;
+		}
 		for (vfs = 1; vfs <= GS_VFS_MAX; vfs++) {
-			unsigned int want = d->generation == GS_ADA && d->totalvfs == 1 ?
-				(vfs < GS_DEFAULT_VFS ? vfs : GS_DEFAULT_VFS) :
-				(vfs < d->totalvfs ? vfs : d->totalvfs);
+			unsigned int hw = d->generation == GS_ADA && d->totalvfs == 1 ? GS_DEFAULT_VFS : d->totalvfs;
+			unsigned int cap = hw < GS_VFS_CEILING_HIDDEN ? hw : GS_VFS_CEILING_HIDDEN;
+			unsigned int want = vfs < cap ? vfs : cap;
 
 			CHECK_DEV(d, gs_vf_limit(d, d->totalvfs, vfs) == want);
 		}
-		/* With the default count every row presents 4. */
+		/* With the default count every other row presents 4. */
 		CHECK_DEV(d, gs_vf_limit(d, d->totalvfs, GS_DEFAULT_VFS) == GS_DEFAULT_VFS);
 	}
+
+	/* Blackwell decodes ARI function numbers. */
+	CHECK(gs_generation_ari_decoding(GS_BLACKWELL) && !gs_generation_ari_decoding(GS_ADA) && !gs_generation_ari_decoding(GS_AMPERE));
+	/* ARI geometry: the measured layout (offset 2, stride 1, PF and audio on 0 and 1) holds 8 VFs on functions 2-9 and 16 on 2-17;
+	 * without ARI the same 8 do not fit; an occupied function 8 is a collision; no layout leaves the 32-function mask. */
+	CHECK(gs_vf_geometry_check_fns(8, 2, 1, 0x03, GS_ARI_FNS) == GS_GEOM_OK);
+	CHECK(gs_vf_geometry_check_fns(16, 2, 1, 0x03, GS_ARI_FNS) == GS_GEOM_OK);
+	CHECK(gs_vf_geometry_check(8, 2, 1, 0x03) == GS_GEOM_BEYOND_SLOT);
+	CHECK(gs_vf_geometry_check(6, 2, 1, 0x03) == GS_GEOM_OK);
+	CHECK(gs_vf_geometry_check_fns(8, 2, 1, 0x103, GS_ARI_FNS) == GS_GEOM_COLLISION);
+	CHECK(gs_vf_geometry_check_fns(31, 2, 1, 0x03, GS_ARI_FNS) == GS_GEOM_BEYOND_SLOT);
+	CHECK(gs_vf_geometry_check_fns(30, 2, 1, 0x03, GS_ARI_FNS) == GS_GEOM_OK);
 
 	/* The ceiling behind it: a raw 1 on Ada only. */
 	CHECK(gs_vf_ceiling(gs_device_lookup(0x2684), 1) == GS_DEFAULT_VFS);
 	CHECK(gs_vf_ceiling(gs_device_lookup(0x2684), 0) == 0);
 	CHECK(gs_vf_ceiling(gs_device_lookup(0x2684), 2) == 2);
-	CHECK(gs_vf_ceiling(gs_device_lookup(0x2206), 16) == 16);
+	CHECK(gs_vf_ceiling(gs_device_lookup(0x2206), 16) == GS_VFS_CEILING_HIDDEN);
 	CHECK(gs_vf_ceiling(gs_device_lookup(0x2206), 1) == 1);
+	/* The rule is the same on the open stack (the series patch totalvfs): a raw 1 on Ada counts as the default, any other row keeps its value. */
+	CHECK(gs_vf_limit(gs_device_lookup(0x2783), 1, GS_DEFAULT_VFS) == GS_DEFAULT_VFS);
+	CHECK(gs_vf_limit(gs_device_lookup(0x2783), 1, 2) == 2);
+	CHECK(gs_vf_limit(gs_device_lookup(0x2783), 16, GS_DEFAULT_VFS) == GS_DEFAULT_VFS);
+	CHECK(gs_vf_limit(gs_device_lookup(0x2d04), 1, GS_DEFAULT_VFS) == 1);
+	CHECK(gs_vf_limit(gs_device_lookup(0x2d04), 4, 2) == 2);
+	/* The patch 6-blackwell-host-totalvfs serves the Blackwell chips only. */
+	CHECK(gs_generation_host_totalvfs_patch(GS_BLACKWELL) && !gs_generation_host_totalvfs_patch(GS_ADA) &&
+	      !gs_generation_host_totalvfs_patch(GS_AMPERE));
+	/* The raised word a Blackwell PF shows the kernel: only above the card's own value, never from 0, never lowered. */
+	CHECK(gs_vf_raise(1, 4) == 4 && gs_vf_raise(1, 2) == 2 && gs_vf_raise(4, 4) == 4 && gs_vf_raise(4, 2) == 4);
+	CHECK(gs_vf_raise(0, 4) == 0 && gs_vf_raise(1, 1) == 1 && gs_vf_raise(1, 0) == 1);
+	/* A layout of offset 2, stride 1 beside the audio function (functions 0 and 1 in use): six VFs fit functions 2-7, a seventh does not. */
+	CHECK(gs_vf_geometry_check(6, 2, 1, 0x03) == GS_GEOM_OK && gs_vf_geometry_check(7, 2, 1, 0x03) == GS_GEOM_BEYOND_SLOT);
+	/* Ada's raw 0 stays 0. */
+	CHECK(gs_vf_limit(gs_device_lookup(0x2783), 0, GS_DEFAULT_VFS) == 0);
 }
 
 /*
@@ -826,10 +972,12 @@ int main(void)
 {
 	test_constants();
 	test_targets();
+	test_generation_traits();
 	test_table_entries();
 	test_lookup();
 	test_vf_limit();
 	test_vf_count_guard();
+	test_pf_vfs();
 	test_ext_cap_hdr();
 	test_bdf();
 	test_vf_geometry();

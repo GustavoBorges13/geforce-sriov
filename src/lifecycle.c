@@ -28,6 +28,7 @@
 #include "gs_hook.h"
 #include "gs_lifecycle.h"
 #include "gs_internal.h"
+#include "gs_typetable.h"
 
 const char *gs_sw_name(int v)
 {
@@ -36,7 +37,7 @@ const char *gs_sw_name(int v)
 
 const char *gs_display_mode_name(enum gs_display_mode m)
 {
-	return m == GS_DISPLAY_ON ? "on" : m == GS_DISPLAY_OFF ? "off" : m == GS_DISPLAY_BOOT ? "boot" : "auto";
+	return m == GS_DISPLAY_OFF ? "off" : "boot-gpu";
 }
 
 /* <pf>/power/runtime_status into buf: 0, or -1 when it is absent or unreadable (buf ""). */
@@ -53,27 +54,34 @@ int gs_pf_runtime_status(const char *sysroot, const struct gs_addr *pf, char *bu
 	return 0;
 }
 
+static unsigned int scan_nvidia_pfs(const char *sysroot, struct gs_addr *out, unsigned int max, int display_only);
+
 int gs_cmd_devices(void)
 {
-	unsigned int i;
+	struct gs_addr own[GS_CFG_MAX_BDFS];
+	unsigned int i, n = scan_nvidia_pfs(GS_LIVE_SYSFS, own, GS_CFG_MAX_BDFS, 1);
 
-	printf("geforce-sriov %s device table (exact IDs only; %u VFs per GPU by default)\n", GS_VERSION,
-	       GS_DEFAULT_VFS);
-	printf("Every listed card is handled by geforce-sriov. nvidia-vgpud sees each generation as one card:\n");
+	/* The user's question first: whether their own GPUs are in the table. */
+	for (i = 0; i < n; i++) {
+		struct gs_card c;
+
+		gs_card_inspect(GS_LIVE_SYSFS, &own[i], &c);
+		printf("%s%s 10de:%04x%s%s: %s\n", i ? "           " : "Your GPUs: ", own[i].str, c.device, c.entry ? " " : "",
+		       c.entry ? c.entry->name : "", c.entry ? "supported" : "not supported");
+	}
+	printf("%sGPUs geforce-sriov supports (up to %u VFs per GPU by default). NVIDIA's vGPU software sees each generation as one\n"
+	       "professional card:\n", n ? "\n" : "", GS_DEFAULT_VFS);
 	for (i = 0; i < GS_GENERATION_COUNT; i++)
-		printf("  %-7s presented as %s 10de:%04x, default vGPU type %u\n", gs_generation_name(i),
-		       gs_targets[i].name, gs_targets[i].device, gs_vgpu_type_default(i));
-	printf("\n%-9s %-7s %-6s %s\n", "DEVICE", "GEN", "DIE", "NAME");
+		printf("  %-9s shown as %s 10de:%04x\n", gs_generation_name(i), gs_targets[i].name, gs_targets[i].device);
+	printf("Each GPU's default vGPU type is the largest Q (CUDA) type that lets all of its VFs run at the same time.\n");
+	printf("\n%-9s %-9s %-6s %s\n", "DEVICE", "GEN", "DIE", "NAME");
 	for (i = 0; i < GS_DEVICE_COUNT; i++) {
 		const struct gs_device *e = &gs_devices[i];
 
-		printf("10de:%04x %-7s %-6s %s\n", e->device, gs_generation_name(e->generation), e->die, e->name);
+		printf("10de:%04x %-9s %-6s %s\n", e->device, gs_generation_name(e->generation), e->die, e->name);
 	}
-	printf("\n`install --vfs N` (vfs=N in the config) sets the VF count: 1 up to the card's hardware default, or up\n"
-	       "to %u on an Ada card that reports 1. `status` and `install --dry-run` show both counts. ARI decoding in the GPU does not work,\n"
-	       "so above %u VFs the livepatch module geforce_sriov refuses to load when the card's VF layout check fails.\n", GS_DEFAULT_VFS,
-	       GS_DEFAULT_VFS);
-	printf("geforce-sriov does nothing for an ID not in this table. A presented capability alone is not a working vGPU.\n");
+	printf("\nChange the VF count or vGPU type with " GS_NEXT_SETUP ". sudo geforce-sriov status shows what each of your GPUs\n"
+	       "supports. geforce-sriov does nothing for a GPU that is not in this table.\n");
 	return GS_EXIT_OK;
 }
 
@@ -156,16 +164,16 @@ unsigned int gs_selected_devices(const struct gs_diag_opts *o, const struct gs_c
 	if (o->ndevices) {
 		for (i = 0; i < o->ndevices; i++)
 			out[i] = o->devices[i];
-		*source = "--device";
+		*source = "given with --device";
 		return o->ndevices;
 	}
 	if (cfg->nbdfs) {
 		for (i = 0; i < cfg->nbdfs; i++)
 			out[i] = cfg->bdfs[i];
-		*source = "config bdfs";
+		*source = "selected";
 		return cfg->nbdfs;
 	}
-	*source = "all NVIDIA display functions";
+	*source = "found, not selected yet";
 	return scan_nvidia_pfs(sysroot, out, GS_CFG_MAX_BDFS, 1);
 }
 
@@ -206,6 +214,41 @@ const struct gs_device *gs_pf_entry(const char *sysroot, const struct gs_addr *p
 	return gs_device_lookup(d);
 }
 
+unsigned int gs_config_vfs_largest(const struct gs_config *cfg)
+{
+	unsigned int most = 0;
+
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		unsigned int v = gs_config_vfs_for(cfg, cfg->bdfs[i].str);
+
+		most = v > most ? v : most;
+	}
+	return most ? most : GS_DEFAULT_VFS;
+}
+
+void gs_config_vfs_text(const struct gs_config *cfg, char *buf, size_t len)
+{
+	unsigned int counts[GS_CFG_MAX_BDFS], same = 1;
+	size_t off = 0;
+
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		counts[i] = gs_config_vfs_for(cfg, cfg->bdfs[i].str);
+		same &= i == 0 || counts[i] == counts[0];
+	}
+	if (same) {
+		snprintf(buf, len, "%u", cfg->nbdfs ? counts[0] : GS_DEFAULT_VFS);
+		return;
+	}
+	buf[0] = '\0';
+	for (unsigned int i = 0; i < cfg->nbdfs && off < len; i++) {
+		int n = snprintf(buf + off, len - off, "%s%s=%u", i ? "," : "", cfg->bdfs[i].str, counts[i]);
+
+		if (n < 0 || (size_t)n >= len - off)
+			break;
+		off += (size_t)n;
+	}
+}
+
 unsigned int gs_laptop_gpus(const char *sys, const struct gs_addr *list, unsigned int n, struct gs_addr *out)
 {
 	unsigned int k = 0, device;
@@ -232,18 +275,78 @@ int gs_fb_ada_selected(const char *sys, const struct gs_addr *sel, unsigned int 
 	return 0;
 }
 
-int gs_ada_placement_line(const char *sys, const struct gs_addr *pf, unsigned int numvfs, char *line, size_t len)
+int gs_card_host_use(const struct gs_config *cfg, const struct gs_card *c)
+{
+	return c->entry && (gs_display_console(cfg, c) || cfg->host_cuda == GS_SW_ON);
+}
+
+int gs_card_ada_host_use(const struct gs_config *cfg, const struct gs_card *c)
+{
+	return c->entry && c->entry->generation == GS_ADA && gs_card_host_use(cfg, c);
+}
+
+int gs_fb_ada_host_use(const char *sys, const struct gs_config *cfg)
+{
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		struct gs_card c;
+
+		if (gs_card_inspect(sys, &cfg->bdfs[i], &c) == 0 && gs_card_ada_host_use(cfg, &c))
+			return 1;
+	}
+	return 0;
+}
+
+int gs_card_display_idx39(const struct gs_config *cfg, const struct gs_card *c)
+{
+	return c->entry && gs_generation_display_idx39(c->entry->generation) && gs_display_console(cfg, c);
+}
+
+int gs_fb_display_idx39(const char *sys, const struct gs_config *cfg)
+{
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		struct gs_card c;
+
+		if (gs_card_inspect(sys, &cfg->bdfs[i], &c) == 0 && gs_card_display_idx39(cfg, &c))
+			return 1;
+	}
+	return 0;
+}
+
+unsigned int gs_fb_blackwell_vfs(const char *sys, const struct gs_config *cfg)
+{
+	unsigned int most = 0;
+
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		unsigned int device, n;
+		const struct gs_device *e = gs_pf_entry(sys, &cfg->bdfs[i], &device);
+
+		if (!e || e->generation != GS_BLACKWELL)
+			continue;
+		n = gs_config_vfs_for(cfg, cfg->bdfs[i].str);
+		most = n > most ? n : most;
+	}
+	return most;
+}
+
+int gs_ada_placement_line(const char *sys, const struct gs_addr *pf, unsigned int numvfs, int host_use, char *line, size_t len)
 {
 	struct gs_addr vf[GS_VFS_MAX];
-	char why[512], ids[96] = "", v[64];
-	int unreadable = 0, fixed = 0;
+	char why[512], ids[96] = "", v[64], type[32];
+	int unreadable = 0, fixed = 0, typed = 0;
 
 	if (numvfs > GS_VFS_MAX || gs_vf_list(sys, pf, numvfs, vf, why, sizeof(why)))
 		unreadable = 1;
 	for (unsigned int i = 0; !unreadable && i < numvfs; i++) {
 		size_t n = strlen(ids);
+		int r;
 
-		if (gs_read_dev_attr(sys, vf[i].str, "nvidia/placement_id", v, sizeof(v)) != 0) {
+		/* A VF without a vGPU type has no vGPU yet, and NVIDIA's driver answers its placement_id with ENXIO: nothing to tell there. */
+		if (gs_read_dev_attr(sys, vf[i].str, "nvidia/current_vgpu_type", type, sizeof(type)) == 0 && strcmp(type, "0") == 0)
+			continue;
+		if ((r = gs_read_dev_attr(sys, vf[i].str, "nvidia/placement_id", v, sizeof(v))) == -ENXIO)
+			continue;
+		typed = 1;
+		if (r != 0) {
 			unreadable = 1;
 		} else if (strcmp(v, "Not Applicable") != 0) {
 			if (v[0] < '0' || v[0] > '9')
@@ -254,15 +357,28 @@ int gs_ada_placement_line(const char *sys, const struct gs_addr *pf, unsigned in
 		}
 	}
 	if (unreadable) {
-		snprintf(line, len, "VM video memory: placement_id could not be read");
+		snprintf(line, len, "VM video memory: unknown (the VFs' placement cannot be read)");
+		return 0;
+	}
+	if (!typed) {
+		snprintf(line, len, "VM video memory: shown once a VF has a vGPU type");
+		return 0;
+	}
+	if (fixed && host_use) {
+		snprintf(line, len, "VM video memory: fixed slots (%s), and the host uses this card: the running NVIDIA driver lacks geforce-sriov's "
+			 "change that lets each VM take free memory. Run: sudo geforce-sriov rebuild, then reboot", ids);
 		return 0;
 	}
 	if (fixed) {
-		snprintf(line, len, "VM video memory: fixed slots (placement_id %s): the loaded nvidia.ko does not carry the Ada placement "
-			 "change. Run sudo geforce-sriov install, then power the machine off and on", ids);
+		snprintf(line, len, "VM video memory: NVIDIA's fixed slot for each VM (%s)", ids);
+		return 1;
+	}
+	if (!host_use) {
+		snprintf(line, len, "VM video memory: taken from free memory, and the host no longer uses this card: the running NVIDIA driver "
+			 "carries the change for host use. Run: sudo geforce-sriov rebuild, then reboot");
 		return 0;
 	}
-	snprintf(line, len, "VM video memory: taken from free memory when a VM starts (placement_id: Not Applicable)");
+	snprintf(line, len, "VM video memory: taken from free memory when each VM starts");
 	return 1;
 }
 
@@ -303,32 +419,35 @@ int gs_other_install(const char *root, const char *bindir, char *why, size_t len
 	char p[GS_PATH_MAX], dir[GS_PATH_MAX], ver[64] = "", kernel[64], dkms_ver[64] = "", *data;
 	size_t dlen;
 	int found = 0, program = 0;
+	struct manifest *m = calloc(1, sizeof(*m));
 	struct dirent *de;
 	DIR *d;
 
 	why[0] = fix[0] = '\0';
-	/* The stamp names the version that installed; the same version is no obstacle. */
+	/* The stamp names the version that installed. The same version is no obstacle: install runs over it again. */
 	if (!gs_pathf(p, sizeof(p), "%s%s", root, GS_FORMAT_PATH) && !gs_read_whole(p, &data, &dlen, sizeof(ver) - 1)) {
 		data[strcspn(data, "\n")] = '\0';
 		gs_copy(ver, sizeof(ver), data);
 		free(data);
-		if (strcmp(ver, GS_VERSION) == 0)
+		if (strcmp(ver, GS_VERSION) == 0) {
+			free(m);
 			return 0;
+		}
+	}
+	if (m && (gs_pathf(dir, sizeof(dir), "%s%s", root, GS_MANIFEST) || gs_manifest_load(dir, m))) {
+		free(m);
+		m = NULL;
 	}
 	/* The installed program counts only while the manifest lists it and it is unchanged: an uninstall keeps an edited one on purpose. */
-	if (!gs_pathf(p, sizeof(p), "%s%s/geforce-sriov", root, bindir)) {
-		struct manifest *m = calloc(1, sizeof(*m));
-		char target[GS_PATH_MAX], mf[GS_PATH_MAX];
-		struct entry *e = NULL;
+	if (m && !gs_pathf(p, sizeof(p), "%s%s/geforce-sriov", root, bindir) && !gs_pathf(dir, sizeof(dir), "%s/geforce-sriov", bindir)) {
+		struct entry *e = gs_manifest_find(m, 'f', dir);
 
-		if (m && !gs_pathf(target, sizeof(target), "%s/geforce-sriov", bindir) &&
-		    !gs_pathf(mf, sizeof(mf), "%s%s", root, GS_MANIFEST) && gs_manifest_load(mf, m) == 0)
-			e = gs_manifest_find(m, 'f', target);
 		program = e && gs_manifest_owns(p, e->sha) == OWN_YES;
-		free(m);
 	}
+	free(m);
 	if (program)
 		add_to(why, len, "%sthe installed program %s/geforce-sriov", found++ ? "; " : "", bindir);
+	/* A build record counts only while the module it names is still installed with the recorded digest. */
 	if (!gs_pathf(p, sizeof(p), "%s%s", root, GS_DRIVER_BUILD) && record_live(root, p, kernel, sizeof(kernel))) {
 		add_to(why, len, "%sthe build record %s (kernel %s)", found++ ? "; " : "", GS_DRIVER_BUILD, kernel);
 		add_to(fix, fixlen, "  restore NVIDIA's module for %s: %s/geforce-sriov-driver --restore --kernel %s\n", kernel, bindir, kernel);
@@ -340,7 +459,7 @@ int gs_other_install(const char *root, const char *bindir, char *why, size_t len
 				continue;
 			add_to(why, len, "%sthe build record %s/%s/%s", found++ ? "; " : "", GS_STATE_DIR, GS_DRIVER_BUILDS_NAME, de->d_name);
 			add_to(fix, fixlen, "  restore NVIDIA's module for %s: %s/geforce-sriov-driver --restore --kernel %s\n", kernel, bindir, kernel);
-			}
+		}
 		closedir(d);
 	}
 	if (!gs_pathf(p, sizeof(p), "%s/var/lib/dkms/%s", root, GS_DKMS_NAME) && (d = opendir(p))) {
@@ -357,10 +476,6 @@ int gs_other_install(const char *root, const char *bindir, char *why, size_t len
 		add_to(why, len, "%sthe enabled unit %s", found++ ? "; " : "", GS_UNIT_LIVEPATCH);
 		add_to(fix, fixlen, "  systemctl disable %s %s\n", GS_UNIT_LIVEPATCH, GS_UNIT_ACTIVATE);
 	}
-	if (!gs_pathf(p, sizeof(p), "%s%s/sysinit.target.wants/%s", root, GS_UNIT_DIR, GS_LEGACY_UNIT_PREPARE) && gs_exists(p)) {
-		add_to(why, len, "%sthe enabled unit %s", found++ ? "; " : "", GS_LEGACY_UNIT_PREPARE);
-		add_to(fix, fixlen, "  systemctl disable %s\n", GS_LEGACY_UNIT_PREPARE);
-	}
 	if (found && ver[0]) {
 		char tmp[512];
 
@@ -373,42 +488,13 @@ int gs_other_install(const char *root, const char *bindir, char *why, size_t len
 	return found;
 }
 
-void gs_other_install_refusal(const char *root, const char *why, const char *fix)
+void gs_other_install_refusal(const char *why, const char *fix)
 {
-	static const char *const keys[] = { "bdfs=", "display=", "host_cuda=", "host_desktop=", "vfs=", "type_ada=", "type_ampere=" };
-	char p[GS_PATH_MAX], *data, *text, *line, *save = NULL;
-	size_t dlen;
-
 	fprintf(stderr, "geforce-sriov: refused, nothing changed: another version of geforce-sriov than %s is installed on this host\n"
-		"(%s). This version does not take it over. Run the installed version's `sudo geforce-sriov uninstall`,\n"
-		"power the machine off and on, then run this install again.\n", GS_VERSION, why);
-	fprintf(stderr, "The installed version's uninstall removes %s (your card selection and settings; a config you edited by hand is\n"
-		"kept). The new install does not know them, so note the settings you want before you uninstall.\n", "/etc/geforce-sriov");
-	/* The file is another version's: read as text, so a key this version does not know cannot hide the settings. */
-	if (gs_pathf(p, sizeof(p), "%s%s", root, GS_CONFIG_PATH) || gs_read_whole(p, &data, &dlen, 65536 + 1)) {
-		fprintf(stderr, "%s could not be read (it may be missing); the settings are not shown.\n", GS_CONFIG_PATH);
-	} else if (!(text = malloc(dlen + 1))) {
-		free(data);
-	} else {
-		unsigned int shown = 0;
-
-		memcpy(text, data, dlen);
-		text[dlen] = '\0';
-		free(data);
-		fprintf(stderr, "The installed settings (%s):\n", GS_CONFIG_PATH);
-		for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
-			for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
-				if (strncmp(line, keys[k], strlen(keys[k])) == 0) {
-					fprintf(stderr, "  %s\n", line);
-					shown++;
-					break;
-				}
-		if (!shown)
-			fprintf(stderr, "  (none of bdfs, display, host_cuda, host_desktop, vfs, type_ada or type_ampere is set)\n");
-		free(text);
-	}
+		"(%s).\nRun the installed version's `sudo geforce-sriov uninstall`, reboot the machine, then run this install again.\n",
+		GS_VERSION, why);
 	if (fix[0])
-		fprintf(stderr, "If that program is gone, clear what is named above by hand, as root, then power the machine off and on:\n%s", fix);
+		fprintf(stderr, "If that program is gone, clear what is named above this way, as root, then reboot the machine:\n%s", fix);
 }
 
 int gs_d3cold_usage(void)
@@ -542,8 +628,8 @@ unsigned int gs_laptop_lost(const char *sysroot, const struct gs_card *c, char o
 	if (!c->entry || !c->entry->laptop || gs_pathf(dir, sizeof(dir), "%s/bus/pci/devices/%s", sysroot, c->pf.str))
 		return 0;
 	if (c->has_sriov && c->numvfs > 0 && !gs_config_dword(dir, c->entry->sriov_pos + 8u, &v) && !(v & 1))
-		snprintf(out[n++], 256, "%s: the GPU lost its SR-IOV state (D3cold reset); power the machine off and on, then "
-			 "run setup again", c->pf.str);
+		snprintf(out[n++], 256, "%s: the GPU lost its SR-IOV state (D3cold reset); power the machine off and on (not a reboot), then "
+			 "run: " GS_NEXT_SETUP, c->pf.str);
 	return n;
 }
 
@@ -629,7 +715,7 @@ int gs_config_file_safe(const char *path, char *why, size_t len)
 	return stat_safe(path, &st, why, len);
 }
 
-int gs_module_present_for(const char *root, const char *release)
+int gs_module_present_for(const char *module, const char *root, const char *release)
 {
 	static const char *const dirs[] = { "updates/dkms", "extra", "updates" };
 	static const char *const exts[] = { ".ko", ".ko.xz", ".ko.zst", ".ko.gz" };
@@ -638,7 +724,7 @@ int gs_module_present_for(const char *root, const char *release)
 	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
 		for (size_t j = 0; j < sizeof(exts) / sizeof(exts[0]); j++)
 			if (!gs_pathf(p, sizeof(p), "%s/lib/modules/%s/%s/%s%s", root, release, dirs[i],
-				      GS_MODULE_NAME, exts[j]) && gs_exists(p))
+				      module, exts[j]) && gs_exists(p))
 				return 1;
 	return 0;
 }
@@ -647,18 +733,18 @@ int gs_installed_module_present(void)
 {
 	struct utsname u;
 
-	return uname(&u) == 0 && gs_module_present_for("", u.release);
+	return uname(&u) == 0 && gs_module_present_for(GS_MODULE_NAME, "", u.release);
 }
 
-/* One kernel for gs_kernels_without_livepatch: added to list when it is installed, has no livepatch module, and is not listed yet. */
-static unsigned int kernel_without(const char *root, const char *release, char *list, size_t len, unsigned int n)
+/* One kernel for gs_kernels_without_module: added to list when it is installed, has no module of that name, and is not listed yet. */
+static unsigned int kernel_without(const char *module, const char *root, const char *release, char *list, size_t len, unsigned int n)
 {
 	char p[GS_PATH_MAX], name[GS_PATH_MAX];
 	size_t at = strlen(list), rl = strlen(release);
 
 	/* A kernel that is no longer installed needs nothing. */
 	if (!release[0] || release[0] == '.' || strchr(release, '/') || gs_pathf(p, sizeof(p), "%s/lib/modules/%s/kernel", root, release) ||
-	    !gs_exists(p) || gs_module_present_for(root, release))
+	    !gs_exists(p) || gs_module_present_for(module, root, release))
 		return n;
 	for (const char *have = list; (have = strstr(have, release)); have += rl)
 		if ((have == list || have[-1] == ' ') && (have[rl] == ',' || !have[rl]))
@@ -669,7 +755,7 @@ static unsigned int kernel_without(const char *root, const char *release, char *
 	return n + 1;
 }
 
-unsigned int gs_kernels_without_livepatch(const char *root, const char *state_dir, char *list, size_t len)
+unsigned int gs_kernels_without_module(const char *module, const char *root, const char *state_dir, char *list, size_t len)
 {
 	char dir[GS_PATH_MAX], record[GS_PATH_MAX], release[256];
 	unsigned int n = 0;
@@ -679,11 +765,11 @@ unsigned int gs_kernels_without_livepatch(const char *root, const char *state_di
 	list[0] = '\0';
 	/* The published record names the kernel of the latest build; the records of the others are kept beside it. */
 	if (!gs_pathf(record, sizeof(record), "%s/driver-build", state_dir) && gs_record_value(record, "kernel", release, sizeof(release)))
-		n = kernel_without(root, release, list, len, n);
+		n = kernel_without(module, root, release, list, len, n);
 	if (gs_pathf(dir, sizeof(dir), "%s/" GS_DRIVER_BUILDS_NAME, state_dir) || !(d = opendir(dir)))
 		return n;
 	while ((e = readdir(d)))
-		n = kernel_without(root, e->d_name, list, len, n);
+		n = kernel_without(module, root, e->d_name, list, len, n);
 	closedir(d);
 	return n;
 }
@@ -780,14 +866,6 @@ int gs_unit_file_present(const char *name)
 	return 0;
 }
 
-int gs_driver_version_line(const char *ver, char *line, size_t len)
-{
-	int confirmed = gs_version_confirmed(GS_VERSION_HOST, ver);
-
-	gs_version_format(confirmed ? GS_VERSION_MSG_CONFIRMED : GS_VERSION_MSG_STATUS, ver, line, len);
-	return !confirmed;
-}
-
 /* The GNU build-id of an ELF64 file of the host's byte order (a kernel module) as lowercase hex: 0, or -1. */
 static int elf_build_id(const char *path, char *out, size_t len)
 {
@@ -828,9 +906,9 @@ static enum gs_build_state build_read(const char *record, const char *release, c
 	size_t dlen;
 
 	memset(b, 0, sizeof(*b));
-	b->driver_version_confirmed = -1;
 	b->display = -1;
 	b->host_cuda = -1;
+	b->bw_vfcount = -1;
 	gs_copy(b->record, sizeof(b->record), record);
 	gs_copy(b->release, sizeof(b->release), release);
 	gs_copy(b->module, sizeof(b->module), module ? module : "");
@@ -839,6 +917,7 @@ static enum gs_build_state build_read(const char *record, const char *release, c
 	if (gs_read_whole(record, &data, &dlen, 1 << 16))
 		return b->state = GS_BUILD_ABSENT;
 	b->record_read = 1;
+	b->bw_vfcount = 0; /* until the record names blackwell_vfcount=N */
 	for (line = strtok_r(data, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
 		if (strncmp(line, "kernel=", 7) == 0)
 			gs_copy(b->rec_kernel, sizeof(b->rec_kernel), line + 7);
@@ -848,10 +927,6 @@ static enum gs_build_state build_read(const char *record, const char *release, c
 			gs_copy(b->rec_id, sizeof(b->rec_id), line + 16);
 		else if (strncmp(line, "driver_version=", 15) == 0)
 			gs_copy(b->driver_version, sizeof(b->driver_version), line + 15);
-		else if (strcmp(line, "driver_version_confirmed=0") == 0)
-			b->driver_version_confirmed = 0;
-		else if (strcmp(line, "driver_version_confirmed=1") == 0)
-			b->driver_version_confirmed = 1;
 		else if (strcmp(line, "display=0") == 0)
 			b->display = 0;
 		else if (strcmp(line, "display=1") == 0)
@@ -860,6 +935,8 @@ static enum gs_build_state build_read(const char *record, const char *release, c
 			b->host_cuda = 0;
 		else if (strcmp(line, "host_cuda=1") == 0)
 			b->host_cuda = 1;
+		else if (strncmp(line, "blackwell_vfcount=", 18) == 0 && strspn(line + 18, "0123456789") == strlen(line + 18) && line[18] && strlen(line + 18) < 4)
+			b->bw_vfcount = atoi(line + 18);
 		else if (strncmp(line, "client_accept=", 14) == 0 && strspn(line + 14, "0123456789.") == strlen(line + 14))
 			gs_copy(b->client_accept, sizeof(b->client_accept), line + 14);
 	}
@@ -944,9 +1021,7 @@ int gs_build_line(const struct gs_build *b, char *line, size_t len)
 		else
 			snprintf(found, sizeof(found), "%s names no kernel", b->record);
 		snprintf(line, len, "nvidia.ko for %s is not known to be the build geforce-sriov installed: %s; build it again "
-			 "for this kernel (%s)%s", b->release, found, again,
-			 b->record_read ? "" :
-			 "; if the module already is that build, `install --driver=skip` keeps it");
+			 "for this kernel (%s)", b->release, found, again);
 		return 1;
 	}
 	if (!b->module[0])

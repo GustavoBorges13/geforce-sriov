@@ -45,9 +45,9 @@ Third-party notices
 1. NVIDIA open-gpu-kernel-modules
    https://github.com/NVIDIA/open-gpu-kernel-modules
 
-   include/gs_hook.h transcribes ioctl numbers, control command values and
-   structure layouts from these MIT-licensed headers (tags 580.159.03,
-   580.178.04, 595.91.07):
+   include/gs_hook.h and hook/tests/fixture.h transcribe ioctl numbers,
+   control command values and structure layouts from these MIT-licensed
+   headers (tags 580.159.03, 580.178.04, 595.91.07):
 
      src/common/sdk/nvidia/inc/nvos.h
        Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

@@ -65,91 +65,69 @@ static void print_indented(const char *indent, const char *text)
 	}
 }
 
-/*
- * Doctor's note for every selected Ada card: what the package does not provide. With several
- * confirmed versions it names each one, and each patched plugin copy with its version.
- */
-static void ada_stack_note(char *buf, size_t len)
+/* Bytes as MiB, rounded up. */
+static unsigned long long mib(unsigned long long bytes)
 {
-	size_t count, voff = 0, doff = 0;
-	const struct gs_confirmed_version *rows = gs_confirmed_versions(&count);
-	char versions[256] = "", digests[1024] = "";
+	return (bytes + (1ull << 20) - 1) >> 20;
+}
 
-	for (size_t i = 0; i < count; i++) {
-		int n = snprintf(versions + voff, sizeof(versions) - voff, "%s%s", voff ? " or " : "", rows[i].host);
-
-		if (n > 0 && (size_t)n < sizeof(versions) - voff)
-			voff += (size_t)n;
-		if (!rows[i].patched_plugin)
-			continue;
-		if (count > 1)
-			n = snprintf(digests + doff, sizeof(digests) - doff, "%s%s (%s)", doff ? " or " : "",
-				     rows[i].patched_plugin, rows[i].host);
-		else
-			n = snprintf(digests + doff, sizeof(digests) - doff, "%s", rows[i].patched_plugin);
-		if (n > 0 && (size_t)n < sizeof(digests) - doff)
-			doff += (size_t)n;
-	}
-	versions[voff] = digests[doff] = 0;
-	snprintf(buf, len, "Ada needs your own NVIDIA host driver setup (%s, proprietary, CPU-RM mode with NVreg_EnableGpuFirmware=0): "
-		 "nvidia.ko rebuilt with the scheduler, Ada probe-gate and VF-count byte patches, and the patched plugin copy of "
-		 "libnvidia-vgpu.so, SHA-256 %s (docs/driver-patch.md#revisions). `install` builds both "
-		 "with geforce-sriov-driver unless --driver=skip is given", versions, digests);
+/* The note for every selected card while the installed build does not match: what install does to NVIDIA's files. */
+static void driver_setup_note(char *buf, size_t len)
+{
+	snprintf(buf, len, "install rebuilds NVIDIA's R%d vGPU host driver with geforce-sriov's changes (details: " GS_DOCS_URL
+		 "driver-patch.md). --skip-driver leaves NVIDIA's files alone", GS_HOST_MAJOR);
 }
 
 /*
  * What the device table says about the card: the VF override is a warning; a VF count above what the
  * card offers fails (activate refuses it).
  */
-static void entry_checks(struct tally *t, const struct gs_card *c, const struct gs_config *cfg)
+static void entry_checks(struct tally *t, const struct gs_card *c, const struct gs_config *cfg, int driver_done)
 {
 	const struct gs_device *e = c->entry;
 	char why[512];
 
 	if (!t->post)
-		printf("  %s (%s, %s) -> professional counterpart 10de:%04x %s\n", e->name, e->die, gs_generation_name(e->generation),
-		       gs_target_of(e)->device, gs_target_of(e)->name);
-	gs_vfs_describe(e, cfg, why, sizeof(why));
+		printf("  %s (%s, %s), shown to NVIDIA's vGPU software as the %s (10de:%04x)\n", e->name, e->die,
+		       gs_generation_name(e->generation), gs_target_of(e)->name, gs_target_of(e)->device);
+	gs_card_vfs_describe(c, cfg, why, sizeof(why));
 	if (!t->post)
 		printf("  VFs: %s\n", why);
-	switch (gs_vfs_check(e, cfg, why, sizeof(why))) {
-	case -1:
+	if (gs_vfs_check(e, cfg, c->pf.str, why, sizeof(why)))
 		check(t, "FAIL", "%s: %s; activate refuses it", c->pf.str, why);
-		break;
-	case 1:
-		check(t, "WARN", "%s: %s", c->pf.str, why);
-		break;
-	}
-	if (e->generation == GS_ADA) {
+	/* A card whose capabilities the board does not hide must show SR-IOV by itself (Blackwell); the livepatch cannot add it. */
+	if (!gs_generation_hidden_caps(e->generation) && !c->has_sriov)
+		check(t, "FAIL", "%s: this GPU shows no SR-IOV capability. Run `sudo geforce-sriov report` for the full report.",
+		      c->pf.str);
+	/* The note is for a host where the driver step has not built what the card needs: it stays silent once the installed build matches. */
+	if (!driver_done) {
 		char note[2048];
 
-		ada_stack_note(note, sizeof(note));
+		driver_setup_note(note, sizeof(note));
 		check(t, "INFO", "%s: %s", c->pf.str, note);
 	}
 }
 
-/*
- * Selected cards of an Ada card's own and another generation: the first Ada card in ada, the first
- * other one in other (its generation in *gen). 1 when both exist.
- */
-static int selection_mixes_ada(const char *sysroot, const struct gs_addr *sel, unsigned int n, char *ada,
-			       char *other, size_t len, unsigned int *gen)
+/* Selected cards of two generations: the first card in first, the first of another generation in other. 1 when both exist. */
+static int selection_mixes(const char *sysroot, const struct gs_addr *sel, unsigned int n, char *first, unsigned int *first_gen,
+			   char *other, unsigned int *other_gen, size_t len)
 {
-	ada[0] = other[0] = '\0';
-	for (unsigned int i = 0; i < n; i++) {
+	first[0] = other[0] = '\0';
+	for (unsigned int i = 0; i < n && !other[0]; i++) {
 		struct gs_card c;
 
 		gs_card_inspect(sysroot, &sel[i], &c);
 		if (!c.present || !c.entry)
 			continue;
-		if (c.entry->generation == GS_ADA && !ada[0]) {
-			snprintf(ada, len, "%s", c.pf.str);
-		} else if (c.entry->generation != GS_ADA && !other[0]) {
+		if (!first[0]) {
+			snprintf(first, len, "%s", c.pf.str);
+			*first_gen = c.entry->generation;
+		} else if (c.entry->generation != *first_gen) {
 			snprintf(other, len, "%s", c.pf.str);
-			*gen = c.entry->generation;
+			*other_gen = c.entry->generation;
 		}
 	}
-	return ada[0] && other[0];
+	return first[0] && other[0];
 }
 
 /* Enabled VFs (virtfn0..numvfs-1) whose IOMMU group is the PF's; the first goes to first. */
@@ -202,9 +180,9 @@ static void iommu_checks(struct tally *t, const char *sysroot, const struct gs_c
 		return;
 	}
 	if (with_bridge)
-		snprintf(what, sizeof(what), "its bridge %s and %u other device(s), first %s", c->bridge.str, nothers, first);
+		snprintf(what, sizeof(what), "its bridge %s and %u other device%s, first %s", c->bridge.str, nothers, nothers == 1 ? "" : "s", first);
 	else
-		snprintf(what, sizeof(what), "%u other device(s), first %s", nothers, first);
+		snprintf(what, sizeof(what), "%u other device%s, first %s", nothers, nothers == 1 ? "" : "s", first);
 	check(t, "WARN", "%s: IOMMU group %s also holds %s. VFs in that group are not isolated from those devices or each other, and VFIO may refuse them (an ACS override adds no real isolation)",
 	      c->pf.str, c->iommu_group, what);
 }
@@ -278,12 +256,11 @@ static int scan_identity(const char *sysroot, struct id_fn *out, unsigned int *n
  * domain:bus:slot. At runtime the hook attributes each PCI-info reply to a bus address through the
  * driver's own GPU-ID and PCI-info queries and rewrites only mappable selected cards. Only when
  * those queries fail does it fall back to the device ID, and only for an ID that every NVIDIA
- * physical function having it (any class) is a mapped card. HOST is reported only for a mapped
- * card whose address query succeeds; the fallback never forces it. Whether the installed driver
- * answers those queries is unknown until nvidia-vgpud runs; the checks never issue them.
+ * physical function having it (any class) is a mapped card. It changes no other reply. Whether
+ * the installed driver answers those queries is unknown until nvidia-vgpud runs; the checks
+ * never issue them.
  */
-static void identity_checks(struct tally *t, const char *sysroot, const struct gs_addr *sel, unsigned int nsel,
-			    int force_host)
+static void identity_checks(struct tally *t, const char *sysroot, const struct gs_addr *sel, unsigned int nsel)
 {
 	struct id_fn fns[ID_SCAN_MAX];
 	struct gs_addr mapped[GS_CFG_MAX_BDFS];
@@ -338,19 +315,18 @@ static void identity_checks(struct tally *t, const char *sysroot, const struct g
 		if (fns[j].display && !gs_addr_listed(sel, nsel, fns[j].a.str))
 			check(t, "INFO", "identity: unselected NVIDIA GPU %s (10de:%04x) is not rewritten", fns[j].a.str,
 			      fns[j].device);
-	if (force_host && nmapped)
-		check(t, "INFO", "identity_force_host: HOST is reported only for a selected card whose bus address the driver returns; other virtualization-mode replies stay unchanged");
 }
 
 /*
  * What the *.conf files of a modprobe.d directory say about nvidia, in name order: the first file other
  * than the driver step's own that sets NVreg_EnableGpuFirmware to a value other than 0 (on any
- * `options nvidia` line, among any other options), the first that sets it to 0, and the first file with
- * a `blacklist nvidia` line and the first with an `install nvidia /bin/false` line, which together hold
+ * `options nvidia` line, among any other options), the first that sets it to 0, the first (the driver step's own
+ * included) whose NVreg_RegistryDwords carries the dword a Blackwell card's host driver needs, and the first file
+ * with a `blacklist nvidia` line and the first with an `install nvidia /bin/false` line, which together hold
  * nvidia back.
  */
 struct modprobe_view {
-	char other[GS_PATH_MAX], other_value[64], zero[GS_PATH_MAX];
+	char other[GS_PATH_MAX], other_value[64], zero[GS_PATH_MAX], registry[GS_PATH_MAX];
 	char blacklist[GS_PATH_MAX], install_false[GS_PATH_MAX];
 };
 
@@ -372,12 +348,14 @@ static void modprobe_file(const char *path, int own, struct modprobe_view *v)
 		if (n == 3 && strcmp(tok[0], "install") == 0 && strcmp(tok[1], "nvidia") == 0 &&
 		    strcmp(tok[2], "/bin/false") == 0 && !strtok_r(NULL, " \t\r", &rest) && !v->install_false[0])
 			gs_copy(v->install_false, sizeof(v->install_false), path);
-		if (own || n < 3 || strcmp(tok[0], "options") != 0 || strcmp(tok[1], "nvidia") != 0)
+		if (n < 3 || strcmp(tok[0], "options") != 0 || strcmp(tok[1], "nvidia") != 0)
 			continue;
 		for (t = tok[2]; t; t = strtok_r(NULL, " \t\r", &rest)) {
 			const char *value;
 
-			if (strncmp(t, "NVreg_EnableGpuFirmware", 23) != 0 || (t[23] != '=' && t[23] != '\0'))
+			if (strncmp(t, "NVreg_RegistryDwords", 20) == 0 && strstr(t, GS_REGISTRY_ITEM) && !v->registry[0])
+				gs_copy(v->registry, sizeof(v->registry), path);
+			if (own || strncmp(t, "NVreg_EnableGpuFirmware", 23) != 0 || (t[23] != '=' && t[23] != '\0'))
 				continue;
 			value = t[23] ? t + 24 : "";
 			if (strcmp(value, "0") != 0 && !v->other[0]) {
@@ -433,21 +411,28 @@ int gs_nvidia_hold(const char *dir, char *files, size_t len)
 }
 
 /*
- * The option the driver step checks, then a hold that keeps nvidia from loading at boot: activate loads the
- * driver itself, so a hold only keeps the PF unbound and has no use in this flow.
+ * The option the driver step checks, the dword a Blackwell card needs, then a hold that keeps nvidia from loading at boot:
+ * activate loads the driver itself, so a hold only keeps the PF unbound and has no use in this flow.
  */
-static void modprobe_checks(struct tally *t, const char *dir)
+static void modprobe_checks(struct tally *t, const char *dir, int blackwell)
 {
 	struct modprobe_view v;
 	char own[GS_PATH_MAX], files[2 * GS_PATH_MAX + 8];
 
 	modprobe_read(dir, &v);
-	if (v.other[0])
-		check(t, "FAIL", "%s sets NVreg_EnableGpuFirmware=%s; this stack needs 0", v.other, v.other_value);
-	else if (v.zero[0])
+	if (v.other[0]) {
+		check(t, "FAIL", "%s sets NVreg_EnableGpuFirmware=%s; the host driver needs 0", v.other, v.other_value);
+	} else if (v.zero[0]) {
 		check(t, "INFO", "%s already sets NVreg_EnableGpuFirmware=0; install keeps it%s", v.zero,
 		      !gs_pathf(own, sizeof(own), "%s/%s", dir, strrchr(GS_NVIDIA_MODPROBE, '/') + 1) && gs_exists(own) ?
 		      "; its own file stays until uninstall" : " and writes no file of its own");
+	}
+	if (blackwell && v.registry[0])
+		check(t, "OK", "%s sets NVreg_RegistryDwords with %s, which a Blackwell card's host driver needs", v.registry,
+		      GS_REGISTRY_ITEM);
+	else if (blackwell)
+		check(t, t->post ? "WARN" : "INFO", "no modprobe.d file sets NVreg_RegistryDwords with %s, which a Blackwell card's host "
+		      "driver needs; install writes %s with it", GS_REGISTRY_ITEM, GS_REGISTRY_OPTION_PATH);
 	if (!hold_files(&v, files, sizeof(files))) {
 		check(t, "WARN", "nvidia is held back at boot by %s; activate loads the driver itself, so remove "
 		      "the `blacklist nvidia` and `install nvidia /bin/false` lines from %s", files, files);
@@ -463,12 +448,10 @@ static void modprobe_checks(struct tally *t, const char *dir)
 static void build_inputs(struct tally *t, const struct gs_diag_opts *o, int live, int display, int host_cuda,
 			 const char *bdf, int selected)
 {
-	const char *const given[][2] = { { "--companion-file", o->companion_file },
-					 { "--companion-source", o->companion_source },
-					 { "--nvkms-source", o->nvkms_source } };
+	const char *const given[][2] = { { "--linux-driver", o->companion_file }, { "--nvkms-source", o->nvkms_source } };
 	const char *lvl = selected ? "FAIL" : "INFO";
 	/* An input an earlier install kept is used again, so it need not be given. */
-	int companion = o->companion_file || o->companion_source || (live && gs_kept_input(GS_INPUTS_DIR, "companion"));
+	int companion = o->companion_file || (live && gs_kept_input(GS_INPUTS_DIR, "companion"));
 	int nvkms = o->nvkms_source || (live && gs_kept_input(GS_INPUTS_DIR, "nvkms")), have;
 	char manifest[GS_PATH_MAX];
 	const char *slash;
@@ -482,7 +465,7 @@ static void build_inputs(struct tally *t, const struct gs_diag_opts *o, int live
 	if (have && b.state == GS_BUILD_MATCHES && b.host_cuda == 1)
 		host_cuda = 0;
 	/*
-	 * After `install --driver=skip` there is no record and the install manifest stays: the user builds
+	 * After `install --skip-driver` there is no record and the install manifest stays: the user builds
 	 * NVIDIA's module by hand, so what it contains cannot be judged here and nothing is required.
 	 */
 	if (have && b.state == GS_BUILD_ABSENT && !b.record_read && (slash = strrchr(b.record, '/')) &&
@@ -495,12 +478,12 @@ static void build_inputs(struct tally *t, const struct gs_diag_opts *o, int live
 	if (display && (!companion || !nvkms))
 		check(t, lvl, "%s is the boot display GPU, so install builds the modules for the host console, and that\n"
 		      "       build needs two more inputs:%s%s\n"
-		      "       Pass them to setup or install, or use --no-display to build without these modules", bdf,
-		      companion ? "" : "\n         --companion-file PATH (or --companion-source DIR): the Linux driver package",
+		      "       Give setup NVIDIA's download and the source, or use --display=off to build without these modules", bdf,
+		      companion ? "" : "\n         --vgpu-bundle PATH: NVIDIA's vGPU software download, for its Linux driver package",
 		      nvkms ? "" : "\n         --nvkms-source PATH: NVIDIA's public kernel module source");
 	else if (host_cuda && !companion)
-		check(t, lvl, "host CUDA is selected, and its build needs the Linux driver package: pass --companion-file PATH\n"
-		      "       (or --companion-source DIR) to setup or install, or use --no-host-cuda");
+		check(t, lvl, "host CUDA is selected, and its build needs the Linux driver package of NVIDIA's download: give setup\n"
+		      "       --vgpu-bundle PATH, or use --host-cuda=off");
 }
 
 /*
@@ -508,31 +491,29 @@ static void build_inputs(struct tally *t, const struct gs_diag_opts *o, int live
  * accepts their version, and a display server that runs on them draws with them. Nothing here fails the checks for
  * a host with host_desktop=off that has no such files.
  */
-static void desktop_checks(struct tally *t, const struct gs_config *cfg, const struct gs_build *b, int want_display)
+static void desktop_checks(struct tally *t, const struct gs_build *b, int want)
 {
 	char dir[GS_PATH_MAX], version[32], bad[GS_PATH_MAX], text[2 * GS_PATH_MAX], server[512], loaded[256];
-	int want = cfg->host_desktop != GS_DESKTOP_OFF && want_display;
 	int state = gs_nvlibs_state(&gs_nvset_desktop, GS_MANIFEST, dir, sizeof(dir), version, sizeof(version), bad, sizeof(bad));
 	int ret = gs_nvlibs_line(&gs_nvset_desktop, GS_MANIFEST, want, gs_run_capture, text, sizeof(text));
 
 	if (ret) {
-		const char *lvl = ret == 1 ? "OK" : ret == 2 ? "INFO" : state == 1 ? "WARN" :
-				  state == 0 && cfg->host_desktop == GS_DESKTOP_AUTO ? "INFO" : "FAIL";
+		const char *lvl = ret == 1 ? "OK" : ret == 2 ? "INFO" : state == 1 ? "WARN" : "FAIL";
 
 		check(t, lvl, "host desktop libraries: %s", text);
 	}
 	if (!state)
 		return;
 	if (b->driver_version[0] && strcmp(b->client_accept[0] ? b->client_accept : b->driver_version, version) != 0)
-		check(t, want ? "FAIL" : "WARN", "host desktop: the libraries are %s and the installed driver build accepts %s; programs will be "
-		      "refused by the driver. Run `sudo ./geforce-sriov install --companion-file PATH` again with the Linux driver package",
+		check(t, want ? "FAIL" : "WARN", "host desktop: the libraries are %s and the installed driver build accepts %s, so the driver "
+		      "refuses programs. Run in the source folder: sudo ./geforce-sriov setup --vgpu-bundle PATH with NVIDIA's vGPU software of that version",
 		      version, b->client_accept[0] ? b->client_accept : b->driver_version);
 	else if (b->client_accept[0])
 		check(t, "OK", "host desktop: NVIDIA's driver accepts programs of version %s (this build)", b->client_accept);
 	if (want) {
 		char line[1024];
 		int stale = gs_loaded_line(GS_LIVE_SYSFS, b, loaded, sizeof(loaded));
-		int sv = gs_desktop_servers(GS_LIVE_PROC, server, sizeof(server));
+		int sv = gs_desktop_servers(GS_LIVE_SYSFS, GS_LIVE_PROC, server, sizeof(server));
 		int lv = gs_desktop_draw_line(sv, server, stale, loaded, line, sizeof(line));
 
 		if (lv)
@@ -541,8 +522,8 @@ static void desktop_checks(struct tally *t, const struct gs_config *cfg, const s
 }
 
 /*
- * Doctor's line for the vGPU plugin nvidia-vgpu-mgr loads, with activate's verdict: OK for the patched
- * plugin copy, else a warning with the reason. Before the driver step has run here (no record and no
+ * Doctor's line for the vGPU plugin nvidia-vgpu-mgr loads, with activate's verdict: OK for the patched plugin copy, else
+ * FAIL with the reason (activate refuses it). Before the driver step has run here (no record and no
  * install manifest beside it, as for the build line) the stock plugin is expected, so that is noted only.
  */
 static void plugin_checks(struct tally *t, const char *path, const char *record)
@@ -556,16 +537,16 @@ static void plugin_checks(struct tally *t, const char *path, const char *record)
 		    !gs_exists(manifest);
 
 	if (r) {
-		check(t, fresh ? "INFO" : "WARN", "cannot read the vGPU plugin %s (from NVIDIA's host package): %s", path,
+		check(t, fresh ? "INFO" : "FAIL", "cannot read the vGPU plugin %s (from NVIDIA's host package): %s", path,
 		      strerror(-r));
 		return;
 	}
-	if (!gs_plugin_verdict(path, real, sha, why, sizeof(why))) {
-		check(t, "OK", "vGPU plugin %s -> %s: the patched plugin copy", path, real);
+	if (!gs_plugin_verdict(record, path, real, sha, why, sizeof(why))) {
+		check(t, "OK", "vGPU plugin %s -> %s: %s", path, real, gs_plugin_kind());
 		return;
 	}
 	n = strcspn(why, "\n");
-	check(t, fresh ? "INFO" : "WARN", "%.*s", (int)n, why);
+	check(t, fresh ? "INFO" : "FAIL", "%.*s", (int)n, why);
 	if (why[n])
 		print_indented("       ", why + n + 1);
 	if (fresh)
@@ -677,17 +658,18 @@ static void boot_checks(struct tally *t, const struct gs_diag_opts *o, int live,
 	const char *found = NULL;
 	size_t len;
 
-	if (units && gs_unit_file_present(GS_UNIT_ACTIVATE))
-		check(t, "OK", "%s is installed", GS_UNIT_ACTIVATE);
+	/* The two boot units are one activation: both installed, or the activation is not. */
+	if (units && gs_unit_file_present(GS_UNIT_ACTIVATE) && gs_unit_file_present(GS_UNIT_ACTIVATE_FINISH))
+		check(t, "OK", "%s and %s are installed", GS_UNIT_ACTIVATE, GS_UNIT_ACTIVATE_FINISH);
 	else if (units && fresh)
-		check(t, "INFO", "%s is not installed yet; install installs it", GS_UNIT_ACTIVATE);
+		check(t, "INFO", "%s is not installed yet; setup installs it", GS_UNIT_ACTIVATE);
 	else if (units)
-		check(t, "WARN", "%s is not installed: nothing brings the GPUs up at boot; `geforce-sriov install` installs it",
+		check(t, "WARN", "%s is not installed: nothing brings the GPUs up at boot. Run: " GS_NEXT_SETUP,
 		      GS_UNIT_ACTIVATE);
 	if (live && gs_exists(GS_UNIT_WANTS_LIVEPATCH))
 		check(t, "OK", "%s is enabled: the livepatch loads before udev", GS_UNIT_LIVEPATCH);
 	else if (live && fresh)
-		check(t, "INFO", "%s is not enabled yet; install enables it once GPUs are selected", GS_UNIT_LIVEPATCH);
+		check(t, "INFO", "%s is not enabled yet; setup enables it once GPUs are selected", GS_UNIT_LIVEPATCH);
 	else if (live)
 		check(t, "WARN", "%s is not enabled: the livepatch would load after NVIDIA binds the PF", GS_UNIT_LIVEPATCH);
 	/* The alias overrides stop udev from loading NVIDIA's driver; only the activate unit's first step loads it then. */
@@ -700,8 +682,8 @@ static void boot_checks(struct tally *t, const struct gs_diag_opts *o, int live,
 		if (mdir && (live || o->unit_dir) && wants[0] && !gs_exists(wants) &&
 		    !gs_pathf(p, sizeof(p), "%s/%s", mdir, strrchr(GS_AUTOLOAD_PATH, '/') + 1) && gs_exists(p))
 			check(t, "WARN", "%s stops udev from loading NVIDIA's driver, and %s, whose first step loads it at boot instead, "
-			      "is not enabled. This host will start without NVIDIA's driver. Run `geforce-sriov install "
-			      "--device BDF` to select a GPU and enable the units, or `geforce-sriov uninstall` to remove "
+			      "is not enabled. This host will start without NVIDIA's driver. Run: " GS_NEXT_SETUP " "
+			      "to select a GPU and enable the units, or sudo geforce-sriov uninstall to remove "
 			      "the file.", p, GS_UNIT_ACTIVATE);
 	}
 	for (size_t k = 0; units && k < (o->unit_dir ? 1u : sizeof(gs_unit_dirs) / sizeof(gs_unit_dirs[0])); k++) {
@@ -720,17 +702,17 @@ static void boot_checks(struct tally *t, const struct gs_diag_opts *o, int live,
 		check(t, ready ? "OK" : "WARN", "%s %s", found, ready ? "admits vgpud with `check --daemon-ready`" :
 		      "starts vgpud without `check --daemon-ready`: replace it with the package's drop-in");
 	} else if (units && fresh) {
-		check(t, "INFO", "no vgpud drop-in yet; install writes nvidia-vgpud.service.d/%s", GS_VGPUD_DROPIN_NAME);
+		check(t, "INFO", "no vgpud drop-in yet; setup writes nvidia-vgpud.service.d/%s", GS_VGPUD_DROPIN_NAME);
 	} else if (units) {
-		check(t, "WARN", "no vgpud drop-in found: vgpud may start before the VFs are configured; "
-		      "`geforce-sriov install` writes nvidia-vgpud.service.d/%s", GS_VGPUD_DROPIN_NAME);
+		check(t, "WARN", "no vgpud drop-in found: vgpud may start before the VFs are configured. "
+		      "Run: " GS_NEXT_SETUP " (it writes nvidia-vgpud.service.d/%s)", GS_VGPUD_DROPIN_NAME);
 	}
 }
 
 /*
  * 1 when install has not run on this host: no build record and no install manifest beside it
  * (GS_STATE_DIR). What install puts in place is then not missing, only not there yet, so the checks note
- * it instead of warning. After an install, and after `install --driver=skip`, the manifest is there.
+ * it instead of warning. After an install, and after `install --skip-driver`, the manifest is there.
  */
 static int host_fresh(const struct gs_diag_opts *o, int live)
 {
@@ -823,14 +805,35 @@ static void laptop_host_checks(struct tally *t, const struct gs_diag_opts *o, in
 		      file);
 	else if (mpd)
 		for (i = 0; i < n; i++)
-			check(t, "WARN", "%s: nvidia may power off this GPU: set options nvidia "
-			      "NVreg_DynamicPowerManagement=0 (docs/laptops.md#d3cold)", laptops[i].str);
+			check(t, "WARN", "%s: NVIDIA's driver may power off this GPU: set options nvidia "
+			      "NVreg_DynamicPowerManagement=0 (" GS_DOCS_URL "laptops.md#d3cold)", laptops[i].str);
 	if (units && sleep_masked(units))
 		check(t, "OK", "laptop host: system sleep is blocked (sleep.target is masked)");
 	else if (units)
 		for (i = 0; i < n; i++)
-			check(t, "WARN", "%s: suspend is not blocked; sleep powers off this GPU (docs/laptops.md#d3cold)",
+			check(t, "WARN", "%s: suspend is not blocked; sleep powers off this GPU (" GS_DOCS_URL "laptops.md#d3cold)",
 			      laptops[i].str);
+}
+
+/*
+ * NVIDIA's kernel module type. Before install (pre): NVIDIA's open modules loaded refuse the install, and an installed open
+ * module is replaced by NVIDIA's installer. After it: the open modules loaded are a warning. release: the kernel the installed
+ * module is looked up for.
+ */
+static void module_rows(struct tally *t, int pre, const char *release)
+{
+	enum gs_nv_module loaded = gs_nv_module_loaded(gs_run_capture);
+	char text[1024];
+
+	if (pre && gs_open_module_gate(loaded, 0, NULL, text, sizeof(text))) {
+		fputs(text, stdout);
+		check(t, "FAIL", "NVIDIA's open kernel modules are loaded; see the message above");
+	} else if (loaded == GS_NV_MODULE_OPEN) {
+		check(t, "WARN", "NVIDIA's open kernel modules are loaded, and this package uses NVIDIA's proprietary module");
+	}
+	if (pre && release[0] && gs_nv_module_installed(release, gs_run_capture) == GS_NV_MODULE_OPEN)
+		check(t, "INFO", "the installed nvidia module for %s is NVIDIA's open one; install runs NVIDIA's installer with "
+		      "--kernel-module-type=proprietary", release);
 }
 
 int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
@@ -845,13 +848,17 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 	const struct gs_addr *isel;
 	char err[512], p[GS_PATH_MAX], ver[64] = "";
 	unsigned int n, i, nisel, nlaptops;
-	int id_on, id_force;
 	int pre = mode == GS_HOSTCHECK_PRE, post = !pre;
+	struct gs_config sel;
+	struct gs_build jbs;
+	const struct gs_build *jb;
+	struct gs_livepatch_plan plan;
+	int lp;
 
 	t.post = post;
 	if (pre)
-		printf("geforce-sriov %s: checks before install (sysfs root %s%s)\n", GS_VERSION, sysroot,
-		       live ? "" : ", diagnostic fixture: host checks skipped");
+		printf("geforce-sriov %s: checking this host before install (nothing changes)%s%s\n", GS_VERSION,
+		       live ? "" : "\ndiagnostic fixture root, host checks skipped: ", live ? "" : sysroot);
 	else
 		t.head = "\nOther host checks (OK lines are not shown):\n";
 	if (gs_diag_config(o, &cfg, &cfg_path, err, sizeof(err))) {
@@ -861,13 +868,17 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 	} else if (pre && !cfg_path) {
 		check(&t, "INFO", "config: not read (fixture root; pass --config)");
 	} else if (pre && !cfg.present) {
-		check(&t, "INFO", "config: %s absent; %s", cfg_path,
-		      o->ndevices ? "the selected devices come from --device" : "defaults apply and no device is selected");
+		check(&t, "INFO", "%s", o->ndevices ? "no config yet; the GPUs come from --device" :
+		      "no GPU selected yet; setup or --device ADDRESS selects one");
 	} else if (cfg_path && cfg.present) {
-		if (pre)
-			check(&t, "OK", "config: %s: %u device(s) selected; display=%s host_cuda=%s ari=%s msix=%s vfs=%u%s identity=%s",
-			      cfg_path, cfg.nbdfs, gs_display_mode_name(cfg.display), gs_sw_name(cfg.host_cuda), gs_sw_name(cfg.ari), gs_sw_name(cfg.msix),
-			      gs_config_vfs(&cfg), cfg.vfs ? "" : " (default)", cfg.identity == GS_SW_ON ? "on" : "off");
+		if (pre) {
+			char vfs[GS_PF_VFS_STR_SIZE];
+
+			gs_config_vfs_text(&cfg, vfs, sizeof(vfs));
+			check(&t, "OK", "config: %s: %u GPU%s selected; host console %s, host CUDA %s, ARI %s, MSI-X %s, VF count %s%s",
+			      cfg_path, cfg.nbdfs, cfg.nbdfs == 1 ? "" : "s", gs_display_mode_name(cfg.display), gs_sw_name(cfg.host_cuda),
+			      gs_sw_name(cfg.ari), gs_sw_name(cfg.msix), vfs, cfg.vfs ? "" : " (default)");
+		}
 		if (post && live && gs_config_file_safe(cfg_path, err, sizeof(err)))
 			check(&t, "FAIL", "config: %s; activate refuses it", err);
 	}
@@ -876,25 +887,30 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 	/* Like install, --disable-d3cold needs a laptop GPU among the GPUs judged. */
 	if (o->disable_d3cold && !nlaptops)
 		return gs_d3cold_usage();
-	/*
-	 * Identity as the hook will see it: the config's settings or, for a --device selection the
-	 * config does not hold yet, what `install --device` writes (identity=on, identity_force_host=on).
-	 */
+	gs_diag_selection(o, &cfg, &sel);
+	jb = gs_build_judged(o->build, live, &jbs);
+	/* The livepatch is loaded only for a card that hides its capabilities, or one whose VF count it raises. */
+	gs_livepatch_plan(sysroot, &sel, jb, &plan);
+	lp = plan.needed;
+	/* The selection as the hook will see it: the config's bdfs or, for a --device selection the config does not hold yet, that one. */
 	isel = cfg.bdfs;
 	nisel = cfg.nbdfs;
-	id_on = cfg.identity == GS_SW_ON;
-	id_force = cfg.identity_force_host == GS_SW_ON;
 	isrc = cfg_path ? cfg_path : "defaults";
 	if (o->ndevices && !gs_same_selection(o->devices, o->ndevices, cfg.bdfs, cfg.nbdfs)) {
 		isel = o->devices;
 		nisel = o->ndevices;
-		id_on = id_force = 1;
-		isrc = "planned: `install --device` writes identity=on and identity_force_host=on";
+		isrc = "planned: the --device selection";
 	}
 
-	if (!gs_pathf(p, sizeof(p), "%s/kernel/livepatch", sysroot) && gs_exists(p))
+	if (live) {
+		char rel[64] = "";
+
+		gs_read_attr(GS_LIVE_PROC "/sys/kernel/osrelease", rel, sizeof(rel));
+		module_rows(&t, pre, rel);
+	}
+	if (lp && !gs_pathf(p, sizeof(p), "%s/kernel/livepatch", sysroot) && gs_exists(p))
 		check(&t, "OK", "kernel livepatch support present");
-	else
+	else if (lp)
 		check(&t, "FAIL", "kernel: no %s/kernel/livepatch (CONFIG_LIVEPATCH is required)", sysroot);
 	if (post && live && gs_cmdline_noari(GS_LIVE_PROC))
 		check(&t, "INFO", "kernel command line has pci=noari: activate loads %s with ari=0", GS_MODULE_NAME);
@@ -912,17 +928,27 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 	}
 	gs_read_module_state(sysroot, &m);
 	if (!m.loaded && pre)
-		check(&t, "INFO", "module %s not loaded (activate loads it)", GS_MODULE_NAME);
+		check(&t, "INFO", "geforce-sriov kernel module: not loaded (activate loads it)");
 	else if (m.loaded)
-		check(&t, m.lp_ok ? "OK" : "WARN",
-		      "module %s loaded: ari=%s msix=%s vfs=%s bdfs=%s; livepatch %s",
-		      GS_MODULE_NAME, m.ari, m.msix, m.vfs[0] ? m.vfs : "(none)",
-		      m.bdfs[0] ? m.bdfs : "(none)",
-		      !m.lp_present ? "directory missing" : m.lp_ok ? "enabled, transition complete" :
-		      "not enabled or still in transition");
-	if (m.loaded && gs_module_vfs(&m) != gs_config_vfs(&cfg))
-		check(&t, "WARN", "module %s was loaded with vfs=%u, the config has vfs=%u; the new count takes effect at the next boot",
-		      GS_MODULE_NAME, gs_module_vfs(&m), gs_config_vfs(&cfg));
+		check(&t, m.lp_ok ? "OK" : "WARN", "geforce-sriov kernel module: %s (ARI %s, MSI-X %s, %s VFs for %s%s%s%s%s)",
+		      !m.lp_present ? "loaded, but its livepatch directory is missing" : m.lp_ok ? "loaded and active" : "loaded, not active yet",
+		      strcmp(m.ari, "Y") == 0 ? "on" : "off", strcmp(m.msix, "Y") == 0 ? "on" : "off", m.vfs[0] ? m.vfs : "no",
+		      m.bdfs[0] ? m.bdfs : "no GPU", m.bw_bdfs[0] ? "; Blackwell: " : "", m.bw_bdfs[0] ? (m.bw_vfs[0] ? m.bw_vfs : "no") : "",
+		      m.bw_bdfs[0] ? " VFs for " : "", m.bw_bdfs);
+	/* The livepatch is loaded with the count the cards offer, which the config only caps. */
+	if (m.loaded && gs_module_vfs(&m) != plan.vfs)
+		check(&t, "WARN", "the geforce-sriov kernel module was loaded for %u VFs per GPU, and the settings now give %u. This applies at "
+		      "the next boot.", gs_module_vfs(&m), plan.vfs);
+	/* The Blackwell raise the module was loaded with against what the card and the config give now. */
+	if (m.loaded && (strcmp(m.bw_bdfs, plan.bw_bdfs) != 0 || gs_module_bw_vfs(&m) != plan.bw_vfs)) {
+		if (plan.bw_bdfs[0])
+			check(&t, "WARN", "the geforce-sriov kernel module gives %s %u VFs from an earlier setup, and the current settings give "
+			      "%s %u VFs. This applies at the next boot.", m.bw_bdfs[0] ? m.bw_bdfs : "no GPU", gs_module_bw_vfs(&m),
+			      plan.bw_bdfs, plan.bw_vfs);
+		else
+			check(&t, "WARN", "%s has %u VFs from an earlier setup, and the current settings select none. This applies at the "
+			      "next boot.", m.bw_bdfs, gs_module_bw_vfs(&m));
+	}
 
 	if (live) {
 		char where[GS_PATH_MAX];
@@ -932,14 +958,12 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 		int deps_ok = 1;
 		static const char *const deps[] = { "lspci", "setpci" };
 
-		if (post && getuid() != 0)
-			check(&t, "INFO", "not root: config space beyond 64 bytes is unreadable; bridge ARI support unknown");
-		if (post) {
+		if (post && lp) {
 			if (!mod && host_fresh(o, live))
 				check(&t, "INFO", "livepatch module geforce_sriov for the running kernel is not built yet; install builds it with DKMS");
 			else
 				check(&t, mod ? "OK" : "WARN", "livepatch module geforce_sriov for the running kernel %s",
-				      mod ? "installed" : "not found under /lib/modules/$(uname -r) (geforce-sriov install builds it with DKMS)");
+				      mod ? "installed" : "not found under /lib/modules/$(uname -r) (sudo geforce-sriov rebuild builds it with DKMS)");
 		}
 		/* What the driver step needs: headers for the running kernel, a C compiler and make. */
 		if (pre) {
@@ -963,8 +987,16 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 				check(&t, "OK", "make found at %s", p);
 			else
 				check(&t, lvl, "make not found%s", why);
-			const char *nsrc = o->nvidia_source ? o->nvidia_source : gs_nvidia_source_default();
+			const char *nsrc = gs_nvidia_source_default();
 			char npath[GS_PATH_MAX];
+
+			/* An explicit host input is held to its declared version as install holds it (gs_host_input_version): refused there, a FAIL here. */
+			if (o->driver_file) {
+				char hver[64], hwhy[GS_PATH_MAX + 1024];
+
+				if (gs_host_input_version(o->driver_file, hver, sizeof(hver), hwhy, sizeof(hwhy)))
+					check(&t, "FAIL", "%s", hwhy);
+			}
 
 			/* DIR may be the kernel tree or an extracted package root, whose tree is in kernel/. */
 			if (gs_pathf(npath, sizeof(npath), "%s/nvidia/nv-kernel.o_binary", nsrc))
@@ -975,26 +1007,24 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 			if (o->driver_file) {
 				check(&t, "INFO", "NVIDIA's kernel source tree: install extracts it from %s into %s/<version>/kernel",
 				      o->driver_file, GS_NVIDIA_PKG_DIR);
-				if (gs_exists("/sys/module/nouveau"))
-					check(&t, "WARN", "nouveau is loaded: install refuses to run NVIDIA's installer while it is. Put\n"
-					      "       `blacklist nouveau` and `options nouveau modeset=0` in /etc/modprobe.d/blacklist-nouveau.conf,\n"
-					      "       rebuild the initramfs (`update-initramfs -u`, or `dracut -f`) and power the machine off and on");
 			} else if (gs_exists(npath)) {
 				check(&t, "OK", "NVIDIA's kernel source tree found at %s", nsrc);
 			} else {
 				check(&t, mod ? "WARN" : "FAIL",
-				      "%s not found: install needs NVIDIA's %s kernel source tree (/usr/src/nvidia-%s\n"
-				      "       after a DKMS install, else <extracted package>/kernel). Pass `--driver-file PATH` (NVIDIA's\n"
-				      "       .run package) to extract it, `--nvidia-source DIR` to name an extracted tree, or\n"
-				      "       `--driver=skip` to install geforce-sriov alone",
-				      nsrc, gs_default_host_version(), gs_default_host_version());
+				      "%s not found: install needs NVIDIA's R%d kernel source tree (the one /usr/src/nvidia-%d.*\n"
+				      "       after a DKMS install). Give setup NVIDIA's vGPU software download (`--vgpu-bundle PATH`),\n"
+				      "       or pass `--skip-driver` to install geforce-sriov alone",
+				      nsrc, GS_HOST_MAJOR, GS_HOST_MAJOR);
 			}
+			/* nouveau, nova_core or nova loaded (install then refuses to run NVIDIA's installer), or nova not blocked. */
+			if (gs_gpu_driver_conflict("", rel, "       ", hp, sizeof(hp)))
+				check(&t, "WARN", "%s", hp);
 		}
 		/* A kernel that NVIDIA's module was built for and that has no livepatch module boots with no VFs. */
-		if (post) {
+		if (post && lp) {
 			char kernels[512];
 
-			if (gs_kernels_without_livepatch("", GS_STATE_DIR, kernels, sizeof(kernels)))
+			if (gs_kernels_without_module(GS_MODULE_NAME, "", GS_STATE_DIR, kernels, sizeof(kernels)))
 				check(&t, "WARN", "NVIDIA's module is built for %s, but the livepatch module %s is not installed for it, so "
 				      "that kernel boots with no VFs; run `sudo geforce-sriov rebuild --kernel RELEASE` for it",
 				      kernels, GS_MODULE_NAME);
@@ -1004,10 +1034,10 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 		if (dkms && sysctl)
 			check(&t, "OK", "dkms and systemctl found (a live install needs both)");
 		else if (!dkms && sysctl)
-			check(&t, "WARN", "dkms not found: a live `geforce-sriov install` refuses without it%s",
+			check(&t, "WARN", "dkms not found: install refuses without it%s",
 			      mod ? " (the livepatch module is already installed for this kernel)" : "");
 		else
-			check(&t, "WARN", "%s not found: a live `geforce-sriov install`, with or without --device, needs dkms and systemctl%s",
+			check(&t, "WARN", "%s not found: install needs dkms and systemctl%s",
 			      !dkms ? "dkms and systemctl" : "systemctl",
 			      mod ? " (the livepatch module is already installed for this kernel)" : "");
 		{
@@ -1040,8 +1070,8 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 			check(&t, "INFO", "%s not found: install takes it from %s when the package has it; with\n"
 			      "       --accept-nvidia-license, NVIDIA's installer installs it", cfg.sriov_manage, o->driver_file);
 		else
-			check(&t, "WARN", "%s not found: `activate` needs it, from NVIDIA's vGPU host driver package. `geforce-sriov\n"
-			      "       install --driver-file PATH --accept-nvidia-license` installs it", cfg.sriov_manage);
+			check(&t, "WARN", "%s not found: `activate` needs it, from NVIDIA's vGPU host driver package.\n"
+			      "       Run: " GS_NEXT_SETUP " --vgpu-bundle PATH --accept-nvidia-license", cfg.sriov_manage);
 		{
 			int vgpud = gs_unit_file_present("nvidia-vgpud.service");
 			int mgr = gs_unit_file_present("nvidia-vgpu-mgr.service");
@@ -1054,7 +1084,7 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 				      !vgpud ? "nvidia-vgpud.service" : "nvidia-vgpu-mgr.service", o->driver_file);
 			else
 				check(&t, "WARN", "%s not found in systemd's unit directories; without NVIDIA's vGPU daemons no vGPU types appear.\n"
-				      "       `geforce-sriov install --driver-file PATH` copies them from NVIDIA's package. By hand: copy\n"
+				      "       `" GS_NEXT_SETUP " --vgpu-bundle PATH` copies them from NVIDIA's package. By hand: copy\n"
 				      "       them unchanged to /etc/systemd/system and run `systemctl daemon-reload`",
 				      !vgpud && !mgr ? "nvidia-vgpud.service and nvidia-vgpu-mgr.service" :
 				      !vgpud ? "nvidia-vgpud.service" : "nvidia-vgpu-mgr.service");
@@ -1072,11 +1102,10 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 		if (post) {
 			gs_nvidia_version(GS_LIVE_PROC, ver, sizeof(ver));
 			if (ver[0]) {
-				int known = 0;
-
-				for (i = 0; i < GS_HOOK_DRIVER_VERSION_COUNT; i++)
-					known |= strcmp(ver, gs_hook_driver_versions[i]) == 0;
-				check(&t, known || !id_on ? "INFO" : "WARN",
+				char *dot;
+				long major = strtol(ver, &dot, 10);
+				int known = dot != ver && *dot == '.' && major == GS_HOOK_DRIVER_MAJOR;
+				check(&t, known || !nisel ? "INFO" : "WARN",
 				      "NVIDIA driver %s loaded%s", ver,
 				      known ? "; the identity hook acts on this version" :
 				      "; the identity hook passes this version through unchanged");
@@ -1088,7 +1117,7 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 	if (post)
 		boot_checks(&t, o, live, host_fresh(o, live));
 	if (o->modprobe_dir || live)
-		modprobe_checks(&t, o->modprobe_dir ? o->modprobe_dir : "/etc/modprobe.d");
+		modprobe_checks(&t, o->modprobe_dir ? o->modprobe_dir : "/etc/modprobe.d", gs_host_has_blackwell(sysroot));
 	if (post && (o->plugin || live))
 		plugin_checks(&t, o->plugin ? o->plugin : gs_plugin_link(),
 			      o->build && o->build->record ? o->build->record : GS_DRIVER_BUILD);
@@ -1105,7 +1134,7 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 		if (o->host_cuda_set)
 			cfg.host_cuda = o->host_cuda ? GS_SW_ON : GS_SW_OFF;
 		if (o->host_desktop_set)
-			cfg.host_desktop = o->host_desktop ? GS_DESKTOP_ON : GS_DESKTOP_OFF;
+			cfg.host_desktop = (enum gs_host_desktop)o->host_desktop;
 		for (i = 0; i < n; i++) {
 			struct gs_card c;
 
@@ -1113,20 +1142,18 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 			if (c.present && c.boot_vga == 1 && !boot_display)
 				boot_bdf = devs[i].str;
 			boot_display |= c.present && c.boot_vga == 1;
-			/* The display build follows the KMS rule: the console card, or another KMS card when its inputs are given. */
-			needs_build |= c.present && gs_display_kms(&cfg, &c, NULL) &&
-				       (gs_display_console(&cfg, &c) ||
-					gs_display_inputs(live ? GS_INPUTS_DIR : NULL, o->companion_file, o->companion_source,
-							  o->nvkms_source));
+			/* The display build follows the console rule: the boot display GPU only. */
+			needs_build |= c.present && gs_display_console(&cfg, &c);
 		}
 		/* What the config asks for against what the installed build provides. */
 		want_display = cfg.display != GS_DISPLAY_OFF && needs_build;
 		if (pre && !o->skip_driver)
-			build_inputs(&t, o, live, want_display, cfg.host_cuda == GS_SW_ON, boot_bdf, cfg.nbdfs || o->ndevices);
+			build_inputs(&t, o, live, want_display, cfg.host_cuda == GS_SW_ON, boot_bdf,
+				     cfg.nbdfs || o->ndevices);
 		if (post && gs_build_identity(o->build, live, &b)) {
 			/*
 			 * No record and no install manifest beside it (GS_STATE_DIR): install has not run here, or
-			 * uninstall removed it, and install runs the driver step. After `install --driver=skip` the
+			 * uninstall removed it, and install runs the driver step. After `install --skip-driver` the
 			 * manifest stays, and so does the usual line.
 			 */
 			slash = strrchr(b.record, '/');
@@ -1151,35 +1178,25 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 					      "that is given one of them does not start; `sudo geforce-sriov activate` creates them", list);
 				}
 			}
-			if (live && b.display == 1) {
-				struct gs_loaded_patch_result lp;
-
-				gs_loaded_patch_verify(GS_LIVE_PROC, &b, &lp);
-				check(&t, lp.state == GS_LOADED_MATCH ? "OK" :
-				      lp.state == GS_LOADED_MISMATCH ? "FAIL" : "WARN",
-				      "loaded display patch: %s%s%s", lp.state == GS_LOADED_MATCH ? "MATCH" :
-				      lp.state == GS_LOADED_MISMATCH ? "MISMATCH" : "UNKNOWN",
-				      lp.why[0] ? ": " : "", lp.why);
-			}
 			if (b.display >= 0) {
 				if (want_display && !b.display)
-					check(&t, "FAIL", "display=%s asks for the display build, and the installed build has none; "
-					      "run `sudo geforce-sriov install` again with --companion-file and --nvkms-source", gs_display_mode_name(cfg.display));
+					check(&t, "FAIL", "host console: on, but the installed build lacks its modules. Run `sudo geforce-sriov rebuild` "
+					      "(it uses the packages an earlier install kept), or in the source folder `sudo ./geforce-sriov setup "
+					      "--vgpu-bundle PATH --nvkms-source PATH`");
 			} else if (want_display && b.record_read) {
-				check(&t, "WARN", "display is requested and the build record does not say whether the display "
-				      "stack is installed; run `sudo geforce-sriov install` again to record it");
+				check(&t, "WARN", "host console: unknown whether its modules are installed. Run: sudo geforce-sriov rebuild");
 			}
 			if (b.host_cuda >= 0 && cfg.host_cuda && !b.host_cuda)
-				check(&t, "FAIL", "host_cuda=on asks for host CUDA, and the installed build has no nvidia-uvm; "
-				      "run `sudo geforce-sriov install` again with --companion-file");
+				check(&t, "FAIL", "host CUDA: on, but the installed build lacks it (nvidia-uvm). Run `sudo geforce-sriov rebuild` "
+				      "(it uses the package an earlier install kept), or in the source folder `sudo ./geforce-sriov setup --vgpu-bundle PATH`");
 			/* NVIDIA's graphics libraries for the host desktop, and the driver build that has to accept them. */
 			if (live)
-				desktop_checks(&t, &cfg, &b, want_display);
+				desktop_checks(&t, &b, gs_desktop_libs_wanted(sysroot, &cfg, want_display));
 		}
 	}
 
 	if (pre && n == 0)
-		check(&t, "WARN", "no NVIDIA display function found (%s)", source);
+		check(&t, "WARN", "no NVIDIA GPU found");
 
 	for (i = 0; i < n; i++) {
 		struct gs_card c;
@@ -1237,17 +1254,16 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 		gs_card_inspect(sysroot, &devs[i], &c);
 		if (c.present) {
 			if (pre) {
-				printf("  id 10de:%04x subsystem %04x:%04x class 0x%06x driver %s boot_vga %d iommu_group %s\n",
+				printf("  10de:%04x (subsystem %04x:%04x, class %06x), driver %s, boot GPU %s, IOMMU group %s\n",
 				       c.device, c.subvendor, c.subdevice, c.class_code, c.driver[0] ? c.driver : "none",
-				       c.boot_vga, c.iommu_group[0] ? c.iommu_group : "none");
-				printf("  display: boot_vga=%d, requested=%s, effective=%s\n", c.boot_vga, gs_display_mode_name(cfg.display),
-				       gs_display_kms(&cfg, &c, NULL) ?
-				       (gs_display_console(&cfg, &c) ? "on (the boot display)" : "on") :
-				       cfg.display == GS_DISPLAY_ON ? "off (the display modules are not used for this card)" :
-				       "off");
+				       c.boot_vga == 1 ? "yes" : c.boot_vga == 0 ? "no" : "unknown", c.iommu_group[0] ? c.iommu_group : "none");
+				printf("  host console: %s\n", gs_display_console(&cfg, &c) ? "on (the boot GPU)" : "off");
 			}
-			if (c.entry)
-				entry_checks(&t, &c, &cfg);
+			if (c.entry) {
+				struct gs_build bd;
+
+				entry_checks(&t, &c, &cfg, gs_build_identity(o->build, live, &bd) && bd.state == GS_BUILD_MATCHES);
+			}
 			if (c.entry && c.entry->laptop) {
 				char lost[2][256];
 				unsigned int nlost = gs_laptop_lost(sysroot, &c, lost);
@@ -1256,30 +1272,43 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 					check(&t, "WARN", "%s", lost[k]);
 			}
 			if (pre && c.bridge_is_pci)
-				printf("  bridge %s power/control=%s runtime_status=%s ARI forwarding supported=%s\n",
-				       c.bridge.str, c.bridge_pm[0] ? c.bridge_pm : "?", c.bridge_rt[0] ? c.bridge_rt : "?",
-				       c.bridge_ari_fwd_supported < 0 ? "unknown" :
-				       c.bridge_ari_fwd_supported ? "yes" : "no");
+				printf("  PCIe bridge %s: %s; ARI support %s\n", c.bridge.str,
+				       strcmp(c.bridge_rt, "active") == 0 ? "powered" : c.bridge_rt[0] ? c.bridge_rt : "power state unknown",
+				       c.bridge_ari_fwd_supported < 0 ? "unknown (run as root to check)" : c.bridge_ari_fwd_supported ? "yes" : "no");
 			if (pre && c.has_sriov)
-				printf("  sriov_totalvfs=%u sriov_numvfs=%u ari_enabled=%d\n", c.totalvfs, c.numvfs,
-				       c.ari_enabled);
+				printf("  SR-IOV: up to %u VFs, %u now, ARI %s\n", c.totalvfs, c.numvfs,
+				       c.ari_enabled > 0 ? "on" : c.ari_enabled == 0 ? "off" : "unknown");
 			if (c.bridge_ari_fwd_supported == 0 && cfg.ari != GS_SW_OFF)
-				check(&t, "WARN", "%s: the bridge does not support ARI forwarding; ari=on has no effect there",
+				check(&t, "WARN", "%s: the bridge does not support ARI forwarding, so ARI has no effect there",
 				      c.pf.str);
 			if (c.bar0_assigned == 0)
-				check(&t, "WARN", "%s: BAR0 is not assigned, so the card is unusable this boot. Do not rescan again; " BAR_REMEDY,
-				      c.pf.str);
-			if (c.has_sriov && c.vf_bars_assigned == 0)
-				check(&t, "WARN", "%s: no VF BAR is assigned: enabling VFs fails with \"not enough MMIO resources for SR-IOV\"; " BAR_REMEDY,
-				      c.pf.str);
+				check(&t, "WARN", "%s: the system did not reserve the GPU's address space (BAR0), so the GPU cannot be used this boot. "
+				      "Do not rescan again; " BAR_REMEDY, c.pf.str);
+			if (c.has_sriov && c.vf_bars_assigned == 0 && c.entry && gs_generation_host_totalvfs_patch(c.entry->generation) &&
+			    c.bridge_is_pci && c.rescan_present && c.nothers == 0) {
+				check(&t, "INFO", "%s: no address space is reserved for the VFs yet: activation wakes %s, removes the GPU's functions and rescans its bus once, which grows the bridge window; "
+				      "it refuses, with the window it found, only when the grown window still does not hold the VFs", c.pf.str, c.bridge.str);
+			} else if (c.has_sriov && c.vf_bars_assigned == 0) {
+				struct gs_rp_guard rp;
+				char text[768];
+
+				if (c.entry && gs_generation_host_totalvfs_patch(c.entry->generation)) {
+					gs_root_port_guard(sysroot, &c, &rp);
+					gs_root_port_text(&rp, text, sizeof(text));
+				} else {
+					snprintf(text, sizeof(text), "%s", BAR_REMEDY);
+				}
+				check(&t, "WARN", "%s: no VF BAR is assigned: enabling VFs fails with \"not enough MMIO resources for SR-IOV\"; %s",
+				      c.pf.str, text);
+			}
 			iommu_checks(&t, sysroot, &c);
 			{
 				char vf1[GS_BDF_STR_SIZE];
 				unsigned int nshare = vfs_sharing_pf_group(sysroot, &c, vf1, sizeof(vf1));
 
 				if (nshare)
-					check(&t, "WARN", "%s: %u enabled VF(s), first %s, share IOMMU group %s with the PF: they are not isolated from the PF, and VFIO may refuse them",
-					      c.pf.str, nshare, vf1, c.iommu_group);
+					check(&t, "WARN", "%s: %u enabled VF%s, first %s, share IOMMU group %s with the PF: they are not isolated from the PF, and VFIO may refuse them",
+					      c.pf.str, nshare, nshare == 1 ? "" : "s", vf1, c.iommu_group);
 			}
 			if (c.msix_linked >= 0)
 				check(&t, (c.msix_linked || !m.loaded) ? "INFO" : "WARN",
@@ -1292,10 +1321,10 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 
 				if (r == 0) {
 					if (pre)
-						printf("  display/KMS: %s%s%s%s, %u fb/DRM device(s) on it\n",
+						printf("  boot display: %s%s%s%s, %u display device%s on it\n",
 						       disp.fw[0] ? disp.fw : "no firmware framebuffer", disp.fw[0] ? " (" : "",
 						       disp.fw[0] ? (disp.fw_driver[0] ? disp.fw_driver : "unbound: released") : "",
-						       disp.fw[0] ? ")" : "", disp.nconsumers);
+						       disp.fw[0] ? ")" : "", disp.nconsumers, disp.nconsumers == 1 ? "" : "s");
 					if (disp.nconsumers)
 						check(&t, "INFO", "%s: display clients hold the card; activation needs them gone (and asks "
 						      "before it stops a display manager)", c.pf.str);
@@ -1309,25 +1338,43 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 			}
 		}
 		if (!c.present || !c.entry) {
-			check(&t, "FAIL", "%s: selected GPU is absent or not in the device table", c.pf.str);
+			check(&t, "FAIL", "%s: this selected GPU is not found or not supported", c.pf.str);
 		} else if (c.driver[0] && strcmp(c.driver, "nvidia") != 0) {
 			check(&t, "FAIL", "%s: bound to %s, not nvidia", c.pf.str, c.driver);
 		} else {
 			struct gs_host h = { .sys = sysroot, .proc = live ? GS_LIVE_PROC : NULL };
 			struct gs_resource_fit fit;
 
-			if (gs_resource_fit_assess(&h, &c, gs_config_vfs(&cfg), &fit))
+			unsigned int want = gs_config_vfs_for(&cfg, c.pf.str), fit_vfs = want;
+			struct gs_bw_raise raise;
+			char rline[640];
+
+			/* A Blackwell card is judged for the count it presents: the raised count, else its own TotalVFs when the raise has no room. */
+			gs_blackwell_raise(&h, &cfg, jb, &c, &raise);
+			if (raise.state == GS_BW_RAISE)
+				fit_vfs = raise.count;
+			else if ((raise.state == GS_BW_NO_ROOM || raise.state == GS_BW_UNKNOWN) && raise.hw)
+				fit_vfs = raise.hw;
+			/* After install a build for fewer VFs fails the host (only a new install fixes it); before install it is what install fixes. */
+			if (gs_bw_raise_line(&raise, rline, sizeof(rline)))
+				check(&t, post && gs_bw_driver_short(&raise) ? "FAIL" : raise.state == GS_BW_RAISE ? "INFO" : "WARN", "%s: %s", c.pf.str, rline);
+			if (gs_resource_fit_assess(&h, &c, fit_vfs, &fit))
 				check(&t, "FAIL", "%s: resource assessment failed", c.pf.str);
+			else if (fit.sizes_unknown)
+				check(&t, "INFO", "%s: address space for %u VFs: their size is not known yet (%s; windows %llu MiB and %llu MiB "
+				      "prefetchable)", c.pf.str, fit.vfs, fit.source, mib(fit.nonprefetch_window), mib(fit.prefetch_window));
+			else if (fit.state == GS_RESOURCE_FIT_OK && !gs_window_rescan_grows(&c, &fit))
+				check(&t, "OK", "%s: enough address space for %u VFs (%s)", c.pf.str, fit.vfs, fit.source ? fit.source : "unknown");
 			else
-				check(&t, fit.state == GS_RESOURCE_FIT_INSUFFICIENT ? "FAIL" :
-				      fit.state == GS_RESOURCE_FIT_UNKNOWN ? "WARN" : "OK",
-				      "%s: VF resources source=%s count=%u nonprefetch need=%llu window=%llu "
-				      "prefetch need=%llu window=%llu", c.pf.str, fit.source ? fit.source : "unknown",
-				      fit.vfs, fit.nonprefetch_need, fit.nonprefetch_window,
-				      fit.prefetch_need, fit.prefetch_window);
-			if (c.has_sriov && gs_check_presented(&c, &cfg, err, sizeof(err)) == 0 && c.numvfs > 0)
-				check(&t, "OK", "%s: SR-IOV presented, VF resources assigned, %u VF(s) enabled", c.pf.str,
-				      c.numvfs);
+				/* VF BARs that only activation can size are information: it sizes them, and judges the window, before it enables a VF. */
+				check(&t, fit.state == GS_RESOURCE_FIT_INSUFFICIENT ? "FAIL" : gs_window_rescan_grows(&c, &fit) ? "INFO" : "WARN",
+				      "%s: %s address space for %u VFs (%s): they need %llu MiB, the window holds %llu MiB; prefetchable %llu MiB, "
+				      "the window holds %llu MiB", c.pf.str, fit.state == GS_RESOURCE_FIT_INSUFFICIENT ? "not enough" :
+				      fit.state == GS_RESOURCE_FIT_UNKNOWN ? "unknown whether there is enough" : "enough",
+				      fit.vfs, fit.source ? fit.source : "unknown", mib(fit.nonprefetch_need), mib(fit.nonprefetch_window),
+				      mib(fit.prefetch_need), mib(fit.prefetch_window));
+			if (c.has_sriov && gs_check_presented(&c, want, err, sizeof(err)) == 0 && c.numvfs > 0)
+				check(&t, "OK", "%s: SR-IOV on, %u VFs enabled", c.pf.str, c.numvfs);
 		else if (pre)
 				check(&t, "INFO", "%s: activation plan: check and stop display clients as needed, load the "
 				      "livepatch and the driver, remove and rescan the empty bus when needed, enable VFs and "
@@ -1353,23 +1400,22 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 			      dp.manager_unit);
 	}
 	{
-		char ada[GS_BDF_STR_SIZE], other[GS_BDF_STR_SIZE];
-		unsigned int gen = 0;
+		char first[GS_BDF_STR_SIZE], other[GS_BDF_STR_SIZE];
+		unsigned int fgen = 0, ogen = 0;
 
-		if (selection_mixes_ada(sysroot, devs, n, ada, other, sizeof(ada), &gen))
-			check(&t, "WARN", "selection mixes Ada (%s) with %s (%s): one host module drives both generations, "
-			      "with %u VFs per card, and one vGPU plugin copy serves both",
-			      ada, gs_generation_name(gen), other, gs_config_vfs(&cfg));
+		if (selection_mixes(sysroot, devs, n, first, &fgen, other, &ogen, sizeof(first)))
+			check(&t, "INFO", "%s and %s GPUs are both selected (%s, %s); that works: one host driver build and one vGPU plugin copy "
+			      "serve both", gs_generation_name(fgen), gs_generation_name(ogen), first, other);
+		if (nisel) {
+			if (pre)
+				printf("\nidentity (%s)\n", isrc);
+			identity_checks(&t, sysroot, isel, nisel);
+		}
 	}
-	if (nisel && !id_on) {
-		check(&t, "INFO", "identity: off (%s): the hook passes every call through, so nvidia-vgpud sees the GeForce IDs and registers no vGPU types for them",
-		      isrc);
-	} else if (nisel) {
-		if (pre)
-			printf("\nidentity (%s)\n", isrc);
-		identity_checks(&t, sysroot, isel, nisel, id_force);
-	}
-	if (pre)
-		printf("\n%u failure(s), %u warning(s)\n", t.fail, t.warn);
+	if (pre && t.fail)
+		printf("\n%u problem%s must be fixed before install (marked FAIL above). Then run: " GS_NEXT_SETUP "\n", t.fail,
+		       t.fail == 1 ? "" : "s");
+	else if (pre)
+		printf("\nNothing blocks the install (%u warning%s above).\n", t.warn, t.warn == 1 ? "" : "s");
 	return t.fail ? GS_EXIT_REFUSED : GS_EXIT_OK;
 }

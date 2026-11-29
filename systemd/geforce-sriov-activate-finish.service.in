@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# geforce-sriov @VERSION@: finish the boot activation after NVIDIA's vGPU daemons.
+# geforce-sriov-activate.service enables the VFs and writes the vGPU type table before nvidia-vgpud and
+# nvidia-vgpu-mgr start, as Proxmox orders its own SR-IOV unit; systemd then starts the daemons once, from
+# NVIDIA's own units (Wants= starts them on a host where they are not enabled). This unit is ordered after
+# them, starts and stops neither, and does what activation does once they run: the display modules,
+# each VF's vGPU type and power, then it removes the activating record.
+# The two units are one activation: `geforce-sriov check` reports NOT READY until this one ends.
+# The activate unit pulls this one in, so enabling that unit is enough. Requires= skips this one when the
+# activate unit failed, and nothing here runs on a skipped boot (geforce_sriov.skip).
+[Unit]
+Description=geforce-sriov: finish activating the selected GPUs
+Requires=geforce-sriov-activate.service
+Wants=nvidia-vgpud.service nvidia-vgpu-mgr.service
+After=geforce-sriov-activate.service nvidia-vgpud.service nvidia-vgpu-mgr.service
+Before=display-manager.service libvirt-guests.service pve-guests.service nvidia-persistenced.service
+ConditionPathExists=/etc/geforce-sriov/config
+ConditionKernelCommandLine=!geforce_sriov.skip
+RequiresMountsFor=/var/lib/geforce-sriov @BINDIR@
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/geforce-sriov activate --after-daemons
+RemainAfterExit=yes
+# The same bound install writes into geforce-sriov-activate.service: an upper bound of the whole activation.
+NotifyAccess=exec
+TimeoutStartSec=@START_TIMEOUT@
+StandardOutput=journal+console
+StandardError=journal+console

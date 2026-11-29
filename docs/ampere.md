@@ -1,35 +1,48 @@
 # Ampere support
 
+This page describes how an Ampere card works with geforce-sriov, for readers who want the details or who combine generations.
+
+## Contents
+
+- [At a glance](#at-a-glance)
+- [How it works](#how-it-works)
+- [Host driver](#host-driver)
+- [Bring-up differences](#bring-up-differences)
+- [Guests and VMs](#guests-and-vms)
+- [Screenshots](#screenshots)
+- [Known limits](#known-limits)
+
 ## At a glance
 
 | Item | Value |
 |---|---|
 | Device IDs | Every Ampere row in [devices.md](devices.md#rows). Example card: `10de:2206` (RTX 3080 20GB) |
-| Laptop GPUs | Supported through the same path as the desktop cards ([Laptop support](laptops.md)). No laptop GPU has been tested |
+| Laptop GPUs | Supported through the same path as the desktop cards ([Laptop support](laptops.md)) |
 | Presented as | RTX A6000, `10de:2230` |
-| VFs per card | 4 |
-| Host driver | NVIDIA vGPU software 19.5 with host driver 580.159.01, proprietary vGPU-KVM build. `NVreg_EnableGpuFirmware=0` runs it on the CPU, so GSP is not used |
-| vGPU plugin | The patched plugin copy geforce-sriov makes from the 580.159.01 stock plugin (SHA-256 `aa4fdeb5…`) |
-| Host module | `nvidia.ko` built from the 580.159.01 object with the three revisions |
-| Linux guest | 580.159.03 |
-| Windows guest | 582.53 |
+| VFs per card | 1 to 4, default 4, or fewer when the card's memory holds fewer vGPUs of its type ([VF](glossary.md#vf)) |
+| Host driver | Any 580.x vGPU host driver (NVIDIA vGPU software 19.x) |
+| vGPU plugin | The patched plugin copy |
+| Host module | `nvidia.ko` with four revisions |
 | Guest setting | `RMSetVgpuGspPluginOffloadMode=0` |
-| Default vGPU type | 525, RTXA6000-2Q, 2048 MiB |
 | Status | supported |
+
+- Host driver: NVIDIA's proprietary vGPU-KVM module, rebuilt by `install`. `NVreg_EnableGpuFirmware=0` runs it on the host CPU.
+- vGPU plugin: the patched plugin copy that geforce-sriov makes from your stock plugin.
+- Host module: `nvidia.ko`, built from your host driver's object with the four revisions, and the display change when the host display is on an Ampere boot GPU.
 
 ## How it works
 
-- NVIDIA's vGPU stack does not list the GeForce cards.
-  geforce-sriov reveals the card's hidden SR-IOV virtual functions (VFs). It presents the card to that stack as the RTX A6000, whatever its model.
-- Ampere uses the same host stack as Ada: three object revisions and the patched plugin copy. See [revisions](driver-patch.md#revisions).
+- NVIDIA's vGPU software does not list the GeForce cards.
+  geforce-sriov reveals the card's hidden SR-IOV virtual functions (VFs) and presents the card to NVIDIA's software as the RTX A6000, whatever its model.
+- Ampere uses the same host driver changes as Ada: four object revisions (scheduler, probe gate, VF count and type table acceptance) and the patched plugin copy. See [Revisions](driver-patch.md#revisions).
   Without the scheduler revision, guest GPU work stalls.
   The VF count revision forces 4 VFs on every card bound to the module, which is the count Ampere uses.
-- The Ada probe-gate revision has no effect on Ampere.
-  It replaces a two-byte conditional jump in an architecture check that rejects an architecture above `0x17`.
-  An Ampere card is architecture `0x17`, so that branch was never taken.
-- The default type, 525 (RTXA6000-2Q), takes 2048 MiB per vGPU.
+- The probe-gate revision, which Ada cards need, has no effect on Ampere.
+  The revision replaces a two-byte conditional jump in an architecture check that rejects any architecture above `0x17`.
+  An Ampere card is architecture `0x17`, so the check accepts it.
+- The default type is the largest type that lets all of the card's VFs run at the same time: 525 (RTXA6000-2Q, 2048 MiB per vGPU) on a 10 GB card, 527 (RTXA6000-4Q, 4096 MiB) on a 20 GB card. See [The default type](configuration.md#the-default-type).
 
-With the default type:
+With the default type on a 10 GB card:
 
 ```mermaid
 flowchart TD
@@ -41,20 +54,17 @@ flowchart TD
 
 ### With the other generation
 
-A host can hold Ampere and Ada cards together.
+A host can hold Ampere, Ada and Blackwell cards together.
 Select each card with its own `--device`. No other setting is needed.
-See [Ada](ada.md#with-the-other-generation) for the Ada side.
+See [Combining generations](devices.md#combining-generations) for the rules.
 
-- One module and one plugin serve both generations, alone or together, with the same bring-up procedure.
-  Both use the patched plugin copy.
-  On 580.159.01, `activate` refuses any plugin other than the patched copy, NVIDIA's stock plugin included.
-  On another host driver version, `activate` prints that the version is **not guaranteed to work** and continues.
-- The module forces four VFs on every card bound to it, so an Ampere card beside an Ada card presents four VFs too.
-- Each generation has its own type: `type_ada` and `type_ampere` in the config, by default 942 on Ada and 525 on Ampere.
-- `--type` is refused on a mixed selection ([commands](configuration.md#commands)).
-  Set the two config keys instead, or narrow `check` to one generation with `--device`.
-- `status` and `install --dry-run` warn when a selection mixes Ada with another generation.
-  Apart from `--type`, nothing refuses a mixed host.
+- One module and one plugin serve every generation, alone or together, with the same bring-up procedure.
+  Every generation uses the patched plugin copy.
+  `activate` refuses any plugin other than the patched copy that the build record names, including NVIDIA's stock plugin.
+- Each generation has its own type IDs. `type.ADDRESS` in the config sets the type of one card. Without it, each card gets its default type.
+- `setup --type N` is refused when the selection holds two generations, and with exit 3 when a selected card does not offer that type.
+  On a mixed host, give each card its own type with `setup --type ADDRESS=N` instead.
+- `status` and `install --dry-run` print a note (INFO) when a selection holds two generations. Nothing refuses the selection.
 - The recovery rule is host-wide. If any card disappears from `lspci` or the host cannot be reached, cold power cycle the whole machine. See [the one rule](recovery.md#the-one-rule).
 
 <a id="choosing-a-profile"></a>
@@ -77,40 +87,26 @@ Its Q types are:
 | 532 | 24Q | 24 GiB |
 | 533 | 48Q | 48 GiB |
 
-NVS-class types are offered too.
-The list is not filtered by the card's memory.
-Set the type with `type_ampere=` in the config. Every VF of the card gets it. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type).
+The card also offers NVS-class types. NVIDIA's daemon offers only the types that fit the card's memory.
+Set the type with `sudo geforce-sriov setup --type ADDRESS=ID`, or with `type.ADDRESS` in the config. Every VF of the card gets it, unless you give each VF its own type with `vf_types.ADDRESS` ([Mixed sizes](configuration.md#mixed-sizes)).
+The vGPUs you run at once must fit in the card's memory together. For example, a 20 GB card holds four `4Q` vGPUs, its default, and a 10 GB card holds four `2Q` vGPUs. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) for the rule.
 
-> [!IMPORTANT]
-> Choose vGPU types that fit your card's physical VRAM.
-> All the vGPUs you run at once must fit in the VRAM together, with some room left over because the host driver uses part of the memory too.
-> For example, four `4Q` vGPUs need 16 GB plus the host driver's share. They fit a 24 GB card and do not fit a 16 GB card.
+## Host driver
 
-## Host stack
+Ampere runs NVIDIA's proprietary vGPU host driver with `NVreg_EnableGpuFirmware=0`, so the driver runs on the host CPU.
 
-`install` applies the NVIDIA changes to copies of your own files:
+`install` patches copies of your own NVIDIA files:
 
-- It applies the three object revisions to a copy of your own `nv-kernel.o_binary`, in order. When an Ada card is selected, it adds one more. A build with the display modules applies the display revision after the last one. It then builds and installs `nvidia.ko` from the output of the last one. See [revisions](driver-patch.md#revisions).
-- It applies the two plugin revisions to a copy of your own `libnvidia-vgpu.so` and points the symlink `libnvidia-vgpu.so` at the plugin copy.
-- It writes the module option.
+- It applies the object revisions, in order, to a copy of your own `nv-kernel.o_binary`. Every host gets the scheduler, probe gate, VF count and type table acceptance revisions. A host with an Ada card selected gets one or two more, and a host with a Blackwell card selected two more. With the host display on an Ampere or Ada boot GPU, the build also gets the display change ([The display change](driver-patch.md#the-display-change)), so changing the display card means a rebuild. `install` then builds and installs `nvidia.ko` from the output of the last revision. See [Revisions](driver-patch.md#revisions).
+- It applies the OpenGL revision to a copy of your own `libnvidia-vgpu.so` and points the `libnvidia-vgpu.so` symlink at the plugin copy.
+- It writes the module option `options nvidia NVreg_EnableGpuFirmware=0` to `/etc/modprobe.d/`, unless a file there already sets it to 0.
 
-`install` checks every step. On 580.159.01 each result must match a recorded SHA-256 digest.
-Another version is built best effort and is **not guaranteed to work**. A file `install` cannot patch is refused with the reason. See [Supported inputs](driver-patch.md#supported-inputs).
-The finished module is compared with your stock module, and any other difference is refused. See [Compare with a stock build](driver-patch.md#compare-with-a-stock-build).
-When no selected GPU is Ada, the VM video memory change is **not** applied.
-On a mixed host the module carries it. See [VM video memory](ada.md#vm-video-memory).
-With `--driver=skip`, you must perform those steps yourself. See [The manual path](driver-patch.md#the-manual-path).
+`install` checks every step. It finds each place to patch by its code, so it takes any 580.x host driver. It refuses a file where it cannot find a place exactly once, and gives the reason. See [Supported inputs](driver-patch.md#supported-inputs).
+It compares the finished module with your stock module and refuses any other difference. See [Compare with a stock build](driver-patch.md#compare-with-a-stock-build).
 
-- Module option: `options nvidia NVreg_EnableGpuFirmware=0`. `install` writes it to
-  `/etc/modprobe.d/` unless a file there already sets it to 0.
-- Plugin: the patched plugin copy, the same one Ada uses. See [Ada host stack](ada.md#host-stack).
-- Use the host and guest driver versions in the [supported software stack](installation.md#supported-software-stack).
-  Other versions are **not guaranteed to work**.
-  `install` builds another host driver version best effort when it finds the code it patches. `setup` asks first, and `--allow-unsupported-driver` answers yes. 580.159.01 is the only confirmed version.
-  On the manual path (`--driver=skip`), `status`, `check` and `activate` print that the host driver is not guaranteed to work and continue.
-- To have `install` take NVIDIA's `.run` package as well, see `--driver-file`,
-  `--accept-nvidia-license` and `--nvidia-source` in
-  [One command from a clean host](installation.md#one-command-from-a-clean-host).
+When no selected GPU is Ada, the VM video memory changes are **not** applied.
+On a mixed host the module carries them, and they act only on Ada cards. See [VM video memory](ada.md#vm-video-memory).
+With `--skip-driver`, you must do those steps yourself. See [The manual path](driver-patch.md#the-manual-path).
 
 The shared module's revisions have these effects on Ampere:
 
@@ -119,30 +115,22 @@ flowchart LR
     scheduler["Scheduler revision"] --> runlist["Avoid scheduler shutdown"]
     probe["Probe gate revision"] --> unchanged["No effect at architecture 0x17"]
     count["VF count revision"] --> vfs["Force four VFs"]
+    table["Type table acceptance revision"] --> types["Accept the scaled type counts"]
 ```
 
 ## Bring-up differences
 
-Ampere follows [Cold boot](installation.md#cold-boot).
-A boot display GPU is handled inside `activate`. It is refused unless the display modules are installed, and the activation transaction hands off its console. See [Boot display GPU](installation.md#boot-display-gpu).
-The same activation and VM-start gates apply:
+Ampere follows [First boot](getting-started.md#first-boot), with the same activation and the same `check` before each VM start. See [activate and the VF power gate](technical-reference.md#activate-and-the-vf-power-gate) for the steps.
 
-```mermaid
-flowchart TD
-    activate["activate"] --> check["check before each VM start"]
-    check --> ready{"check exits 0?"}
-    ready -->|Yes| start["Start VM"]
-    ready -->|No| stop["Do not start VM"]
-```
+`activate` also handles a boot display GPU. With the host display on, it refuses unless the display modules are installed, and then hands the GPU's console to them. With the host display off, the default, it releases the firmware framebuffer before it removes the card. See [Boot display GPU](host.md#boot-display-gpu).
 
 ## Guests and VMs
 
-geforce-sriov installs nothing in a guest.
-Use the drivers in the [supported stack](installation.md#supported-software-stack) and set `RMSetVgpuGspPluginOffloadMode=0`. It is a modprobe option in a Linux guest and a registry DWORD in a Windows guest. See [Guests](installation.md#guests).
+geforce-sriov does not change the guest kernel driver.
+Use the guest drivers of the same NVIDIA vGPU software release as the host driver, and run the [guest tools](vms.md#guest-tools). They set `RMSetVgpuGspPluginOffloadMode=0` and patch a few NVIDIA files in the guest. See [Guests](vms.md#guests) for the steps.
+License each guest with your own NVIDIA license. See [License the guest](getting-started.md#license-the-guest).
 
-Each VF backs one vGPU of the default type.
-Attach it as a plain VFIO device. See [Create a VM](installation.md#create-a-vm).
-You must handle licensing separately.
+Each VF backs one vGPU of the GPU's vGPU type. With the VM stopped, attach a VF with `sudo geforce-sriov vm attach VM`, and use the q35 machine type. See [Create a VM](vms.md#create-a-vm) for what the command writes on Proxmox VE, libvirt and plain QEMU, and for the cases it refuses.
 
 ## Screenshots
 
@@ -151,13 +139,13 @@ All three show an Ampere setup with NVIDIA's vGPU host driver 580.159.01.
 <a href="images/ampere/proxmox-host.png"><img src="images/ampere/proxmox-host.png" width="100%" alt="nvidia-smi on a Proxmox VE host: two Ampere cards and three vGPU processes"></a>
 
 `nvidia-smi` on the Proxmox VE host lists two physical Ampere cards.
-Three vGPUs were running. Each was a 4 GiB vGPU, shown as 4032 MiB in the process list.
+Three vGPUs are running. Each is a 4 GiB vGPU, shown as 4032 MiB in the process list.
 
 <a href="images/ampere/debian-guest.png"><img src="images/ampere/debian-guest.png" width="100%" alt="Debian 12 guest desktop with fastfetch and nvidia-smi showing an RTXA6000-4Q vGPU"></a>
 
 A Debian 12 guest desktop.
 `fastfetch` on the left shows the guest's specs.
-On the right, `nvidia-smi` shows the vGPU as `NVIDIA RTXA6000-4Q` with 4096 MiB and guest driver 580.159.03. A CUDA test program is running on it.
+On the right, `nvidia-smi` shows the vGPU as `NVIDIA RTXA6000-4Q` with 4096 MiB and guest driver 580.159.03. A CUDA test program runs on it.
 
 <a href="images/ampere/windows11-guest.jpg"><img src="images/ampere/windows11-guest.jpg" width="100%" alt="Windows 11 guest with Settings, NVIDIA Control Panel and GPU-Z showing an RTXA6000-4Q vGPU"></a>
 
@@ -166,39 +154,11 @@ Settings > About, the NVIDIA Control Panel and GPU-Z all show the vGPU as `NVIDI
 GPU-Z reports the device as `10DE 2230 - 10DE 14FF`.
 
 The guests see a vGPU profile called `RTXA6000-4Q`, not the GeForce name. geforce-sriov presents the card to NVIDIA's vGPU software as the professional RTX A6000, and the guests get that board's profiles.
-The Windows screenshot was taken in a guest with its own licence setup.
-Licensing is outside this project.
 
-## Performance: vGPU VM vs host
+<a href="images/linux-guest-ampere.png"><img src="images/linux-guest-ampere.png" width="100%" alt="Debian 12 guest with the desktop drawn by the vGPU, fastfetch and nvidia-smi showing an RTXA6000-4Q vGPU"></a>
 
-The same PyTorch benchmark ran on one memory-modded RTX 3080 20GB in two places. One run was on the host, using the card's physical GPU directly. The other was in a VM with one 4 GiB vGPU on the same card.
-Nothing else ran on the card.
-
-| Benchmark | Host (LXC, physical GPU) | VM (vGPU) | VM / host |
-|---|---|---|---|
-| FP32 matmul (TFLOPS) | 20.47 | 20.54 | 1.003 |
-| FP16 matmul, tensor cores (TFLOPS) | 58.35 | 58.54 | 1.003 |
-| Device memory copy (GB/s) | 681.7 | 704.4 | 1.033 |
-
-Each value is the median of three runs.
-A VM / host value above 1 means the VM was faster.
-On matmul, the vGPU in the VM performed within 1% of the host.
-The memory copy was 3% faster in the VM.
-The card's memory clock was 2.7% higher during the VM runs, 9501 MHz against 9251 MHz. That is close to the memory-copy difference.
-
-Method:
-
-- Host: an LXC container on the Proxmox VE host, running CUDA on the card's physical GPU next to
-  NVIDIA's vGPU host driver 580.159.01.
-- VM: one 4 GiB vGPU (`RTXA6000-4Q`) with guest driver 580.159.03.
-- Both sides used the same Debian root file system, the same PyTorch environment, the same four
-  pinned host CPU cores and 8 GiB of memory.
-- Workloads: a 4096 × 4096 matrix multiply in FP32 and in FP16, and a 1 GiB copy within the GPU's memory.
-  Each was timed over a 15 s window, after one warm-up run, and its results were checked.
-- The SM clock was about 1905 MHz throughout. Power stayed at the card's 320 W limit, and the peak
-  temperature was 66 °C. There was no thermal throttling.
+An alternate view of the Debian 12 guest on an Ampere card. The desktop is drawn by the vGPU.
 
 ## Known limits
 
-- `vfs` accepts values from 1 to the card's ceiling: 16 on Ampere and `28b0`, 4 on other Ada cards. NVIDIA's patched driver uses at most 4 VFs per card.
-- NVIDIA's open kernel module, and running the driver on the GPU's own processor (GSP), are not supported.
+- `vfs` accepts values from 1 to 4, and a global `vfs` above 4 is refused naming ARI. The VFs take functions 4 to 7 of the card's slot, because the GPU decodes function numbers 0 to 7 only.

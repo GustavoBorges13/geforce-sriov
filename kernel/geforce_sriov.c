@@ -3,8 +3,9 @@
  * geforce_sriov - livepatch that lets the kernel use the SR-IOV capability of
  * the NVIDIA physical functions (PFs) named in its bdfs parameter, with at
  * most vfs (default GS_DEFAULT_VFS, 4) virtual functions, never more than the
- * card's hardware TotalVFs. Cards are described only by the reviewed table in
- * include/gs_devices.h.
+ * card's hardware TotalVFs. pf_vfs gives a PF its own count (address=N), so
+ * two cards of one host can present different counts. Cards are described only
+ * by the reviewed table in include/gs_devices.h.
  *
  * Three exported vmlinux functions are replaced, in the way
  * samples/livepatch/livepatch-sample.c shows. All replacements are written
@@ -73,6 +74,25 @@
  *   whose hardware TotalVFs is lower (the Ada path) really provides that
  *   many VFs.
  *
+ * Blackwell (blackwell_bdfs, blackwell_vfs): a Blackwell PF keeps its SR-IOV capability in the standard chain, so it needs
+ *   none of the hidden-capability handling above and the module leaves it alone unless the CLI lists it in blackwell_bdfs
+ *   and passes blackwell_vfs, a count the CLI derived for that card from what the built driver can present and what the
+ *   card's address space holds (this module has no default of its own). For such a PF the TotalVFs and InitialVFs words that
+ *   sriov_init() reads (the same pci_read_config_word() replacement) return blackwell_vfs when the card's own value is
+ *   smaller, and the card's own value otherwise; 0 is never raised. No capability header is validated, because the chain
+ *   is the card's own. Before anything is patched the load refuses a PF that is not a Blackwell PF, shows no SR-IOV
+ *   capability, reads TotalVFs 0, has VFs enabled, would get a count that is not above its own TotalVFs, or whose
+ *   blackwell_vfs VFs would not all land on free functions of its bus (gs_vf_geometry_check_fns(): functions 1-7 of its slot, or up to
+ *   function 31 when the port above it forwards ARI, as measured with 8 VFs on functions 2-9). ARI and MSI-X are not touched. The kernel sees the raised count only after the PF is removed
+ *   and rescanned, and the VFs need address space: the PCI core sizes the bridge window above the card at boot and this module
+ *   does not change it, so the CLI checks the fit before it passes a count and never removes a root port.
+ *
+ *   Observation, not a gate of this module (Blackwell, one GeForce RTX 5060 Ti, Linux 7.0): with a build
+ *   of this row the kernel's sriov_totalvfs read the raised count after the PF was removed and rescanned, although the
+ *   card's register still read 1; the open driver build whose RM takes its VF count from the kernel's TotalVFs (patch
+ *   6-blackwell-host-totalvfs) accepted more than one VF and two guests ran at once; the bridge window above the card did
+ *   NOT grow when only the card was removed and rescanned. What the package does with that is decided by the CLI.
+ *
  * MSI-X (msix=1): NVIDIA's CYA bit 0x41C[29] unlinks MSI-X from the
  *   standard chain. At load, for each listed PF whose MSI-X is not linked, the
  *   module validates the MSI-X capability at its table offset, clears that bit,
@@ -85,6 +105,10 @@
  *   restores the bit and refuses the load. A PF reset (FLR, secondary-bus
  *   reset, AER recovery) hides MSI-X again and silently stops the PF's
  *   interrupts until the next cold boot (msix=0 avoids it).
+ *
+ * Counts are fixed at load: vfs, blackwell_vfs and pf_vfs are read-only (0444), like bdfs and blackwell_bdfs. The CLI
+ *   never writes them on a loaded module, and an enabled livepatch module cannot be removed, so a changed count takes
+ *   effect at the next boot.
  *
  * This module never removes, rescans, resets or binds a device. PCI
  * enumeration runs before modules load, so the CLI must remove and rescan each
@@ -161,13 +185,26 @@ MODULE_PARM_DESC(msix, "At load, relink the hidden MSI-X capability of listed PF
 
 static unsigned int vfs = GS_DEFAULT_VFS;
 module_param(vfs, uint, 0444);
-MODULE_PARM_DESC(vfs, "VFs per listed PF, 1-16, at most the card's hardware TotalVFs (default 4: ARI decoding in the GPU does not work, so with more than 4 VFs the module refuses to load if the card's VF layout check fails)");
-static_assert(GS_DEFAULT_VFS == 4 && GS_VFS_MAX == 16); /* the text above */
+MODULE_PARM_DESC(vfs, "VFs per PF of bdfs, 1-4 (Ampere and Ada: no ARI decoding, so the VFs are functions 4-7 of the slot), at most the card's hardware TotalVFs (default 4)");
+static_assert(GS_DEFAULT_VFS == 4 && GS_VFS_CEILING_HIDDEN == 4); /* the text above */
 
 static char *bdfs = "";
 module_param(bdfs, charp, 0444);
 MODULE_PARM_DESC(bdfs, "Required: 1-32 comma-separated PFs dddd:bb:ss.0 as named in /sys/bus/pci/devices (lowercase, function 0). Only these are changed; empty refuses to load");
 static_assert(GS_MAX_PFS == 32 && GS_BDF_LIST_STR_SIZE <= 1024); /* the text above; charp limit */
+
+static unsigned int blackwell_vfs;
+module_param(blackwell_vfs, uint, 0444);
+MODULE_PARM_DESC(blackwell_vfs, "VFs shown to the kernel for the PFs in blackwell_bdfs, 2-16, above the card's own TotalVFs (0, the default: no Blackwell PF is changed). The CLI derives it per host; the load refuses a PF it does not fit");
+static_assert(GS_VFS_MAX == 16); /* the text above */
+
+static char *blackwell_bdfs = "";
+module_param(blackwell_bdfs, charp, 0444);
+MODULE_PARM_DESC(blackwell_bdfs, "Optional: 1-32 comma-separated Blackwell PFs dddd:bb:ss.0 (the format of bdfs) whose TotalVFs and InitialVFs are raised to blackwell_vfs. Needs blackwell_vfs; a PF is in one of the two lists");
+
+static char *pf_vfs = "";
+module_param(pf_vfs, charp, 0444);
+MODULE_PARM_DESC(pf_vfs, "Optional: comma-separated address=N entries (address dddd:bb:ss.0 of a PF in bdfs, N 1-4, or in blackwell_bdfs, N 1-16) that give that PF its own VF count in place of vfs or blackwell_vfs. A PF not named keeps the count of its list");
 
 /*
  * Parsed bdfs and, per PF, the functions of its slot in use at load (bit n =
@@ -177,6 +214,21 @@ static_assert(GS_MAX_PFS == 32 && GS_BDF_LIST_STR_SIZE <= 1024); /* the text abo
 static struct gs_bdf gs_sel[GS_MAX_PFS];
 static unsigned int gs_occupied[GS_MAX_PFS];
 static unsigned int gs_nsel;
+
+/*
+ * The VF count of each listed PF: its entry of pf_vfs, else vfs (gs_sel) or blackwell_vfs (gs_bw_sel). Filled once in init
+ * before the patch is enabled; 0 until then.
+ */
+static unsigned int gs_sel_vfs[GS_MAX_PFS];
+static unsigned int gs_bw_vfs[GS_MAX_PFS];
+
+/*
+ * The Blackwell PFs of blackwell_bdfs and, per PF, where the standard chain holds its SR-IOV capability (read at load).
+ * Written once in init before the patch is enabled.
+ */
+static struct gs_bdf gs_bw_sel[GS_MAX_PFS];
+static u16 gs_bw_pos[GS_MAX_PFS];
+static unsigned int gs_nbw;
 
 /*
  * The NumVFs value the kernel last wrote to each listed PF while it was not
@@ -250,7 +302,7 @@ static const struct gs_device *gs_entry(const struct pci_dev *dev)
 	    PCI_FUNC(dev->devfn) != 0)
 		return NULL;
 	e = gs_device_lookup(dev->device);
-	if (!e || gs_sel_index(dev) < 0)
+	if (!e || !gs_generation_hidden_caps(e->generation) || gs_sel_index(dev) < 0)
 		return NULL;
 	return e;
 }
@@ -369,7 +421,7 @@ static u16 gs_pci_find_ext_capability(struct pci_dev *dev, int cap)
 	if (gs_hidden_ari(dev, e))
 		gs_enable_ari_forwarding(dev);
 	pci_info_ratelimited(dev, KBUILD_MODNAME ": SR-IOV capability at %#x is not linked; using it with at most %u VFs\n",
-			     e->sriov_pos, vfs);
+			     e->sriov_pos, gs_sel_vfs[gs_sel_index(dev)]);
 	return e->sriov_pos;
 }
 
@@ -471,6 +523,44 @@ static void gs_guard_vf_geometry(struct pci_dev *dev, const struct gs_device *e,
 			requested, numvfs, offset, stride, gs_occupied[i], why);
 }
 
+/* The index of @dev in gs_bw_sel, or -1 if it is not a listed Blackwell PF. */
+static int gs_bw_index(const struct pci_dev *dev)
+{
+	unsigned int i;
+
+	if (dev->vendor != PCI_VENDOR_ID_NVIDIA || dev->is_virtfn)
+		return -1;
+	for (i = 0; i < gs_nbw; i++)
+		if (gs_bw_sel[i].domain == (unsigned int)pci_domain_nr(dev->bus) &&
+		    gs_bw_sel[i].bus == dev->bus->number &&
+		    gs_bw_sel[i].devfn == dev->devfn)
+			return (int)i;
+	return -1;
+}
+
+/*
+ * The TotalVFs or InitialVFs word (@where, hardware value in *@val) of a listed Blackwell PF: raised to blackwell_vfs
+ * (gs_vf_raise()). True when @where is one of those two words of such a PF's SR-IOV capability, false for every other read.
+ * The capability must still be where the load found it; otherwise the read is left as it is.
+ */
+static bool gs_bw_raise(const struct pci_dev *dev, int where, u16 *val)
+{
+	int i;
+
+	/* The capability is an extended one: a cheap test before the list. */
+	if (where < PCI_CFG_SPACE_SIZE)
+		return false;
+	i = gs_bw_index(dev);
+	if (i < 0 || (where != gs_bw_pos[i] + PCI_SRIOV_TOTAL_VF &&
+		      where != gs_bw_pos[i] + PCI_SRIOV_INITIAL_VF))
+		return false;
+	if (pci_find_next_ext_capability((struct pci_dev *)dev, 0,
+					 PCI_EXT_CAP_ID_SRIOV) != gs_bw_pos[i])
+		return false;
+	*val = gs_vf_raise(*val, gs_bw_vfs[i]);
+	return true;
+}
+
 /*
  * pci_read_config_word(), plus the TotalVFs/InitialVFs override and the VF
  * layout guard
@@ -488,7 +578,11 @@ static int gs_pci_read_config_word(const struct pci_dev *dev, int where,
 	}
 	ret = pci_bus_read_config_word(dev->bus, dev->devfn, where, val);
 	/* Cheap tests first: this runs for every in-kernel config word read. */
-	if (ret || !gs_watched_offset(where))
+	if (ret)
+		return ret;
+	if (gs_nbw && gs_bw_raise(dev, where, val))
+		return ret;
+	if (!gs_watched_offset(where))
 		return ret;
 
 	e = gs_entry(dev);
@@ -507,7 +601,7 @@ static int gs_pci_read_config_word(const struct pci_dev *dev, int where,
 	    where == pos + PCI_SRIOV_VF_STRIDE)
 		gs_guard_vf_geometry(pdev, e, where, val);
 	else
-		*val = gs_vf_limit(e, *val, vfs);
+		*val = gs_vf_limit(e, *val, gs_sel_vfs[gs_sel_index(pdev)]);
 	return ret;
 }
 
@@ -693,19 +787,22 @@ static int gs_unhide_msix(struct pci_dev *pf, const struct gs_device *e,
 /* ------------------------------------------------------- load-time checks */
 
 /*
- * The functions of @pf's slot that hold a device, as a mask (bit n = function
- * n), the PF itself included. @pf's own VFs are left out: they are the VFs
- * the layout check places. Every reference pci_get_slot() returns is put.
+ * The functions of the bus that hold a device, as a mask (bit n = function n,
+ * n below @fns), the PF itself included. Without ARI @fns is GS_SLOT_FNS and
+ * only the PF's slot counts; with ARI the function number is slot * 8 +
+ * function of the bus. @pf's own VFs are left out: they are the VFs the layout
+ * check places. Every reference pci_get_slot() returns is put.
  */
-static unsigned int gs_slot_occupied(struct pci_dev *pf)
+static unsigned int gs_slot_occupied(struct pci_dev *pf, unsigned int fns)
 {
-	unsigned int fn, mask = 1u << PCI_FUNC(pf->devfn);
+	unsigned int fn, base = fns == GS_SLOT_FNS ? PCI_DEVFN(PCI_SLOT(pf->devfn), 0) : 0;
+	unsigned int self = pf->devfn - base, mask = 1u << self;
 	struct pci_dev *d;
 
-	for (fn = 0; fn < GS_SLOT_FNS; fn++) {
-		if (fn == PCI_FUNC(pf->devfn))
+	for (fn = 0; fn < fns; fn++) {
+		if (fn == self)
 			continue;
-		d = pci_get_slot(pf->bus, PCI_DEVFN(PCI_SLOT(pf->devfn), fn));
+		d = pci_get_slot(pf->bus, base + fn);
 		if (!d)
 			continue;
 		if (!d->is_virtfn || pci_physfn(d) != pf)
@@ -716,11 +813,33 @@ static unsigned int gs_slot_occupied(struct pci_dev *pf)
 }
 
 /*
+ * Fill gs_sel_vfs and gs_bw_vfs from pf_vfs (gs_parse_pf_vfs() of the shared header): the count of each listed PF is its
+ * entry, else vfs for a PF of bdfs and blackwell_vfs for a PF of blackwell_bdfs.
+ */
+static int gs_init_pf_vfs(unsigned int n, unsigned int nbw)
+{
+	switch (gs_parse_pf_vfs(pf_vfs, gs_sel, n, gs_bw_sel, nbw, gs_sel_vfs, gs_bw_vfs, vfs, blackwell_vfs)) {
+	case GS_PF_VFS_OK:
+		return 0;
+	case GS_PF_VFS_NOT_LISTED:
+		pr_err("pf_vfs names a PF that is in neither bdfs nor blackwell_bdfs, got \"%s\"\n", pf_vfs);
+		return -EINVAL;
+	case GS_PF_VFS_TWICE:
+		pr_err("pf_vfs names a PF twice, got \"%s\"\n", pf_vfs);
+		return -EINVAL;
+	default:
+		pr_err("pf_vfs must be comma-separated address=N entries (address dddd:bb:ss.0 of a listed PF, N 1-%u for bdfs, 1-%u for blackwell_bdfs), got \"%s\"\n",
+		       GS_VFS_CEILING_HIDDEN, GS_VFS_MAX, pf_vfs);
+		return -EINVAL;
+	}
+}
+
+/*
  * Validate one listed PF before anything is patched or written: identity,
  * table entry, the SR-IOV header the patch will rely on and where its VFs
  * would land. *@occupied gets the functions of its slot in use.
  */
-static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b,
+static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned int want,
 		       const struct gs_device **entry, unsigned int *occupied)
 {
 	const struct gs_device *e;
@@ -743,6 +862,11 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b,
 	if (!e) {
 		pci_err(pf, KBUILD_MODNAME ": 10de:%04x is not in the device table\n",
 			pf->device);
+		return -EINVAL;
+	}
+	if (!gs_generation_hidden_caps(e->generation)) {
+		pci_err(pf, KBUILD_MODNAME ": 10de:%04x (%s) shows its SR-IOV capability and needs no livepatch; refusing\n",
+			pf->device, gs_generation_name(e->generation));
 		return -EINVAL;
 	}
 
@@ -785,7 +909,7 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b,
 			e->sriov_pos);
 		return -EINVAL;
 	}
-	limit = gs_vf_limit(e, total, vfs);
+	limit = gs_vf_limit(e, total, want);
 	/*
 	 * Every VF must land on a free function 1-7 of the PF's own slot: the
 	 * device decodes only function bits 2:0, so function 8 and up alias the
@@ -796,7 +920,7 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b,
 	 * writes, 1 to the limit, with its own ARI setting, are checked again
 	 * when it sets up SR-IOV after the rescan (gs_guard_vf_geometry()).
 	 */
-	*occupied = gs_slot_occupied(pf);
+	*occupied = gs_slot_occupied(pf, GS_SLOT_FNS);
 	g = gs_vf_geometry_check(limit, offset, stride, *occupied);
 	if (g != GS_GEOM_OK) {
 		pci_err(pf, KBUILD_MODNAME ": first VF offset %u / stride %u (read at NumVFs %u) for %u VFs, functions in use %#04x: %s; refusing\n",
@@ -805,7 +929,7 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b,
 		return -EINVAL;
 	}
 	pci_info(pf, KBUILD_MODNAME ": SR-IOV hidden at %#x: hardware TotalVFs %u, vfs=%u, VF offset %u, stride %u; %u VFs visible after a rescan\n",
-		 e->sriov_pos, total, vfs, offset, stride, limit);
+		 e->sriov_pos, total, want, offset, stride, limit);
 
 	if (ari && pf->devfn == 0 &&
 	    pci_has_flag(PCI_SCAN_ALL_PCIE_DEVS))
@@ -820,12 +944,95 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b,
 	return 0;
 }
 
+/*
+ * Validate one listed Blackwell PF before anything is patched: identity, a generation whose SR-IOV capability is in the
+ * standard chain, that capability, and where blackwell_vfs VFs would land. No capability header is checked beyond the
+ * chain's own walk, and nothing is written. *@pos gets the capability's offset.
+ */
+static int gs_check_bw_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned int want, u16 *pos)
+{
+	const struct gs_device *e;
+	u16 total = 0, numvfs = 0, offset = 0, stride = 0;
+	enum gs_vf_geometry g;
+	unsigned int occupied, fns;
+
+	if (!pf) {
+		pr_err("%04x:%02x:%02x.%x: no such PCI device\n", b->domain,
+		       b->bus, PCI_SLOT(b->devfn), PCI_FUNC(b->devfn));
+		return -ENODEV;
+	}
+	if (pf->vendor != PCI_VENDOR_ID_NVIDIA || pf->is_virtfn) {
+		pci_err(pf, KBUILD_MODNAME ": %04x:%04x%s is not an NVIDIA physical function\n",
+			pf->vendor, pf->device, pf->is_virtfn ? " (VF)" : "");
+		return -EINVAL;
+	}
+	e = gs_device_lookup(pf->device);
+	if (!e) {
+		pci_err(pf, KBUILD_MODNAME ": 10de:%04x is not in the device table\n",
+			pf->device);
+		return -EINVAL;
+	}
+	if (gs_generation_hidden_caps(e->generation) ||
+	    !gs_generation_host_totalvfs_patch(e->generation)) {
+		pci_err(pf, KBUILD_MODNAME ": 10de:%04x (%s) is not a Blackwell PF; blackwell_bdfs lists Blackwell PFs only; refusing\n",
+			pf->device, gs_generation_name(e->generation));
+		return -EINVAL;
+	}
+	pci_info(pf, KBUILD_MODNAME ": %s %s (%s) subsystem %04x:%04x\n", e->die,
+		 e->name, gs_generation_name(e->generation),
+		 pf->subsystem_vendor, pf->subsystem_device);
+
+	*pos = pci_find_next_ext_capability(pf, 0, PCI_EXT_CAP_ID_SRIOV);
+	if (!*pos) {
+		pci_err(pf, KBUILD_MODNAME ": its standard capability chain has no SR-IOV capability; refusing\n");
+		return -EINVAL;
+	}
+	/* The user accessors never go through the replaced function: these are the hardware values. */
+	if (pf->cfg_size < *pos + PCI_SRIOV_VF_STRIDE + 2 ||
+	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_TOTAL_VF, &total) ||
+	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_NUM_VF, &numvfs) ||
+	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_VF_OFFSET, &offset) ||
+	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_VF_STRIDE, &stride)) {
+		pci_err(pf, KBUILD_MODNAME ": cannot read config space at %#x (size %d)\n",
+			*pos, pf->cfg_size);
+		return -EIO;
+	}
+	if (!total) {
+		pci_err(pf, KBUILD_MODNAME ": TotalVFs at %#x reads 0; this card offers no VFs; refusing\n",
+			*pos);
+		return -EINVAL;
+	}
+	if (want <= total) {
+		pci_err(pf, KBUILD_MODNAME ": blackwell_vfs=%u is not above the card's own TotalVFs %u; nothing to raise; refusing\n",
+			want, total);
+		return -EINVAL;
+	}
+	if (pci_num_vf(pf)) {
+		pci_err(pf, KBUILD_MODNAME ": %d VFs are enabled; refusing\n",
+			pci_num_vf(pf));
+		return -EBUSY;
+	}
+	/* ARI numbers the functions of the bus 0-255: a PF at function 0 of slot 0 behind a port that forwards ARI may place VFs beyond function 7. */
+	fns = (pf->devfn == 0 && pci_ari_enabled(pf->bus)) ? GS_ARI_FNS : GS_SLOT_FNS;
+	occupied = gs_slot_occupied(pf, fns);
+	g = gs_vf_geometry_check_fns(want, offset, stride, occupied, fns);
+	if (g != GS_GEOM_OK) {
+		pci_err(pf, KBUILD_MODNAME ": first VF offset %u / stride %u (read at NumVFs %u) for %u VFs, functions in use %#04x: %s; refusing\n",
+			offset, stride, numvfs, want, occupied,
+			gs_vf_geometry_text(g));
+		return -EINVAL;
+	}
+	pci_info(pf, KBUILD_MODNAME ": SR-IOV at %#x: hardware TotalVFs %u, blackwell_vfs=%u, VF offset %u, stride %u; %u VFs visible after a rescan\n",
+		 *pos, total, want, offset, stride, want);
+	return 0;
+}
+
 /* --------------------------------------------------------------- livepatch */
 
 static void gs_post_patch(struct klp_object *obj)
 {
-	pr_info("patch active for %u PF(s): ari=%d msix=%d vfs=%u; remove and rescan each PF now\n",
-		gs_nsel, ari, msix, vfs);
+	pr_info("patch active for %u PF(s) and %u Blackwell PF(s): ari=%d msix=%d vfs=%u blackwell_vfs=%u; remove and rescan each PF now\n",
+		gs_nsel, gs_nbw, ari, msix, vfs, blackwell_vfs);
 }
 
 static void gs_post_unpatch(struct klp_object *obj)
@@ -865,14 +1072,15 @@ static struct klp_patch gs_patch = {
 static int __init geforce_sriov_init(void)
 {
 	struct pci_dev *pf[GS_MAX_PFS] = { };
+	struct pci_dev *bw[GS_MAX_PFS] = { };
 	const struct gs_device *e[GS_MAX_PFS] = { };
 	bool unhid[GS_MAX_PFS] = { };
-	unsigned int i;
-	int n, ret = 0, ret2;
+	unsigned int i, j;
+	int n, nbw, ret = 0, ret2;
 
 	gs_init_watch_where();
-	if (vfs < 1 || vfs > GS_VFS_MAX) {
-		pr_err("vfs must be 1-%u, got %u\n", GS_VFS_MAX, vfs);
+	if (vfs < 1 || vfs > GS_VFS_CEILING_HIDDEN) {
+		pr_err("vfs must be 1-%u, got %u\n", GS_VFS_CEILING_HIDDEN, vfs);
 		return -EINVAL;
 	}
 	n = gs_parse_pf_bdf_list(bdfs, gs_sel, GS_MAX_PFS);
@@ -881,17 +1089,56 @@ static int __init geforce_sriov_init(void)
 		       GS_MAX_PFS, GS_PCI_DOMAIN_MAX, bdfs);
 		return -EINVAL;
 	}
-	if (n == 0) {
+	nbw = gs_parse_pf_bdf_list(blackwell_bdfs, gs_bw_sel, GS_MAX_PFS);
+	if (nbw < 0) {
+		pr_err("blackwell_bdfs must be comma-separated PFs dddd:bb:ss.0 in the format of bdfs (at most %u, no repeats), got \"%s\"\n",
+		       GS_MAX_PFS, blackwell_bdfs);
+		return -EINVAL;
+	}
+	if (n == 0 && nbw == 0) {
 		pr_err("bdfs is empty; list the PFs to activate (no card is changed without being listed)\n");
 		return -EINVAL;
 	}
+	if (nbw && (blackwell_vfs < 2 || blackwell_vfs > GS_VFS_MAX)) {
+		pr_err("blackwell_vfs must be 2-%u when blackwell_bdfs lists a PF, got %u\n",
+		       GS_VFS_MAX, blackwell_vfs);
+		return -EINVAL;
+	}
+	if (!nbw && blackwell_vfs) {
+		pr_err("blackwell_vfs=%u needs blackwell_bdfs; no Blackwell PF is listed\n",
+		       blackwell_vfs);
+		return -EINVAL;
+	}
+	for (i = 0; i < (unsigned int)n; i++)
+		for (j = 0; j < (unsigned int)nbw; j++)
+			if (gs_sel[i].domain == gs_bw_sel[j].domain &&
+			    gs_sel[i].bus == gs_bw_sel[j].bus &&
+			    gs_sel[i].devfn == gs_bw_sel[j].devfn) {
+				pr_err("%04x:%02x:%02x.%x is in both bdfs and blackwell_bdfs; a PF is in one list\n",
+				       gs_sel[i].domain, gs_sel[i].bus,
+				       PCI_SLOT(gs_sel[i].devfn),
+				       PCI_FUNC(gs_sel[i].devfn));
+				return -EINVAL;
+			}
+
+	ret = gs_init_pf_vfs(n, nbw);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < (unsigned int)n; i++) {
 		/* The parser keeps the domain <= GS_PCI_DOMAIN_MAX (INT_MAX). */
 		pf[i] = pci_get_domain_bus_and_slot((int)gs_sel[i].domain,
 						    gs_sel[i].bus,
 						    gs_sel[i].devfn);
-		ret = gs_check_pf(pf[i], &gs_sel[i], &e[i], &gs_occupied[i]);
+		ret = gs_check_pf(pf[i], &gs_sel[i], gs_sel_vfs[i], &e[i], &gs_occupied[i]);
+		if (ret)
+			goto out_put;
+	}
+	for (j = 0; j < (unsigned int)nbw; j++) {
+		bw[j] = pci_get_domain_bus_and_slot((int)gs_bw_sel[j].domain,
+						    gs_bw_sel[j].bus,
+						    gs_bw_sel[j].devfn);
+		ret = gs_check_bw_pf(bw[j], &gs_bw_sel[j], gs_bw_vfs[j], &gs_bw_pos[j]);
 		if (ret)
 			goto out_put;
 	}
@@ -905,9 +1152,11 @@ static int __init geforce_sriov_init(void)
 	}
 
 	gs_nsel = n;
+	gs_nbw = nbw;
 	ret = klp_enable_patch(&gs_patch);
 	if (ret) {
 		gs_nsel = 0;
+		gs_nbw = 0;
 		pr_err("klp_enable_patch failed (%d); nothing is patched\n", ret);
 		goto out_restore;
 	}
@@ -927,6 +1176,8 @@ out_restore:
 out_put:
 	for (i = 0; i < (unsigned int)n; i++)
 		pci_dev_put(pf[i]);
+	for (j = 0; j < (unsigned int)nbw; j++)
+		pci_dev_put(bw[j]);
 	return ret;
 }
 
@@ -936,7 +1187,7 @@ static void __exit geforce_sriov_exit(void)
 
 module_init(geforce_sriov_init);
 module_exit(geforce_sriov_exit);
-MODULE_DESCRIPTION("Livepatch: SR-IOV, ARI and MSI-X presentation and a VF count (default 4) for listed NVIDIA PFs (geforce-sriov " GS_VERSION ")");
+MODULE_DESCRIPTION("Livepatch: SR-IOV, ARI and MSI-X presentation and a VF count (default 4) for listed NVIDIA PFs, and a raised VF count for listed Blackwell PFs (geforce-sriov " GS_VERSION ")");
 MODULE_VERSION(GS_VERSION);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_INFO(livepatch, "Y");

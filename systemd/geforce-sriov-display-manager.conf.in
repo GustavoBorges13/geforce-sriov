@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# geforce-sriov @VERSION@: the display manager does not start while the activation lock is set.
+# The desktop draws on a GPU that activation brings up. A display manager that starts on cards in an
+# unknown state only crashes X until systemd gives up on it. The activation lock is the package's own
+# record of that state: activation sets it before it changes a card and removes it when it finishes or
+# stops with the state known. ExecCondition= skips the start while the lock exists; a skipped start is
+# not a failure, and the next successful `geforce-sriov activate` starts the manager. The gate reads
+# that file, not the failed flag of the activation unit, so a refusal with a known state (a program held
+# the GPU) lets the desktop start, and so does the manager after a recovery by `activate`. There is no
+# Requires=, so restarting or stopping the activation unit never stops the desktop. A skipped
+# activation (geforce_sriov.skip on the kernel command line) sets no lock and does not block the manager.
+# The start-rate limit: a display server that cannot get its memory on a card the VMs have filled fails at
+# once, and the manager's Restart= starts it again every few seconds, which can leave NVIDIA's driver on
+# that card degraded until a cold boot. systemd's default limit
+# (5 starts in 10 s) never trips at that pace; 5 starts in 2 minutes does, and systemd then leaves the
+# manager failed. Free the memory, then `systemctl reset-failed display-manager` and start it again
+# (`geforce-sriov activate` does both).
+[Unit]
+After=geforce-sriov-activate-finish.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+ExecCondition=/bin/sh -c '! test -e @STATE@/prepare-attempt'

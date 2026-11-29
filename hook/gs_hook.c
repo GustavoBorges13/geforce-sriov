@@ -3,14 +3,14 @@
  * geforce-sriov identity hook: an LD_PRELOAD ioctl wrapper for nvidia-vgpud.
  *
  * After the driver has answered, a successful NV2080_CTRL_CMD_BUS_GET_PCI_INFO reply is
- * presented under the vGPU target ID of the shared device table (include/gs_devices.h) when
- * the driver attributes it to a selected card, and, only when configured, a successful
- * NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE reply the driver attributes to a selected card is
- * presented as HOST. The attribution asks the driver, per reply, which GPU (PCI domain, bus,
- * slot) the daemon's handle belongs to, with read-only RM controls on the daemon's own fd and
- * client; no handle or answer is cached. Nothing else is changed. Fail closed: unless the
- * process is nvidia-vgpud, the config says identity=on, the running driver is an exact listed
- * build and a selected card resolves to a table entry, every ioctl passes through unchanged.
+ * presented under the vGPU target ID of the shared device table (include/gs_devices.h), with
+ * the subsystem the daemon's environment names for that card (GS_HOOK_ENV_SUBSYSTEM) or else
+ * the table's, when the driver attributes it to a selected card. The attribution asks the
+ * driver, per reply, which GPU (PCI domain, bus, slot) the daemon's handle belongs to, with
+ * read-only RM controls on the daemon's own fd and client; no handle or answer is cached.
+ * Nothing else is changed. Fail closed: unless the process is nvidia-vgpud, the config lists
+ * cards in bdfs, the running driver is of the major the package admits (GS_HOOK_DRIVER_MAJOR)
+ * and a selected card resolves to a table entry, every ioctl passes through unchanged.
  * See hook/README.md.
  *
  * Adapted from earlier unpublished code by the same copyright holder, which was itself trimmed
@@ -44,7 +44,8 @@
 #include "gs_hook.h"
 
 #define GS_HOOK_EXPORT __attribute__((visibility("default")))
-#define MAX_KEYS 64
+/* The keys of one config: about 25 of the CLI plus a vfs.<address> and a type.<address> for each of GS_MAX_PFS cards. */
+#define MAX_KEYS 128
 /* Any non-zero value: a query whose status the driver did not write is never NV_OK. */
 #define QUERY_STATUS_UNSET 0xffffffffu
 /* id_holders() reasons: a whole sysfs entry name (up to NAME_MAX) plus the text around it. */
@@ -64,20 +65,20 @@ struct card {
 	uint8_t slot;
 	unsigned short device;
 	unsigned short target;
+	unsigned short target_subsystem; /* GS_HOOK_ENV_SUBSYSTEM or the target's; 0: the board's own is kept */
+	unsigned int generation; /* the table row's generation */
 	/*
-	 * At startup every NVIDIA physical function with this device ID was a mapped card, so a
-	 * reply whose GPU the driver cannot name may be rewritten by its device ID, once a fresh
-	 * scan of the PCI devices still shows the same (id_holders()).
+	 * At startup every NVIDIA physical function with this device ID was a mapped card, all
+	 * presenting the same subsystem, so a reply whose GPU the driver cannot name may be
+	 * rewritten by its device ID, once a fresh scan of the PCI devices still shows the same
+	 * (id_holders()).
 	 */
 	bool id_unique;
 	char name[GS_BDF_STR_SIZE];
 	atomic_bool logged_rewrite;
-	atomic_bool logged_forced;
 };
 
 struct config {
-	bool identity;
-	bool force_host;
 	size_t n_bdfs;
 	struct gs_bdf bdfs[GS_MAX_PFS];
 };
@@ -86,16 +87,14 @@ struct config {
 static struct {
 	ioctl_fn next;
 	bool active;
-	bool force_host;
 	size_t n_cards;
 	struct card cards[GS_MAX_PFS];
 	char devices[PATH_MAX]; /* <sysfs root>/bus/pci/devices */
 } hook;
 
 static pthread_once_t hook_once = PTHREAD_ONCE_INIT;
-static atomic_bool logged_pci_size, logged_virt_size, logged_finn, logged_unmapped,
-	logged_pci_other, logged_pci_mismatch, logged_pci_fallback, logged_pci_unattributed,
-	logged_pci_fallback_refused, logged_virt_other, logged_virt_unattributed;
+static atomic_bool logged_pci_size, logged_finn, logged_unmapped, logged_pci_other,
+	logged_pci_mismatch, logged_pci_fallback, logged_pci_unattributed, logged_pci_fallback_refused;
 
 __attribute__((format(printf, 2, 3))) static void hook_log(int prio, const char *fmt, ...)
 {
@@ -170,19 +169,6 @@ static ssize_t read_path(const char *path, char *buf, size_t cap)
 	return n;
 }
 
-static bool parse_on_off(const char *v, size_t n, bool *out)
-{
-	if (n == 2 && memcmp(v, "on", 2) == 0) {
-		*out = true;
-		return true;
-	}
-	if (n == 3 && memcmp(v, "off", 3) == 0) {
-		*out = false;
-		return true;
-	}
-	return false;
-}
-
 /* The shared PF list parser (gs_devices.h): canonical dddd:bb:ss.0, distinct, 1..GS_MAX_PFS. */
 static bool parse_bdfs(const char *v, size_t n, struct config *cfg)
 {
@@ -202,9 +188,10 @@ static bool parse_bdfs(const char *v, size_t n, struct config *cfg)
 
 /*
  * The shared key=value format (agreed with the CLI): '\n'-separated lines, empty lines and
- * lines whose first byte is '#' ignored, otherwise key=value with key [a-z0-9_]+, a non-empty
- * value, no whitespace or '\r' anywhere, no duplicate key. Keys the hook does not use are
- * ignored. Any violation makes the whole file invalid.
+ * lines whose first byte is '#' ignored, otherwise key=value with key [a-z0-9_.:]+ (the dot and
+ * the colon only for the per-card keys vfs.<address> and type.<address>, which the hook does not use),
+ * a non-empty value, no whitespace or '\r' anywhere, no duplicate key. Keys the hook does not use
+ * are ignored. Any violation makes the whole file invalid.
  */
 static bool parse_config(const char *text, size_t len, struct config *cfg, char *why,
 			 size_t why_len)
@@ -244,8 +231,8 @@ static bool parse_config(const char *text, size_t len, struct config *cfg, char 
 		for (size_t i = 0; i < key_n; i++) {
 			char c = line[i];
 
-			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
-				snprintf(why, why_len, "line %zu: key is not [a-z0-9_]+", line_no);
+			if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':')) {
+				snprintf(why, why_len, "line %zu: key is not [a-z0-9_.:]+", line_no);
 				return false;
 			}
 		}
@@ -263,24 +250,11 @@ static bool parse_config(const char *text, size_t len, struct config *cfg, char 
 		keys[n_keys++].n = key_n;
 
 #define KEY_IS(lit) (key_n == sizeof(lit) - 1 && memcmp(line, lit, key_n) == 0)
-		if (KEY_IS("identity")) {
-			if (!parse_on_off(val, val_n, &cfg->identity)) {
-				snprintf(why, why_len, "line %zu: identity must be on or off", line_no);
-				return false;
-			}
-		} else if (KEY_IS("identity_force_host")) {
-			if (!parse_on_off(val, val_n, &cfg->force_host)) {
-				snprintf(why, why_len,
-					 "line %zu: identity_force_host must be on or off", line_no);
-				return false;
-			}
-		} else if (KEY_IS("bdfs")) {
-			if (!parse_bdfs(val, val_n, cfg)) {
-				snprintf(why, why_len,
-					 "line %zu: bdfs must be 1-%u distinct dddd:bb:ss.0, comma-separated",
-					 line_no, GS_MAX_PFS);
-				return false;
-			}
+		if (KEY_IS("bdfs") && !parse_bdfs(val, val_n, cfg)) {
+			snprintf(why, why_len,
+				 "line %zu: bdfs must be 1-%u distinct dddd:bb:ss.0, comma-separated",
+				 line_no, GS_MAX_PFS);
+			return false;
 		}
 #undef KEY_IS
 	}
@@ -546,7 +520,11 @@ static enum scan id_holders(unsigned short device, char *why, size_t why_len)
 	return result;
 }
 
-/* Which cards may use the device-ID fallback, as far as the PCI devices show at startup. */
+/*
+ * Which cards may use the device-ID fallback, as far as the PCI devices show at startup. The
+ * fallback presents the first card of a device ID, so it is also refused for an ID whose
+ * mapped cards present different subsystems.
+ */
 static void mark_shared_ids(void)
 {
 	for (size_t i = 0; i < hook.n_cards; i++) {
@@ -575,12 +553,54 @@ static void mark_shared_ids(void)
 			break;
 		}
 	}
+	for (size_t i = 0; i < hook.n_cards; i++) {
+		struct card *c = &hook.cards[i];
+
+		for (size_t j = 0; j < hook.n_cards && c->id_unique; j++) {
+			if (hook.cards[j].device == c->device &&
+			    hook.cards[j].target_subsystem != c->target_subsystem) {
+				c->id_unique = false;
+				hook_log(LOG_INFO, "card %s: no device-ID fallback, the cards of "
+					 "10de:%04x present different subsystems", c->name, c->device);
+			}
+		}
+	}
+}
+
+/* A GS_HOOK_ENV_SUBSYSTEM value: "0x" or "0X", then 1 to 4 hex digits and nothing else, not zero. */
+static bool parse_subsystem(const char *s, unsigned int *out)
+{
+	unsigned int v = 0, n = 0;
+
+	if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X'))
+		return false;
+	for (s += 2; *s; s++) {
+		char ch = *s;
+		unsigned int d;
+
+		if (ch >= '0' && ch <= '9')
+			d = (unsigned int)(ch - '0');
+		else if (ch >= 'a' && ch <= 'f')
+			d = (unsigned int)(ch - 'a' + 10);
+		else if (ch >= 'A' && ch <= 'F')
+			d = (unsigned int)(ch - 'A' + 10);
+		else
+			return false;
+		if (++n > 4)
+			return false;
+		v = v * 16 + d;
+	}
+	if (n == 0 || v == 0)
+		return false;
+	*out = v;
+	return true;
 }
 
 /*
  * Resolve the selected PFs to cards. A card must be an NVIDIA display-class physical function
- * whose device ID is in the table, alone among NVIDIA display functions in its slot. Cards may
- * share a device ID: each reply is attributed to one card by its bus address.
+ * whose device ID is in the table, alone among NVIDIA display functions in its slot, and its
+ * GS_HOOK_ENV_SUBSYSTEM variable, when set, must be valid. Cards may share a device ID: each
+ * reply is attributed to one card by its bus address.
  */
 static size_t build_cards(const struct config *cfg)
 {
@@ -629,18 +649,41 @@ static size_t build_cards(const struct config *cfg)
 			continue;
 		}
 
-		struct card *c = &hook.cards[hook.n_cards++];
 		const struct gs_target *t = gs_target_of(gd);
+		char var[GS_HOOK_ENV_SUBSYSTEM_SIZE];
+		unsigned int sub = t->subsystem;
+		const char *sub_text;
+		bool from_env;
+
+		gs_hook_subsystem_var(var, sizeof(var), b->domain, b->bus, b->devfn >> 3, b->devfn & 7u);
+		sub_text = secure_getenv(var);
+		from_env = sub_text && *sub_text;
+		if (from_env && !parse_subsystem(sub_text, &sub)) {
+			hook_log(LOG_ERR, "card %s: %s=%s is not \"0x\" and 1 to 4 hex digits, not "
+				 "zero; skipped", name, var, sub_text);
+			continue;
+		}
+
+		struct card *c = &hook.cards[hook.n_cards++];
 
 		c->domain = b->domain;
 		c->bus = (uint8_t)b->bus;
 		c->slot = (uint8_t)(b->devfn >> 3);
 		c->device = gd->device;
 		c->target = t->device;
+		c->target_subsystem = (unsigned short)sub;
+		c->generation = gd->generation;
 		c->id_unique = false; /* until mark_shared_ids() */
 		memcpy(c->name, name, sizeof(name));
-		hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x), subsystem kept",
-			 name, gd->name, gd->device, gd->die, t->name, t->device);
+		if (from_env)
+			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x, subsystem 10de:%04x from %s)",
+				 name, gd->name, gd->device, gd->die, t->name, t->device, sub, var);
+		else if (sub)
+			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x, subsystem 10de:%04x)",
+				 name, gd->name, gd->device, gd->die, t->name, t->device, sub);
+		else
+			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x), subsystem kept",
+				 name, gd->name, gd->device, gd->die, t->name, t->device);
 	}
 	if (hook.n_cards)
 		mark_shared_ids();
@@ -660,7 +703,7 @@ static void decide(void)
 		path = GS_HOOK_DEFAULT_CONFIG;
 	switch (load_config(path, &cfg, why, sizeof(why))) {
 	case CONFIG_ABSENT:
-		hook_log(LOG_INFO, "no config %s: identity off, every ioctl passes through", path);
+		hook_log(LOG_INFO, "no config %s: every ioctl passes through", path);
 		return;
 	case CONFIG_BAD:
 		hook_log(LOG_ERR, "config %s invalid (%s): every ioctl passes through", path, why);
@@ -668,23 +711,23 @@ static void decide(void)
 	case CONFIG_OK:
 		break;
 	}
-	if (!cfg.identity) {
-		hook_log(LOG_INFO, "identity is not on in %s: every ioctl passes through", path);
+	if (cfg.n_bdfs == 0) {
+		hook_log(LOG_INFO, "no bdfs in %s: every ioctl passes through", path);
 		return;
 	}
 	if (!driver_version(version, sizeof(version), why, sizeof(why))) {
 		hook_log(LOG_ERR, "driver version unknown (%s): every ioctl passes through", why);
 		return;
 	}
-	for (size_t i = 0; i < GS_HOOK_DRIVER_VERSION_COUNT; i++)
-		supported |= strcmp(version, gs_hook_driver_versions[i]) == 0;
+	{
+		char *dot;
+		long major = strtol(version, &dot, 10);
+
+		supported = dot != version && *dot == '.' && major == GS_HOOK_DRIVER_MAJOR;
+	}
 	if (!supported) {
 		hook_log(LOG_ERR, "driver %s is not supported: every ioctl passes through",
 			 version);
-		return;
-	}
-	if (cfg.n_bdfs == 0) {
-		hook_log(LOG_ERR, "identity=on without bdfs in %s: every ioctl passes through", path);
 		return;
 	}
 	if ((size_t)snprintf(hook.devices, sizeof(hook.devices), "%s/bus/pci/devices", root) >=
@@ -693,13 +736,11 @@ static void decide(void)
 		hook_log(LOG_ERR, "no selected card can be mapped: every ioctl passes through");
 		return;
 	}
-	hook.force_host = cfg.force_host;
 	hook.active = true;
 	hook_log(LOG_INFO,
-		 "active for driver %s; replies are matched to cards by bus address; "
-		 "virtualization mode %s. vGPU types and profile memory are the target's from the "
-		 "stock vgpuConfig.xml and are not changed or filtered",
-		 version, hook.force_host ? "forced to HOST for mapped cards only" : "unchanged");
+		 "active for driver %s; replies are matched to cards by bus address. vGPU types and profile "
+		 "memory are the target's from the vgpuConfig.xml the daemon reads; the hook changes none of them",
+		 version);
 }
 
 /* The kernel's ioctl, used when dlsym() finds no next ioctl: -1 with errno set, as libc's wrapper returns. */
@@ -825,30 +866,6 @@ static bool subdevice_addr(int fd, uint32_t h_client, uint32_t h_subdevice, stru
 	return true;
 }
 
-/* Device handle -> its only subdevice (an existing one, found, not allocated) -> address. */
-static bool device_addr(int fd, uint32_t h_client, uint32_t h_device, struct gpu_addr *a,
-			struct query_error *e)
-{
-	struct gs_num_subdevices num = { 0 };
-	struct gs_find_subdevice find = { .sub_device_inst = 0, .h_sub_device = 0 };
-
-	if (!rm_query(fd, h_client, h_device, GS_NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES, &num,
-		      sizeof(num), e))
-		return false;
-	if (num.num_subdevices != 1) {
-		e->bad = "not exactly one subdevice";
-		return false;
-	}
-	if (!rm_query(fd, h_client, h_device, GS_NV0080_CTRL_CMD_GPU_FIND_SUBDEVICE_HANDLE, &find,
-		      sizeof(find), e))
-		return false;
-	if (!find.h_sub_device) {
-		e->bad = "null subdevice handle";
-		return false;
-	}
-	return subdevice_addr(fd, h_client, find.h_sub_device, a, e);
-}
-
 static struct card *card_at(const struct gpu_addr *a)
 {
 	for (size_t i = 0; i < hook.n_cards; i++) {
@@ -868,6 +885,8 @@ static uint32_t nvidia_word(unsigned short device)
 static void present(void *params, struct gs_pci_info *info, const struct card *c)
 {
 	info->pci_device_id = nvidia_word(c->target);
+	if (c->target_subsystem) /* the vgpuConfig.xml entry names the subsystem: present it with the device */
+		info->pci_sub_system_id = nvidia_word(c->target_subsystem);
 	memcpy(params, info, sizeof(*info)); /* revision and pciExtDeviceId kept */
 }
 
@@ -909,11 +928,12 @@ static void on_pci_info(int fd, const struct gs_nvos54 *io)
 		present(params, &info, c);
 		if (!atomic_exchange(&c->logged_rewrite, true))
 			hook_log(LOG_INFO, "GET_PCI_INFO: card %s 10de:%04x presented as 10de:%04x, "
-				 "subsystem %08x kept", c->name, c->device, c->target, info.pci_sub_system_id);
+				 "subsystem %08x%s", c->name, c->device, c->target,
+				 info.pci_sub_system_id, c->target_subsystem ? "" : " (kept)");
 		return;
 	}
 	query_error_text(&e, why, sizeof(why));
-	if (by_id->id_unique) { /* only mapped cards had this ID, all with the same target */
+	if (by_id->id_unique) { /* only mapped cards had this ID, all with the same target and subsystem */
 		char changed[REASON_LEN];
 		enum scan now = id_holders(by_id->device, changed, sizeof(changed));
 
@@ -937,62 +957,17 @@ static void on_pci_info(int fd, const struct gs_nvos54 *io)
 			 "unchanged", why);
 }
 
-static void on_virt_mode(int fd, const struct gs_nvos54 *io)
-{
-	void *params = (void *)(uintptr_t)io->params;
-	struct query_error e = { 0 };
-	struct gpu_addr a = { 0 };
-	struct card *c;
-	uint32_t mode;
-	char why[96];
-
-	memcpy(&mode, params, sizeof(mode));
-	if (mode == GS_NV0080_CTRL_GPU_VIRTUALIZATION_MODE_HOST)
-		return;
-	if (!device_addr(fd, io->h_client, io->h_object, &a, &e)) {
-		query_error_text(&e, why, sizeof(why));
-		if (!atomic_exchange(&logged_virt_unattributed, true))
-			hook_log(LOG_WARNING, "GET_VIRTUALIZATION_MODE: cannot attribute the reply to "
-				 "a GPU (%s); unchanged", why);
-		return;
-	}
-	c = card_at(&a);
-	if (!c) {
-		if (!atomic_exchange(&logged_virt_other, true))
-			hook_log(LOG_INFO, "GET_VIRTUALIZATION_MODE: reply from GPU %04x:%02x:%02x, "
-				 "not a mapped card; unchanged", a.domain, a.bus, a.slot);
-		return;
-	}
-	mode = GS_NV0080_CTRL_GPU_VIRTUALIZATION_MODE_HOST;
-	memcpy(params, &mode, sizeof(mode)); /* virtualizationMode only; isGridBuild kept */
-	if (!atomic_exchange(&c->logged_forced, true))
-		hook_log(LOG_INFO, "GET_VIRTUALIZATION_MODE: card %s reply forced to HOST (3)",
-			 c->name);
-}
-
 /* p is the daemon's own NVOS54_PARAMETERS of an RM control the driver just completed on fd. */
 static void after_rm_control(int fd, const struct gs_nvos54 *p)
 {
 	struct gs_nvos54 io;
-	bool pci;
 
 	memcpy(&io, p, sizeof(io));
-	if (io.status != GS_NV_OK)
+	if (io.status != GS_NV_OK || io.cmd != GS_NV2080_CTRL_CMD_BUS_GET_PCI_INFO)
 		return;
-	if (io.cmd == GS_NV2080_CTRL_CMD_BUS_GET_PCI_INFO)
-		pci = true;
-	else if (io.cmd == GS_NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE && hook.force_host)
-		pci = false;
-	else
-		return;
-	if (pci && io.params_size != sizeof(struct gs_pci_info)) {
+	if (io.params_size != sizeof(struct gs_pci_info)) {
 		log_size_once(&logged_pci_size, "GET_PCI_INFO", io.params_size,
 			      sizeof(struct gs_pci_info));
-		return;
-	}
-	if (!pci && io.params_size != sizeof(struct gs_virt_mode)) {
-		log_size_once(&logged_virt_size, "GET_VIRTUALIZATION_MODE", io.params_size,
-			      sizeof(struct gs_virt_mode));
 		return;
 	}
 	if (io.flags & GS_NVOS54_FLAGS_FINN_SERIALIZED) {
@@ -1000,12 +975,8 @@ static void after_rm_control(int fd, const struct gs_nvos54 *p)
 			hook_log(LOG_WARNING, "FINN-serialized RM control; replies left unchanged");
 		return;
 	}
-	if (!io.params)
-		return;
-	if (pci)
+	if (io.params)
 		on_pci_info(fd, &io);
-	else
-		on_virt_mode(fd, &io);
 }
 
 /*

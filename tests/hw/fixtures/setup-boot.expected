@@ -1,0 +1,42 @@
+=== 46-setup-boot start (boot BOOT, kernel KERNEL, Ada=0000:03:00.0 Ampere=0000:04:00.0, dry=1, evidence DRYDIR/46-setup-boot-BOOT)
+CHECK this boot differs from the boot that asked for the power cycle :: [ "$(cat $E2E/LAST-REQUEST-BOOT 2>/dev/null)" != "$(bootid)" ]
+CHECK no VM running :: vms_stopped
++ geforce-sriov check > DRYDIR/46-setup-boot-BOOT/check-before.txt   (expect rc 0)
++ snap before
+dry
++ expect -c 
+		set timeout 600
+		proc a {t} { expect { -- $t {} timeout { puts "\nEXPECT TIMEOUT waiting for: $t"; exit 99 } eof { puts "\nEXPECT EOF waiting for: $t"; exit 98 } } }
+		proc s {t} { send -- "$t\r" }
+		spawn /root/gs-work/rel050/geforce-sriov-0.5.0/geforce-sriov setup 
+		a "This host is set up"; a "1) Keep these settings and check that every VF is ready (default, just press Enter)"; a "\n> "; s ""
+		a "Every selected VF is ready."; a "Create a compatibility report now?"; s ""
+		expect eof
+		catch wait r
+		exit [lindex $r 3] > DRYDIR/46-setup-boot-BOOT/keep.txt   (expect rc -)
+CHECK keep exited 0 :: [ "$(cat $EV/keep.rc)" = 0 ]
+CHECK keep does not print /== install/ :: ! grep -Eq -- '== install' DRYDIR/46-setup-boot-BOOT/keep.txt
+CHECK keep changed nothing on the host :: [ "$(statehash after-keep)" = "$(statehash before)" ]
++ expect -c 
+		set timeout 600
+		proc a {t} { expect { -- $t {} timeout { puts "\nEXPECT TIMEOUT waiting for: $t"; exit 99 } eof { puts "\nEXPECT EOF waiting for: $t"; exit 98 } } }
+		proc s {t} { send -- "$t\r" }
+		spawn /root/gs-work/rel050/geforce-sriov-0.5.0/geforce-sriov setup 
+		a "2) Change settings"; s "2"
+		a "GPU 0000:04:00.0"; a "How many VFs should it present?"; s ""
+		a "Which vGPU type should each VF of this card use?"; s "941"
+		a "How should VMs share the GPU's time?"; s ""
+		a "Show advanced settings?"; s ""
+		a "This change needs:"; a "vGPU type of 0000:04:00.0"; a "\n> "; s "1"
+		a "Create a compatibility report now?"; s ""
+		expect eof
+		catch wait r
+		exit [lindex $r 3] > DRYDIR/46-setup-boot-BOOT/change-type.txt   (expect rc -)
+CHECK change exited 0 :: [ "$(cat $EV/change-type.rc)" = 0 ]
+CHECK change-type prints /vGPU type of .*: stop its VMs; activate applies it, no reboot/ :: grep -Eq -- 'vGPU type of .*: stop its VMs; activate applies it, no reboot' DRYDIR/46-setup-boot-BOOT/change-type.txt
++ geforce-sriov check > DRYDIR/46-setup-boot-BOOT/check-after.txt   (expect rc 0)
+CHECK the config holds the type of the card :: grep -q "^type.$ADA=$ALT_TYPE\$" $CFG
+CHECK every VF of the Ada card that a VM names reads the new type, the others none :: vf_types_by_use 941 $ADA
++ snap changed
+CHECK stopcheck since TIME
+=== 46-setup-boot: 0 failure(s)

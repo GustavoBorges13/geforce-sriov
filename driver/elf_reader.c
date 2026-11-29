@@ -56,7 +56,7 @@ static int check_strtab(const struct gs_elf *e, size_t index, const Elf64_Shdr *
 	return 0;
 }
 
-static int check_sections(struct gs_elf *e, int shared, char *err, size_t errlen)
+static int check_sections(struct gs_elf *e, char *err, size_t errlen)
 {
 	Elf64_Shdr sh;
 	size_t i;
@@ -101,14 +101,12 @@ static int check_sections(struct gs_elf *e, int shared, char *err, size_t errlen
 	for (i = 1; i < e->shnum; i++) {
 		read_shdr(e, i, &sh);
 		if (sh.sh_type == SHT_RELA) {
-			/* A shared object's dynamic relocation tables target no section
-			 * (sh_info 0) and reference .dynsym, not the symbol table. */
-			if (!shared && (!e->symtab || sh.sh_link != e->symtab))
+			if (!e->symtab || sh.sh_link != e->symtab)
 				return fail(err, errlen, -1, "relocation section %zu sh_link %u is not the symbol table",
 					    i, sh.sh_link);
 			if (sh.sh_entsize != sizeof(Elf64_Rela) || sh.sh_size % sizeof(Elf64_Rela))
 				return fail(err, errlen, -1, "relocation section %zu has bad entsize/size", i);
-			if (sh.sh_info >= e->shnum || (!shared && sh.sh_info == 0))
+			if (sh.sh_info >= e->shnum || sh.sh_info == 0)
 				return fail(err, errlen, -1, "relocation section %zu targets bad section %u", i,
 					    sh.sh_info);
 		} else if (sh.sh_type == SHT_SYMTAB_SHNDX) {
@@ -125,8 +123,7 @@ static int check_sections(struct gs_elf *e, int shared, char *err, size_t errlen
 	return 0;
 }
 
-static int open_common(const unsigned char *data, size_t size, uint16_t type, const char *kind,
-		       struct gs_elf *out, char *err, size_t errlen)
+int gs_elf_open(const unsigned char *data, size_t size, struct gs_elf *out, char *err, size_t errlen)
 {
 	struct gs_elf e = { .data = data, .size = size };
 	Elf64_Ehdr *h = &e.ehdr;
@@ -143,8 +140,8 @@ static int open_common(const unsigned char *data, size_t size, uint16_t type, co
 		return fail(err, errlen, -1, "not little-endian ELF");
 	if (h->e_ident[EI_VERSION] != EV_CURRENT || h->e_version != EV_CURRENT)
 		return fail(err, errlen, -1, "unsupported ELF version");
-	if (h->e_type != type)
-		return fail(err, errlen, -1, "not a %s (e_type %u)", kind, h->e_type);
+	if (h->e_type != ET_REL)
+		return fail(err, errlen, -1, "not a relocatable object (e_type %u)", h->e_type);
 	if (h->e_machine != EM_X86_64)
 		return fail(err, errlen, -1, "not x86_64 (e_machine %u)", h->e_machine);
 	if (h->e_ehsize != sizeof(*h) || h->e_shentsize != sizeof(Elf64_Shdr))
@@ -172,7 +169,7 @@ static int open_common(const unsigned char *data, size_t size, uint16_t type, co
 	if (e.shstrndx == 0 || e.shstrndx >= e.shnum)
 		return fail(err, errlen, -1, "section name string table index %zu out of range", e.shstrndx);
 
-	if (check_sections(&e, type == ET_DYN, err, errlen))
+	if (check_sections(&e, err, errlen))
 		return -1;
 	read_shdr(&e, e.shstrndx, &sh);
 	if (check_strtab(&e, e.shstrndx, &sh, err, errlen))
@@ -186,16 +183,6 @@ static int open_common(const unsigned char *data, size_t size, uint16_t type, co
 	}
 	*out = e;
 	return 0;
-}
-
-int gs_elf_open(const unsigned char *data, size_t size, struct gs_elf *out, char *err, size_t errlen)
-{
-	return open_common(data, size, ET_REL, "relocatable object", out, err, errlen);
-}
-
-int gs_elf_open_shared(const unsigned char *data, size_t size, struct gs_elf *out, char *err, size_t errlen)
-{
-	return open_common(data, size, ET_DYN, "shared object", out, err, errlen);
 }
 
 int gs_elf_section(const struct gs_elf *e, size_t index, Elf64_Shdr *shdr, const char **name,
@@ -332,6 +319,28 @@ int gs_elf_symbol_by_name(const struct gs_elf *e, const char *name, struct gs_el
 	if (nany > 1)
 		return fail(err, errlen, GS_ELF_AMBIGUOUS, "%zu non-function symbols named %s", nany, name);
 	return fail(err, errlen, GS_ELF_NOT_FOUND, "no defined symbol named %s", name);
+}
+
+/* Loops every symbol: object files hold one symbol table, and no caller needs this in a hot path. */
+int gs_elf_function_at(const struct gs_elf *e, size_t section, uint64_t offset, struct gs_elf_sym *out,
+		       char *err, size_t errlen)
+{
+	struct gs_elf_sym s;
+	size_t i;
+	int found = 0;
+
+	for (i = 1; i < e->nsyms; i++) {
+		if (gs_elf_symbol(e, i, &s, err, errlen))
+			return GS_ELF_ERR;
+		if (s.type != STT_FUNC || s.shndx != section || s.size == 0 || offset < s.value ||
+		    offset - s.value >= s.size)
+			continue;
+		if (!found || s.value > out->value) {
+			*out = s;
+			found = 1;
+		}
+	}
+	return found ? GS_ELF_OK : fail(err, errlen, GS_ELF_NOT_FOUND, "no function holds offset 0x%llx", (unsigned long long)offset);
 }
 
 int gs_elf_symbol_range(const struct gs_elf *e, const struct gs_elf_sym *sym, struct gs_elf_range *out,

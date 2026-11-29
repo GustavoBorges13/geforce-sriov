@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov @VERSION@: run the complete activation before display and VM autostart.
-# The transaction starts NVIDIA's daemons itself; it must not be ordered after them.
+# geforce-sriov @VERSION@: enable the VFs of the selected GPUs before NVIDIA's vGPU daemons start.
+# Ordered before nvidia-vgpud and nvidia-vgpu-mgr, as Proxmox orders its own SR-IOV unit
+# (pve-nvidia-sriov@.service): systemd starts the daemons once, after the VFs exist and after the
+# vGPU type table nvidia-vgpud reads is written. Nothing here starts or stops them.
+# geforce-sriov-activate-finish.service, which this unit pulls in, runs after the daemons and before
+# the display manager and VM autostart, and ends the activation.
 # Boot activation never prompts or stops a running display manager.
 # The pre-step loads NVIDIA's nvidia module once udev has finished its queue, so a card you gave
-# another driver is not taken by it. The display manager waits for the pre-step and the activation.
+# another driver is not taken by it.
 # Add geforce_sriov.skip to the kernel command line to skip this boot.
 [Unit]
-Description=geforce-sriov: activate selected GPUs
+Description=geforce-sriov: enable the VFs of the selected GPUs
+Wants=geforce-sriov-activate-finish.service
 After=geforce-sriov-livepatch.service
 # The default dependencies also order it after sysinit.target. That is after systemd-modules-load and udev's trigger.
-Before=display-manager.service libvirt-guests.service pve-guests.service
+Before=nvidia-vgpud.service nvidia-vgpu-mgr.service geforce-sriov-activate-finish.service
 # nvidia-persistenced opens every GPU. It must not hold one while the card is removed and rescanned.
 Before=nvidia-persistenced.service
 ConditionPathExists=/etc/geforce-sriov/config
@@ -19,15 +24,15 @@ RequiresMountsFor=/var/lib/geforce-sriov @BINDIR@
 [Service]
 Type=oneshot
 # The leading - keeps a failed driver load from stopping activation, which then says what is wrong.
-ExecStartPre=-@BINDIR@/geforce-sriov livepatch --boot --load-driver
-ExecStart=@BINDIR@/geforce-sriov activate --boot
+ExecStartPre=-@BINDIR@/geforce-sriov livepatch --load-driver
+ExecStart=@BINDIR@/geforce-sriov activate --before-daemons
 RemainAfterExit=yes
 # TimeoutStartSec is written by install: an upper bound of the start, the sum of the limits of the first
 # step (two udev waits, the livepatch wait, two module loads and the release of unselected GPUs) and of activation (every wait, write and
 # process at its limit, per selected card and VF; at least 900 s). The
 # waiting loops end on elapsed time, so activation ends through its own limits before systemd does,
-# even on a systemd that ignores the extension below (the manual names only Type=notify; measured on
-# systemd 257.13 only). Normal activation takes seconds per card; the value matters only in a real
+# even on a systemd that ignores the extension below (the manual names only Type=notify). Normal
+# activation takes seconds per card; the value matters only in a real
 # hang. The selection and the VF count change through install, which rewrites this unit.
 # Before each step that can wait, the CLI also sends EXTEND_TIMEOUT_USEC (that step's own limit
 # plus a margin) to the notify socket.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dirent.h>
+#include <time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -14,6 +15,9 @@
 
 #include "gs_lifecycle.h"
 #include "gs_internal.h"
+#include "gs_hook.h"
+
+_Static_assert(GS_HOOK_DRIVER_MAJOR == GS_HOST_MAJOR, "the hook and the CLI admit the same driver major");
 
 /* ---- prerequisites and NVIDIA's package --------------------------------- */
 
@@ -43,11 +47,326 @@ int gs_deps_step(void)
 	for (unsigned int d = 0; d < GS_DEP_COUNT; d++) {
 		if (gs_dep_present((enum gs_dep)d, rel))
 			continue;
-		fprintf(stderr, "geforce-sriov: refused, nothing changed: a prerequisite is missing; `geforce-sriov install --dry-run`\n"
+		fprintf(stderr, "geforce-sriov: refused, nothing changed: a prerequisite is missing; `sudo geforce-sriov install --dry-run`\n"
 			"names it. " GS_PREREQ_MSG "\n");
 		return GS_EXIT_REFUSED;
 	}
 	return GS_EXIT_OK;
+}
+
+/* ---- kernel GPU drivers that take an NVIDIA GPU before nvidia does ------- */
+
+/* 1 when a *.conf file in one of root's modprobe.d directories has a `blacklist name` line. */
+static int module_blocked(const char *root, const char *name)
+{
+	static const char *const dirs[] = { "/etc/modprobe.d", "/run/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d" };
+	int found = 0;
+
+	for (unsigned int i = 0; i < sizeof(dirs) / sizeof(dirs[0]) && !found; i++) {
+		char dir[GS_PATH_MAX], p[GS_PATH_MAX];
+		struct dirent *de;
+		DIR *d;
+
+		if (gs_pathf(dir, sizeof(dir), "%s%s", root, dirs[i]) || !(d = opendir(dir)))
+			continue;
+		while (!found && (de = readdir(d))) {
+			size_t n = strlen(de->d_name);
+			char *data, *line, *save = NULL;
+			size_t len;
+
+			if (n <= 5 || strcmp(de->d_name + n - 5, ".conf") || gs_pathf(p, sizeof(p), "%s/%s", dir, de->d_name) ||
+			    gs_read_whole(p, &data, &len, GS_CONFIG_MAX_BYTES))
+				continue;
+			for (line = strtok_r(data, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save)) {
+				char *rest = NULL, *w = strtok_r(line, " \t\r", &rest), *m = w ? strtok_r(NULL, " \t\r", &rest) : NULL;
+
+				found = w && m && strcmp(w, "blacklist") == 0 && strcmp(m, name) == 0;
+			}
+			free(data);
+		}
+		closedir(d);
+	}
+	return found;
+}
+
+/* 1 when root's modules.dep of kernel release names the loadable module name (name.ko, compressed or not). */
+static int module_available(const char *root, const char *release, const char *name)
+{
+	char p[GS_PATH_MAX], line[512];
+	size_t n = strlen(name);
+	int found = 0;
+	FILE *f;
+
+	if (!release[0] || gs_pathf(p, sizeof(p), "%s/lib/modules/%s/modules.dep", root, release) || !(f = fopen(p, "r")))
+		return 0;
+	while (!found && fgets(line, sizeof(line), f)) {
+		char *colon = strchr(line, ':'), *base;
+
+		if (!colon)
+			continue;
+		*colon = '\0';
+		base = strrchr(line, '/') ? strrchr(line, '/') + 1 : line;
+		found = strncmp(base, name, n) == 0 && strncmp(base + n, ".ko", 3) == 0;
+	}
+	fclose(f);
+	return found;
+}
+
+int gs_gpu_driver_conflict(const char *root, const char *release, const char *indent, char *msg, size_t len)
+{
+	static const char *const names[] = { "nouveau", "nova_core", "nova" };
+	char p[GS_PATH_MAX];
+	const char *name = NULL;
+	int kind = 0;
+
+	for (unsigned int i = 0; i < sizeof(names) / sizeof(names[0]) && !kind; i++)
+		if (!gs_pathf(p, sizeof(p), "%s/sys/module/%s", root, names[i]) && gs_exists(p))
+			kind = GS_GPU_DRIVER_LOADED, name = names[i];
+	/* nouveau counts only while loaded, as before; nova and nova_core also when the kernel has them and nothing blocks them. */
+	for (unsigned int i = 1; i < sizeof(names) / sizeof(names[0]) && !kind; i++)
+		if (module_available(root, release, names[i]) && !module_blocked(root, names[i]))
+			kind = GS_GPU_DRIVER_UNBLOCKED, name = names[i];
+	if (!kind)
+		return 0;
+	if (kind == GS_GPU_DRIVER_UNBLOCKED)
+		snprintf(msg, len, "%s is a module of kernel %s and no modprobe.d file blocks it: at the next boot\n"
+			 "%sit can take the GPU before NVIDIA's driver does\n", name, release, indent);
+	else if (strcmp(name, "nouveau") == 0)
+		snprintf(msg, len, "nouveau is loaded, and NVIDIA's installer cannot run while it is\n");
+	else
+		snprintf(msg, len, "%s is loaded, and it can take the GPU before NVIDIA's driver does\n", name);
+	snprintf(msg + strlen(msg), len - strlen(msg),
+		 "%sPut `blacklist nouveau`, `options nouveau modeset=0`, `blacklist nova` and `blacklist nova_core` in\n"
+		 "%s/etc/modprobe.d/block-nouveau.conf (on Proxmox VE, `pve-nvidia-vgpu-helper setup` writes the blacklist lines),\n"
+		 "%srebuild the initramfs (`update-initramfs -u`, or `dracut -f`)%s",
+		 indent, indent, indent, kind == GS_GPU_DRIVER_LOADED ? " and reboot the machine" : "");
+	return kind;
+}
+
+/* ---- the host driver version an input declares, read before anything runs ---- */
+
+/* 1 when s[0..n) is one driver version: digit groups joined by dots, three or more (580.159.01), as the driver step reads them. */
+static int version_word(const char *s, size_t n)
+{
+	unsigned int groups = 1, digits = 0;
+
+	for (size_t i = 0; i < n; i++) {
+		if (s[i] >= '0' && s[i] <= '9')
+			digits++;
+		else if (s[i] == '.' && digits)
+			groups++, digits = 0;
+		else
+			return 0;
+	}
+	return digits && groups >= 3;
+}
+
+/* The first version in line (quotes and backslashes skipped), as the driver step's version reader takes it. 0 with it in ver, else -1. */
+static int first_version(const char *line, char *ver, size_t len)
+{
+	char clean[512];
+	size_t n = 0;
+
+	for (const char *s = line; *s && *s != '\n' && n + 1 < sizeof(clean); s++)
+		if (*s != '"' && *s != '\\')
+			clean[n++] = *s;
+	clean[n] = '\0';
+	for (size_t i = 0; i < n; i++) {
+		size_t k = i;
+
+		if (clean[i] < '0' || clean[i] > '9')
+			continue;
+		while (k < n && ((clean[k] >= '0' && clean[k] <= '9') || clean[k] == '.'))
+			k++;
+		while (k > i && clean[k - 1] == '.')
+			k--;
+		if (version_word(clean + i, k - i) && k - i < len) {
+			memcpy(ver, clean + i, k - i);
+			ver[k - i] = '\0';
+			return 0;
+		}
+		i = k;
+	}
+	return -1;
+}
+
+/*
+ * The version NVIDIA's .run package declares in its self-extractor header, read without running it: the lines up to the first
+ * empty line of its first 4 KiB, starting with `#! /bin/sh`, hold `version_string=<version>` and the label
+ * `label="NVIDIA Accelerated Graphics Driver for Linux-x86_64 <version>"` (the Makeself 1.6.0-nv9 header of
+ * 580.159.01-vgpu-kvm and 620.70.06-grid). The file name is not read. 0 with the version, or -1 with why.
+ */
+static int package_declared_version(const char *file, char *ver, size_t len, char *why, size_t wlen)
+{
+	static const char label_head[] = "label=\"NVIDIA Accelerated Graphics Driver for Linux-x86_64 ";
+	char head[4097], label[64] = "";
+	unsigned int versions = 0;
+	ssize_t got;
+	int fd = open(file, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		return snprintf(why, wlen, "%s cannot be read: %s", file, strerror(errno)), -1;
+	got = read(fd, head, sizeof(head) - 1);
+	close(fd);
+	if (got <= 0 || strncmp(head, "#! /bin/sh\n", 11) != 0)
+		return snprintf(why, wlen, "%s does not start like NVIDIA's .run package (#! /bin/sh)", file), -1;
+	head[got] = '\0';
+	for (char *line = head, *nl; (nl = strchr(line, '\n')) && nl != line; line = nl + 1) {
+		*nl = '\0';
+		if (strncmp(line, "version_string=", 15) == 0) {
+			versions++;
+			if (!version_word(line + 15, strlen(line + 15)) || strlen(line + 15) >= len)
+				return snprintf(why, wlen, "%s declares a malformed version_string: %.64s", file, line + 15), -1;
+			gs_copy(ver, len, line + 15);
+		} else if (strncmp(line, label_head, sizeof(label_head) - 1) == 0) {
+			gs_copy(label, sizeof(label), line + sizeof(label_head) - 1);
+			label[strcspn(label, "\"")] = '\0';
+		}
+	}
+	if (versions != 1)
+		return snprintf(why, wlen, "%s declares %s version_string in its package header", file, versions ? "more than one" : "no"), -1;
+	if (label[0] && strcmp(label, ver) != 0)
+		return snprintf(why, wlen, "%s declares version_string %s and the label %s", file, ver, label), -1;
+	return 0;
+}
+
+/* A version definition line of version.mk or Kbuild, as the driver step's reader matches it. */
+static int version_definition(const char *line)
+{
+	const char *s = line + strspn(line, " \t");
+
+	if (strstr(line, "-DNV_VERSION_STRING="))
+		return 1;
+	if (strncmp(s, "NVIDIA_VERSION", 14) == 0)
+		s += 14;
+	else if (strncmp(s, "NVIDIA_NVID_VERSION", 19) == 0)
+		s += 19;
+	else
+		return 0;
+	s += strspn(s, " \t");
+	if (*s == ':' || *s == '?' || *s == '+')
+		s++;
+	return *s == '=';
+}
+
+/* Counts version among the distinct versions in seen (*n of them; the first two are kept). */
+static void seen_add(char seen[2][64], unsigned int *n, const char *version)
+{
+	for (unsigned int i = 0; i < *n && i < 2; i++)
+		if (strcmp(seen[i], version) == 0)
+			return;
+	if (*n < 2)
+		gs_copy(seen[*n], sizeof(seen[0]), version);
+	(*n)++;
+}
+
+/*
+ * The version a source tree declares, read as the driver step reads it: line 2 of the package root's .manifest, NVIDIA_VERSION of
+ * version.mk, and the version definitions of the kernel tree's Kbuild (the tree's kernel/ when it has one). Exactly one distinct
+ * version, else -1 with why.
+ */
+static int tree_declared_version(const char *dir, char *ver, size_t len, char *why, size_t wlen)
+{
+	char p[GS_PATH_MAX], kernel[GS_PATH_MAX], line[512], seen[2][64], found[64];
+	unsigned int n = 0;
+	struct stat st;
+	FILE *f;
+
+	if (stat(dir, &st) || !S_ISDIR(st.st_mode))
+		return snprintf(why, wlen, "%s is not a source directory", dir), -1;
+	if (gs_pathf(kernel, sizeof(kernel), "%s/kernel", dir) || stat(kernel, &st) || !S_ISDIR(st.st_mode))
+		gs_copy(kernel, sizeof(kernel), dir);
+	if (!gs_pathf(p, sizeof(p), "%s/.manifest", dir) && gs_exists(p)) {
+		unsigned int no = 0;
+		int ok = 0;
+
+		if (!(f = fopen(p, "r")))
+			return snprintf(why, wlen, "%s cannot be read", p), -1;
+		while (fgets(line, sizeof(line), f) && ++no < 2)
+			;
+		fclose(f);
+		if (no == 2) {
+			char *s = line + strspn(line, " \t");
+			size_t k = strcspn(s, " \t\r\n");
+
+			ok = !s[k + strspn(s + k, " \t\r\n")] && version_word(s, k) && k < sizeof(found);
+			if (ok) {
+				memcpy(found, s, k);
+				found[k] = '\0';
+				seen_add(seen, &n, found);
+			}
+		}
+		if (!ok)
+			return snprintf(why, wlen, "%s has no valid version on its second line", p), -1;
+	}
+	for (int which = 0; which < 2; which++) {
+		if (gs_pathf(p, sizeof(p), which ? "%s/Kbuild" : "%s/version.mk", which ? kernel : dir) || !gs_exists(p))
+			continue;
+		if (!(f = fopen(p, "r")))
+			return snprintf(why, wlen, "%s cannot be read", p), -1;
+		while (fgets(line, sizeof(line), f)) {
+			if (!version_definition(line))
+				continue;
+			if (first_version(line, found, sizeof(found))) {
+				fclose(f);
+				return snprintf(why, wlen, "%s has a version definition without a version", p), -1;
+			}
+			seen_add(seen, &n, found);
+		}
+		fclose(f);
+	}
+	if (n != 1)
+		return snprintf(why, wlen, "%s declares %s version", dir, n ? "more than one" : "no"), -1;
+	gs_copy(ver, len, seen[0]);
+	return 0;
+}
+
+int gs_host_input_version(const char *driver_file, char *ver, size_t len, char *why, size_t wlen)
+{
+	const char *input = driver_file ? driver_file : gs_nvidia_source_default();
+	char reason[GS_PATH_MAX + 128], list[GS_PATH_MAX];
+	unsigned int found = driver_file ? 1 : gs_nvidia_source_candidates(list, sizeof(list));
+	unsigned long family;
+	int declared;
+
+	/* No input named: the one /usr/src/nvidia-<major>.* tree, as the driver step takes it; none or several are refused by name. */
+	if (found != 1) {
+		ver[0] = '\0';
+		if (found)
+			snprintf(why, wlen, "more than one /usr/src/nvidia-%d.* source tree is there (%s), so the NVIDIA host driver's version is not known.\n"
+				 "Give setup NVIDIA's vGPU software download with --vgpu-bundle PATH.", GS_HOST_MAJOR, list);
+		else
+			snprintf(why, wlen, "there is no /usr/src/nvidia-%d.* source tree, so the NVIDIA host driver's version is not known.\n"
+				 "Give setup NVIDIA's vGPU software download with --vgpu-bundle PATH, so that it installs NVIDIA's vGPU host driver.",
+				 GS_HOST_MAJOR);
+		return GS_EXIT_REFUSED;
+	}
+	declared = driver_file ? package_declared_version(input, ver, len, reason, sizeof(reason))
+				   : tree_declared_version(input, ver, len, reason, sizeof(reason));
+
+	if (declared) {
+		ver[0] = '\0';
+		snprintf(why, wlen, "the NVIDIA host driver's version cannot be told before it runs: %s.\n"
+			 "Give setup NVIDIA's vGPU software download with --vgpu-bundle PATH.", reason);
+		return GS_EXIT_REFUSED;
+	}
+	family = strtoul(ver, NULL, 10);
+	if (family == GS_HOST_MAJOR)
+		return GS_EXIT_OK;
+	snprintf(why, wlen, "%s declares the host driver %s, of the R%lu family, and this release\n"
+		 "builds for the R%d family only. Give a vGPU host driver of that family.",
+		 input, ver, family, GS_HOST_MAJOR);
+	return GS_EXIT_REFUSED;
+}
+
+int gs_host_input_gate(const struct gs_install_opts *o, char *ver, size_t len)
+{
+	char why[GS_PATH_MAX + 1024];
+	int r = gs_host_input_version(o->driver_file, ver, len, why, sizeof(why));
+
+	if (r)
+		fprintf(stderr, "geforce-sriov: refused, nothing changed: %s\n", why);
+	return r;
 }
 
 int gs_nvidia_package_version(const char *name, char *out, size_t len)
@@ -89,7 +408,7 @@ int gs_nvidia_package_version(const char *name, char *out, size_t len)
 
 static int userspace_installed(const char *root, const char *ver);
 
-/* The version a package that names none is taken to be: a confirmed one whose userspace is on root, else the first. */
+/* The version a package that names none is taken to be: a block's version whose userspace is on root, else the first. */
 static const char *assumed_version(const char *root)
 {
 	size_t count;
@@ -113,6 +432,24 @@ static int userspace_installed(const char *root, const char *ver)
 		    S_ISREG(st.st_mode))
 			return 1;
 	return 0;
+}
+
+/*
+ * nvidia-installer's log (backup.c): the version and the description, then one entry per path, "<type>: <path>" followed by lines of
+ * its own. Type 0 is a link it made and 1 a file it installed; the other types are copies it set aside.
+ */
+int gs_nvidia_installer_lists(const char *log, const char *path)
+{
+	char *data, *line, *save = NULL;
+	size_t len;
+	int found = 0;
+
+	if (gs_read_whole(log, &data, &len, 1 << 22))
+		return 0;
+	for (line = strtok_r(data, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save))
+		found = (line[0] == '0' || line[0] == '1') && line[1] == ':' && line[2] == ' ' && strcmp(line + 3, path) == 0;
+	free(data);
+	return found;
 }
 
 static const char *const lib_dirs[] = { "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib" };
@@ -175,6 +512,20 @@ static int root_capture(const char *root, const char *const argv[], char *out, s
 		if (errno != EINTR)
 			return -1;
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/*
+ * The type of the nvidia module on root for the running kernel, from the license `modinfo -F license nvidia` prints
+ * (gs_nv_module_of_license()). GS_NV_MODULE_NONE when there is no module or no way to ask.
+ */
+static enum gs_nv_module module_type(const char *root)
+{
+	const char *const modinfo[] = { "modinfo", "-F", "license", "nvidia", NULL };
+	char out[256];
+
+	if (root_capture(root, modinfo, out, sizeof(out)) != 0)
+		return GS_NV_MODULE_NONE;
+	return gs_nv_module_of_license(out);
 }
 
 /* Any libnvidia-vgpu.so* in root's library directories. */
@@ -323,16 +674,16 @@ static int private_copy(const char *path, const char *dst)
 	return r;
 }
 
-static int package_steps(const char *real, const char *run, const char *sha, const char *base, const char *root,
-			 int accept_license, char *dir, size_t len, int *changed);
+static int package_steps(const char *real, const char *run, const char *sha, const char *base, const struct gs_host *h,
+			 int accept_license, int stop_display, const char *const preflight[], char *dir, size_t len, int *changed);
 
 /*
  * The package is a shell script that root runs, so the file that is checked must be the file that
  * is run. It is copied once into a directory only root can enter; the copy is hashed, and only the
  * copy is run. Whoever owns the file or its directory cannot change it in between.
  */
-int gs_nvidia_package(const char *file, const char *base, const char *root, int accept_license, char *dir, size_t len,
-		      int *changed)
+int gs_nvidia_package(const char *file, const char *base, const struct gs_host *h, int accept_license, int stop_display,
+		      const char *const preflight[], char *dir, size_t len, int *changed)
 {
 	char real[PATH_MAX], sha[65], parent[GS_PATH_MAX], scratch[GS_PATH_MAX], copy[GS_PATH_MAX];
 	const char *rm_argv[] = { "rm", "-rf", "--", scratch, NULL };
@@ -343,7 +694,7 @@ int gs_nvidia_package(const char *file, const char *base, const char *root, int 
 
 	*changed = 0;
 	if (!realpath(file, real) || stat(real, &st) || !S_ISREG(st.st_mode)) {
-		fprintf(stderr, "geforce-sriov: refused, nothing changed: --driver-file %s is not a regular file\n", file);
+		fprintf(stderr, "geforce-sriov: refused, nothing changed: --host-driver %s is not a regular file\n", file);
 		return GS_EXIT_REFUSED;
 	}
 	name = strrchr(real, '/') + 1;
@@ -392,7 +743,7 @@ int gs_nvidia_package(const char *file, const char *base, const char *root, int 
 			strerror(-r));
 		r = GS_EXIT_REFUSED;
 	} else {
-		r = package_steps(real, copy, sha, base, root, accept_license, dir, len, changed);
+		r = package_steps(real, copy, sha, base, h, accept_license, stop_display, preflight, dir, len, changed);
 	}
 	unlink(copy);
 	rmdir(scratch);
@@ -402,16 +753,95 @@ int gs_nvidia_package(const char *file, const char *base, const char *root, int 
 	return r;
 }
 
+/*
+ * NVIDIA's installer must not run beside a graphical session that uses an NVIDIA GPU (gs_desktop_session). Without consent that is
+ * refused here, before anything is written, with the command that gives it. With consent (stop_display) and an active display manager
+ * unit, the unit is named in unit for the caller to stop; a session that no unit owns (a Wayland compositor or startx run from a
+ * console) cannot be stopped from here and is refused either way, with the process named. A desktop on another GPU, and a display
+ * manager with no session on an NVIDIA GPU (its greeter has exited, or it runs on an iGPU or a BMC), change nothing: install goes on
+ * and stops nothing. 0 to go on, else GS_EXIT_REFUSED.
+ */
+static int display_gate(const struct gs_host *h, int stop_display, char *unit, size_t len)
+{
+	char why[GS_PATH_MAX + 64], who[96];
+	int active;
+
+	unit[0] = '\0';
+	if (!gs_desktop_session(h->sys, h->proc, NULL, who, sizeof(who)))
+		return 0;
+	gs_display_manager(h, unit, len, &active, why, sizeof(why));
+	if (!active) {
+		unit[0] = '\0';
+		fprintf(stderr, "geforce-sriov: refused, nothing changed: a graphical session on an NVIDIA GPU is running: %s.\n"
+			"NVIDIA's installer does not run beside one. No display manager unit owns it, so install cannot stop it.\n"
+			"Log out of that session or end that process, then run the same command again.\n", who);
+		return GS_EXIT_REFUSED;
+	}
+	if (stop_display)
+		return 0;
+	fprintf(stderr, "geforce-sriov: refused, nothing changed: %s is running, and NVIDIA's installer does not run beside a graphical\n"
+		"session on an NVIDIA GPU. The graphical session runs as %s.\n", unit, who);
+	fprintf(stderr, "Save your work, then run the same command again with --stop-display-manager: install stops %s for NVIDIA's installer and\n"
+		"starts it again afterwards. To do it yourself, run `systemctl stop %s`, run the command, then `systemctl start %s`.\n",
+		unit, unit, unit);
+	unit[0] = '\0';
+	return GS_EXIT_REFUSED;
+}
+
+/* The last ERROR line of NVIDIA's installer log below root, when the log was written since began: the reason the installer gives. */
+static void installer_reason(const char *root, time_t began, char *out, size_t len)
+{
+	char path[GS_PATH_MAX], line[1024];
+	struct stat st;
+	FILE *f;
+
+	out[0] = '\0';
+	if (gs_pathf(path, sizeof(path), "%s/var/log/nvidia-installer.log", root) || stat(path, &st) || st.st_mtime < began ||
+	    !(f = fopen(path, "r")))
+		return;
+	while (fgets(line, sizeof(line), f))
+		if (strncmp(line, "ERROR:", 6) == 0) {
+			line[strcspn(line, "\n")] = '\0';
+			gs_copy(out, len, line);
+		}
+	fclose(f);
+}
+
+/*
+ * NVIDIA's installer writes its DKMS source /usr/src/nvidia-<version> with the modes of its .manifest, which give pahole.sh no
+ * execute bit, while NVIDIA's kernel Makefile runs it as a program in the module BTF step. A kernel whose headers build module BTF
+ * then fails every DKMS build of the module ("pahole.sh: Permission denied"), and each copy of the tree keeps the mode. The bit is
+ * set when the file is there without it; a fixed NVIDIA release leaves nothing to do.
+ */
+static int source_pahole_mode(const char *root, const char *version)
+{
+	char p[GS_PATH_MAX];
+	struct stat st;
+
+	if (!version || gs_pathf(p, sizeof(p), "%s/usr/src/nvidia-%s/pahole.sh", root, version) || lstat(p, &st) != 0 ||
+	    !S_ISREG(st.st_mode) || (st.st_mode & 0111) == 0111)
+		return GS_EXIT_OK;
+	if (chmod(p, (st.st_mode & 07777) | 0111) != 0) {
+		fprintf(stderr, "geforce-sriov: cannot make %s executable: %s. NVIDIA's installer leaves it without its execute bit;\n"
+			"a kernel whose headers build module BTF then fails NVIDIA's DKMS build. Run: chmod +x %s\n", p, strerror(errno), p);
+		return GS_EXIT_FAIL;
+	}
+	printf("made %s executable: NVIDIA's installer leaves it without its execute bit, and kernels whose headers build module BTF\n"
+	       "run it when they build NVIDIA's module\n", p);
+	return GS_EXIT_OK;
+}
+
 /* real is the file the user named, for the messages; run is the private copy, with the digest sha. */
-static int package_steps(const char *real, const char *run, const char *sha, const char *base, const char *root,
-			 int accept_license, char *dir, size_t len, int *changed)
+static int package_steps(const char *real, const char *run, const char *sha, const char *base, const struct gs_host *h,
+			 int accept_license, int stop_display, const char *const preflight[], char *dir, size_t len, int *changed)
 {
 	char tag[80], ver[80], tmp[GS_PATH_MAX], p[GS_PATH_MAX], line[80];
-	const struct gs_confirmed_version *rows, *named = NULL;
 	const char *want;
-	size_t count;
 	struct stat st;
-	int r, have_ver, installed, extracted = 0, recorded = 0;
+	int r, have_ver, installed, extracted = 0, mismatch;
+	enum gs_nv_module have_module;
+	const char *root = h->root ? h->root : "";
+	char unit[256] = ""; /* the display manager unit to stop for NVIDIA's installer, "" when none */
 
 	have_ver = gs_nvidia_package_version(real, ver, sizeof(ver)) == 0;
 	if (have_ver)
@@ -424,32 +854,22 @@ static int package_steps(const char *real, const char *run, const char *sha, con
 	}
 	printf("\n== NVIDIA's package %s (SHA-256 %s)\n"
 	       "What is run below is a copy of that file that only root can change: %s\n", real, sha, run);
-	/*
-	 * The package is a shell script: extracting it runs it as root. A file with a recorded digest is
-	 * a recorded package. A file that is named as a version with a recorded digest must be that
-	 * file; any other file is run after a notice.
-	 */
-	rows = gs_confirmed_versions(&count);
-	for (size_t i = 0; i < count; i++) {
-		if (!rows[i].package)
-			continue;
-		if (strcmp(sha, rows[i].package) == 0)
-			recorded = 1;
-		else if (!named && have_ver && strcmp(ver, rows[i].host) == 0)
-			named = &rows[i];
-	}
-	if (!recorded && named) {
-		fprintf(stderr, "geforce-sriov: refused, nothing changed: %s is named as NVIDIA's %s package, but its SHA-256\n"
-			"is not %s, the recorded digest of that package. It was not run.\n"
-			"Download it again from NVIDIA, or rename the file if it is a different package.\n",
-			real, named->host, named->package);
-		return GS_EXIT_REFUSED;
-	}
-	if (!recorded)
-		printf("Notice: no digest is recorded for this package. It is a shell script and is run to extract it,\n"
-		       "so use only a package you trust.\n");
+	/* The package is a shell script: extracting it runs it as root. NVIDIA's host packages have no recorded digest. */
+	printf("Notice: this package is a shell script and is run to extract it, so use only a package you trust.\n");
 	/* Before anything is written. */
 	if ((r = gs_package_conflict(real, root, accept_license)))
+		return r;
+	/* The driver step needs the userspace of the version it patches; an unnamed package is taken to be that one. */
+	want = have_ver ? ver : assumed_version(root);
+	installed = userspace_installed(root, want);
+	/*
+	 * NVIDIA's installer also runs over an installed userspace when the nvidia module for the running kernel is NVIDIA's open
+	 * one: geforce-sriov builds the proprietary module, and that is how a host moves from the open module type to it.
+	 */
+	have_module = module_type(root);
+	mismatch = have_module == GS_NV_MODULE_OPEN;
+	/* Its installer must not run beside a graphical session on an NVIDIA GPU: said before the extraction writes anything. */
+	if (accept_license && !(installed && !mismatch && have_ver) && (r = display_gate(h, stop_display, unit, sizeof(unit))))
 		return r;
 	if (gs_exists(dir)) {
 		char *have = NULL;
@@ -498,63 +918,116 @@ static int package_steps(const char *real, const char *run, const char *sha, con
 		printf("extracted to %s\n", dir);
 		extracted = *changed = 1;
 	}
-	/* The driver step needs the userspace of the version it patches; an unnamed package is taken to be that one. */
-	want = have_ver ? ver : assumed_version(root);
-	installed = userspace_installed(root, want);
-	if (installed && (have_ver || !accept_license)) {
+	if (installed && !mismatch && (have_ver || !accept_license)) {
 		printf("NVIDIA's vGPU userspace %s is already installed; NVIDIA's installer not run\n", want);
-		return GS_EXIT_OK;
+		return source_pahole_mode(root, want);
 	}
 	if (!accept_license) {
-		fprintf(stderr, "geforce-sriov: refused: extracted only. Building NVIDIA's module needs NVIDIA's vGPU userspace\n"
-			"(nvidia-vgpud, nvidia-vgpu-mgr, libnvidia-vgpu.so and sriov-manage), which is not installed.\n"
-			"Run NVIDIA's installer yourself (`sh %s --dkms --skip-module-load --kernel-module-type=proprietary`), or rerun with\n"
-			"--accept-nvidia-license to have install run it. Nothing else changed.\n", real);
+		if (installed)
+			fprintf(stderr, "geforce-sriov: refused: extracted only. NVIDIA's nvidia module for this kernel is the %s one, and geforce-sriov\n"
+				"needs the proprietary one. Run NVIDIA's installer yourself (`sh %s --dkms --skip-module-load --kernel-module-type=proprietary`),\n"
+				"or rerun with --accept-nvidia-license to have install run it. Nothing else changed.\n",
+				gs_nv_module_name(have_module), real);
+		else
+			fprintf(stderr, "geforce-sriov: refused: extracted only. Building NVIDIA's module needs NVIDIA's vGPU userspace\n"
+				"(nvidia-vgpud, nvidia-vgpu-mgr, libnvidia-vgpu.so and sriov-manage), which is not installed.\n"
+				"Run NVIDIA's installer yourself (`sh %s --dkms --skip-module-load --kernel-module-type=proprietary`), or rerun with\n"
+				"--accept-nvidia-license to have install run it. Nothing else changed.\n", real);
 		return extracted ? GS_EXIT_FAIL : GS_EXIT_REFUSED;
 	}
-	if (!gs_pathf(p, sizeof(p), "%s/sys/module/nouveau", root) && gs_exists(p)) {
-		fprintf(stderr, "geforce-sriov: refused: nouveau is loaded, and NVIDIA's installer cannot run while it is.\n"
-			"Put `blacklist nouveau` and `options nouveau modeset=0` in /etc/modprobe.d/blacklist-nouveau.conf,\n"
-			"rebuild the initramfs (`update-initramfs -u`, or `dracut -f`), power the machine off and on, then rerun.\n"
-			"Nothing else changed.\n");
+	/* Only a loaded driver refuses here ("" as the release); one that is merely not blocked is a warning of the host check. */
+	if (gs_gpu_driver_conflict(root, "", "", p, sizeof(p))) {
+		fprintf(stderr, "geforce-sriov: refused: %s, then rerun.\nNothing else changed.\n", p);
 		return extracted ? GS_EXIT_FAIL : GS_EXIT_REFUSED;
+	}
+	/* The patch sites are checked on the extraction before NVIDIA's installer changes the host: a refusal then changes nothing more. */
+	if (preflight) {
+		const char *argv[16];
+		size_t n = 0;
+
+		while (preflight[n] && n < 12) {
+			argv[n] = preflight[n];
+			n++;
+		}
+		argv[n++] = "--source";
+		argv[n++] = dir;
+		argv[n] = NULL;
+		fflush(stdout);
+		if (gs_run(argv) != 0) {
+			fprintf(stderr, "geforce-sriov: NVIDIA's installer was not run, so the host driver is as it was. The package stays extracted in %s.\n"
+				"The lines above name the patch site this release cannot find in that package; give another vGPU host package.\n",
+				dir);
+			return extracted ? GS_EXIT_FAIL : GS_EXIT_REFUSED;
+		}
 	}
 	{
 		/* --skip-module-load: nothing may load nvidia before the early unit loads the livepatch.
-		 * --kernel-module-type=proprietary: the installer otherwise selects the type from the attached GPUs. */
-		const char *inst_argv[] = { "sh", run, "--silent", "--dkms", "--skip-module-load",
-					    "--kernel-module-type=proprietary", NULL };
+		 * --kernel-module-type=proprietary: the installer otherwise selects the type from the attached GPUs.
+		 * --no-x-check: its check refuses any X server, also one on another GPU; display_gate has refused a session on an NVIDIA one. */
+		char reason[1024];
+		const char *inst_argv[] = { "sh", run, "--silent", "--dkms", "--skip-module-load", "--kernel-module-type=proprietary", "--no-x-check", NULL };
+		const char *stop_argv[] = { "systemctl", "stop", unit, NULL };
+		const char *start_argv[] = { "systemctl", "start", unit, NULL };
+		time_t began = time(NULL);
 
 		gs_pathf(p, sizeof(p), "%s/LICENSE", dir);
-		printf("NVIDIA's licence: --accept-nvidia-license accepts the licence agreement of this package for you\n"
+		printf("NVIDIA's license: --accept-nvidia-license accepts the license agreement of this package for you\n"
 		       "(%s). NVIDIA's installer runs with --silent and asks nothing.\n"
-		       "sh %s --silent --dkms --skip-module-load --kernel-module-type=proprietary\n",
+		       "sh %s --silent --dkms --skip-module-load --kernel-module-type=proprietary --no-x-check\n",
 		       gs_exists(p) ? p : "NVIDIA's installer shows it when run without --silent", run);
+		if (unit[0]) {
+			/* A Ctrl-C or a hangup while the display manager is stopped waits until it is started again. */
+			gs_signals_hold();
+			printf("systemctl stop %s\n", unit);
+			fflush(stdout);
+			if ((r = gs_host_run(h, stop_argv, GS_MODULE_DEADLINE_MS))) {
+				fprintf(stderr, "geforce-sriov: systemctl stop %s exited with %d; NVIDIA's installer was not run.\n", unit, r);
+				gs_signals_release();
+				return extracted ? GS_EXIT_FAIL : GS_EXIT_REFUSED;
+			}
+			if (gs_desktop_session(h->sys, h->proc, NULL, line, sizeof(line))) {
+				gs_host_run(h, start_argv, GS_MODULE_DEADLINE_MS);
+				fprintf(stderr, "geforce-sriov: a graphical session on an NVIDIA GPU still runs after %s was stopped: %s.\n"
+					"NVIDIA's installer does not run beside one. Log out of that session or end that process, then run the same\n"
+					"command again. NVIDIA's installer was not run.\n", unit, line);
+				gs_signals_release();
+				return extracted ? GS_EXIT_FAIL : GS_EXIT_REFUSED;
+			}
+		}
 		fflush(stdout);
 		*changed = 1;
 		r = gs_run(inst_argv);
+		if (unit[0]) {
+			printf("systemctl start %s\n", unit);
+			if (gs_host_run(h, start_argv, GS_MODULE_DEADLINE_MS))
+				fprintf(stderr, "geforce-sriov: systemctl start %s failed; start it yourself to get the display back\n", unit);
+			gs_signals_release();
+		}
 		if (r != 0) {
-			fprintf(stderr, "geforce-sriov: NVIDIA's installer exited with %d; see /var/log/nvidia-installer.log.\n"
-				"geforce-sriov's own files are not installed\n", r);
+			fprintf(stderr, "geforce-sriov: NVIDIA's installer exited with %d; see /var/log/nvidia-installer.log.\n", r);
+			installer_reason(root, began, reason, sizeof(reason));
+			if (reason[0])
+				fprintf(stderr, "NVIDIA's installer says: %s\n", reason);
+			fprintf(stderr, "geforce-sriov's own files are not installed\n");
 			return GS_EXIT_FAIL;
 		}
 	}
-	return GS_EXIT_OK;
+	return source_pahole_mode(root, want);
 }
 
 /*
- * --driver-file on a live install: NVIDIA's package extracted (and installed, with the licence
+ * --driver-file on a live install: NVIDIA's package extracted (and installed, with the license
  * accepted), then its vGPU daemon units and sriov-manage put in place where systemd and the config
  * do not find them yet. dir receives the extracted root; x->written is set once anything was written.
  */
-int gs_nvidia_files(struct ctx *x, const struct gs_install_opts *o, const struct gs_config *cfg, char *dir,
-			size_t len)
+int gs_nvidia_files(struct ctx *x, const struct gs_install_opts *o, const struct gs_config *cfg, const char *const preflight[], char *dir, size_t len)
 {
 	static const char *const units[] = { "nvidia-vgpud.service", "nvidia-vgpu-mgr.service" };
 	static const char *const unit_dirs[] = { "systemd", "init-scripts/systemd" };
 	char src[GS_PATH_MAX], dst[GS_PATH_MAX];
 	int changed, copied = 0;
-	int r = gs_nvidia_package(o->driver_file, GS_NVIDIA_PKG_DIR, "", o->accept_nvidia_license, dir, len, &changed);
+	int r = gs_nvidia_package(o->driver_file, GS_NVIDIA_PKG_DIR, &gs_host_live, o->accept_nvidia_license, o->stop_display_manager,
+				  preflight, dir, len, &changed);
 
 	x->written |= changed;
 	if (r)

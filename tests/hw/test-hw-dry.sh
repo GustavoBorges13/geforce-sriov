@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Offline test of the hardware smoke scripts in this directory (common.sh, 40-resmoke.sh, smoke040.sh).
-# They run on the pve host with root, ssh, qm and the GPUs; here each one runs in its dry mode
-# (DRY=1, or smoke040.sh --dry-run), which prints every command and every "CHECK name :: condition"
+# Offline test of the hardware smoke scripts in this directory (common.sh, 46-setup.sh).
+# They run on the Proxmox host with root, ssh, qm and the GPUs; here each one runs in its dry mode
+# (DRY=1), which prints every command and every "CHECK name :: condition"
 # instead of acting. This test proves the script logic and nothing about hardware:
 #   - the script parses, takes its options and exits 0 without a failure line;
 #   - it starts no host tool: ssh, qm, systemctl, journalctl, nvidia-smi, ... are stubs that record
@@ -14,6 +14,9 @@
 set -eu
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# The scripts read their lab settings (VM ids, addresses, directories) from an untracked file; the fixtures are made with the example.
+GS_LAB_ENV=$here/lab.env.example
+export GS_LAB_ENV
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/gs-hw-dry.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 passed=0
@@ -89,38 +92,37 @@ refuses() {
 	check "$name: starts no host tool" test ! -s "$calls"
 }
 
-for s in common.sh 40-resmoke.sh smoke040.sh; do
+for s in common.sh 46-setup.sh; do
 	check "$s: bash -n" bash -n "$here/$s"
 done
 
-# The scripts' default dry directories are absolute paths in /tmp; with GS_DRY_DIR set they must
+# The scripts' default dry directory is an absolute path in /tmp; with GS_DRY_DIR set it must
 # not be created or touched by any case.
-absolute_state() { find /tmp/final-dry /tmp/smoke040-dry -printf '%p %T@\n' 2>/dev/null | sort || true; }
+absolute_state() { find /tmp/final-dry -printf '%p %T@\n' 2>/dev/null | sort || true; }
 absolute_before=$(absolute_state)
-run_case smoke040-default smoke040.sh --dry-run
-run_case smoke040-default-boot-ada smoke040.sh --dry-run --placement default --boot ada
-run_case smoke040-phase-boot smoke040.sh --dry-run --phase boot --display off
-run_case resmoke-install 40-resmoke.sh install
-run_case resmoke-boot 40-resmoke.sh boot
+run_case setup-first 46-setup.sh first
+run_case setup-boot 46-setup.sh boot
+run_case setup-change 46-setup.sh change
+run_case setup-refuse 46-setup.sh refuse
 check "the default dry directories in /tmp were not touched" test "$absolute_before" = "$(absolute_state)"
 
 # Each run writes its own evidence directory, named by step, phase and boot id, and never reuses one:
 # a second run in the same boot (same state directory) is refused before anything else happens.
-evdir=$tmp/dry-resmoke-boot/state
-check "40-resmoke.sh boot: evidence directory is <step>-<phase>-<boot id>" \
-	sh -c "ls -d '$evdir'/40-resmoke-boot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] >/dev/null"
+evdir=$tmp/dry-setup-boot/state
+check "46-setup.sh boot: evidence directory is <step>-<phase>-<boot id>" \
+	sh -c "ls -d '$evdir'/46-setup-boot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] >/dev/null"
 : >"$calls"
 before=$(find "$evdir" -printf '%p %T@\n' | sort)
 rc=0
-(cd "$tmp" && PATH="$stubs:$PATH" DRY=1 GS_DRY_DIR="$evdir" bash "$here/40-resmoke.sh" boot) >"$tmp/reuse.out" 2>"$tmp/reuse.err" || rc=$?
-check "40-resmoke.sh boot: second run in the same boot is refused (exit 2)" test "$rc" -eq 2
-check "40-resmoke.sh boot: the refusal names the existing directory" grep -q 'already exists' "$tmp/reuse.err"
-check "40-resmoke.sh boot: a refused run starts no host tool" test ! -s "$calls"
-check "40-resmoke.sh boot: a refused run leaves the earlier evidence untouched" test "$before" = "$(find "$evdir" -printf '%p %T@\n' | sort)"
+(cd "$tmp" && PATH="$stubs:$PATH" DRY=1 GS_DRY_DIR="$evdir" bash "$here/46-setup.sh" boot) >"$tmp/reuse.out" 2>"$tmp/reuse.err" || rc=$?
+check "46-setup.sh boot: second run in the same boot is refused (exit 2)" test "$rc" -eq 2
+check "46-setup.sh boot: the refusal names the existing directory" grep -q 'already exists' "$tmp/reuse.err"
+check "46-setup.sh boot: a refused run starts no host tool" test ! -s "$calls"
+check "46-setup.sh boot: a refused run leaves the earlier evidence untouched" test "$before" = "$(find "$evdir" -printf '%p %T@\n' | sort)"
 : >"$calls"
 rc=0
-(cd "$tmp" && PATH="$stubs:$PATH" DRY=1 GS_DRY_DIR="$evdir" bash "$here/40-resmoke.sh" install) >"$tmp/other-phase.out" 2>&1 || rc=$?
-check "40-resmoke.sh install: another phase in the same boot gets its own directory" test "$rc" -eq 0
+(cd "$tmp" && PATH="$stubs:$PATH" DRY=1 GS_DRY_DIR="$evdir" bash "$here/46-setup.sh" change) >"$tmp/other-phase.out" 2>&1 || rc=$?
+check "46-setup.sh change: another phase in the same boot gets its own directory" test "$rc" -eq 0
 
 # Plain begin keeps the fixed name $E2E/NAME (other steps read each other's evidence by it) and may be rerun.
 plain=$tmp/plain-state
@@ -132,18 +134,8 @@ check "begin: evidence directory is still \$E2E/NAME, with no boot id" test -d "
 check "begin: a rerun of the same step is not refused" test "$(grep -c '=== 99-plain: 0 failure' "$tmp/plain.out")" -eq 2
 check "begin: starts no host tool" test ! -s "$calls"
 
-# smoke040.sh takes DRY=1 from the environment as well as --dry-run.
-: >"$calls"
-(cd "$tmp" && PATH="$stubs:$PATH" DRY=1 GS_DRY_DIR="$tmp/env-state" bash "$here/smoke040.sh" --phase boot) >"$tmp/env.out" 2>&1 || true
-check "smoke040.sh: DRY=1 in the environment is a dry run" grep -q 'dry=1' "$tmp/env.out"
-check "smoke040.sh: DRY=1 in the environment starts no host tool" test ! -s "$calls"
-
-refuses "smoke040.sh: unknown argument" 2 bash "$here/smoke040.sh" --dry-run --bogus
-refuses "smoke040.sh: removed --slots" 2 bash "$here/smoke040.sh" --dry-run --slots 4
-refuses "smoke040.sh: bad placement" 2 bash "$here/smoke040.sh" --dry-run --placement middle
-refuses "smoke040.sh: bad --boot" 2 bash "$here/smoke040.sh" --dry-run --boot gpu
-refuses "40-resmoke.sh: no phase" 2 bash "$here/40-resmoke.sh"
-refuses "40-resmoke.sh: unknown phase" 2 bash "$here/40-resmoke.sh" later
+refuses "46-setup.sh: no phase" 2 bash "$here/46-setup.sh"
+refuses "46-setup.sh: unknown phase" 2 bash "$here/46-setup.sh" later
 
 printf 'hw dry-run fixtures: %s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

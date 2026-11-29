@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: MIT
 # geforce-sriov @VERSION@: admit vgpud only when the selected VFs are ready.
 # The identity hook is loaded into vgpud only, never into nvidia-vgpu-mgr.
+# The environment file points vgpud at the vGPU type table geforce-sriov writes (NV_VGPU_CFG_FILE)
+# and names, per selected GPU, the subsystem the hook presents so that vgpud finds that GPU's section
+# (GEFORCE_SRIOV_SUBSYSTEM_<address>); both are written in one step before vgpud starts. With no GPU
+# selected the file is absent and vgpud reads NVIDIA's own vgpuConfig.xml.
+# geforce_sriov.skip on the kernel command line keeps vgpud from starting: that boot has no NVIDIA driver.
+[Unit]
+ConditionKernelCommandLine=!geforce_sriov.skip
 [Service]
 ExecStartPre=@BINDIR@/geforce-sriov check --daemon-ready
 Environment=LD_PRELOAD=@HOOK@
+EnvironmentFile=-/var/lib/geforce-sriov/vgpud-type-table.env

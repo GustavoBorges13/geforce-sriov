@@ -40,17 +40,23 @@ int gs_addr_listed(const struct gs_addr *list, unsigned int n, const char *s)
 
 const struct gs_build_src gs_build_live = { 0 };
 
-void gs_kms_build_read(const struct gs_build_src *src, struct gs_kms_build *kb)
+/* One record line's value into out: 1 when the record has key, else 0 with out "". */
+int gs_record_value(const char *record, const char *key, char *out, size_t len)
 {
-	const char *record = src ? (src->record ? src->record : GS_DRIVER_BUILD) : NULL;
-	char v[8];
+	char *data, *line, *save = NULL;
+	size_t dlen, klen = strlen(key);
+	int found = 0;
 
-	kb->ada_placement = kb->display = -1;
-	if (!record || !gs_exists(record))
-		return;
-	kb->ada_placement = gs_record_value(record, "ada_placement", v, sizeof(v)) && strcmp(v, "1") == 0;
-	if (gs_record_value(record, "display", v, sizeof(v)) && (strcmp(v, "1") == 0 || strcmp(v, "0") == 0))
-		kb->display = v[0] == '1';
+	out[0] = '\0';
+	if (gs_read_whole(record, &data, &dlen, 1 << 16))
+		return 0;
+	for (line = strtok_r(data, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save))
+		if (strncmp(line, key, klen) == 0 && line[klen] == '=') {
+			gs_copy(out, len, line + klen + 1);
+			found = 1;
+		}
+	free(data);
+	return found;
 }
 
 /* 1 when the kernel command line carries pci=...noari... (the module cannot see it). */
@@ -71,6 +77,21 @@ int gs_cmdline_noari(const char *procroot)
 			if (strcmp(opt, "noari") == 0)
 				found = 1;
 	}
+	free(data);
+	return found;
+}
+
+/* 1 when the kernel command line carries the token geforce_sriov.skip: this boot has no NVIDIA driver and runs no NVIDIA tool. */
+int gs_cmdline_skip(const char *procroot)
+{
+	char p[GS_PATH_MAX], *data, *tok, *save = NULL;
+	size_t len;
+	int found = 0;
+
+	if (gs_pathf(p, sizeof(p), "%s/cmdline", procroot) || gs_read_whole(p, &data, &len, 1 << 16))
+		return 0;
+	for (tok = strtok_r(data, " \t\n", &save); tok && !found; tok = strtok_r(NULL, " \t\n", &save))
+		found = strcmp(tok, "geforce_sriov.skip") == 0;
 	free(data);
 	return found;
 }
@@ -141,8 +162,8 @@ int gs_loaded_line(const char *sysroot, const struct gs_build *b, char *line, si
 	free(data);
 	if (r || strcmp(id, b->found_id) == 0)
 		return 0;
-	snprintf(line, len, "the running nvidia module (build-id %.12s) is not the installed one (%.12s); power the "
-		 "machine off and on to load it", id, b->found_id);
+	snprintf(line, len, "the running NVIDIA module (build-id %.12s) is not the installed one (%.12s); %s", id, b->found_id,
+		 "reboot to load it");
 	return 1;
 }
 
@@ -185,6 +206,12 @@ void gs_read_module_state(const char *sysroot, struct gs_module_state *m)
 		gs_read_attr(p, m->vfs, sizeof(m->vfs));
 	if (!gs_pathf(p, sizeof(p), "%s/module/%s/parameters/bdfs", sysroot, GS_MODULE_NAME))
 		gs_read_attr(p, m->bdfs, sizeof(m->bdfs));
+	if (!gs_pathf(p, sizeof(p), "%s/module/%s/parameters/blackwell_vfs", sysroot, GS_MODULE_NAME))
+		gs_read_attr(p, m->bw_vfs, sizeof(m->bw_vfs));
+	if (!gs_pathf(p, sizeof(p), "%s/module/%s/parameters/blackwell_bdfs", sysroot, GS_MODULE_NAME))
+		gs_read_attr(p, m->bw_bdfs, sizeof(m->bw_bdfs));
+	if (!gs_pathf(p, sizeof(p), "%s/module/%s/parameters/pf_vfs", sysroot, GS_MODULE_NAME))
+		gs_read_attr(p, m->pf_vfs, sizeof(m->pf_vfs));
 	if (!gs_pathf(p, sizeof(p), "%s/kernel/livepatch/%s", sysroot, GS_MODULE_NAME))
 		m->lp_present = gs_exists(p);
 	if (m->lp_present) {
@@ -205,6 +232,47 @@ unsigned int gs_module_vfs(const struct gs_module_state *m)
 	unsigned int v;
 
 	return m->vfs[0] && !gs_parse_vfs(m->vfs, &v) ? v : GS_DEFAULT_VFS;
+}
+
+/* The Blackwell VF count the loaded module raises to; 0 when it raises none or has no such parameter. */
+unsigned int gs_module_bw_vfs(const struct gs_module_state *m)
+{
+	unsigned int v;
+
+	return m->bw_vfs[0] && !gs_parse_vfs(m->bw_vfs, &v) ? v : 0;
+}
+
+/* 1 when every address of the comma list a is in the comma list b. */
+static int list_within(const char *a, const char *b)
+{
+	struct gs_addr la[2 * GS_CFG_MAX_BDFS], lb[2 * GS_CFG_MAX_BDFS];
+	unsigned int na = 0, nb = 0;
+	char err[128];
+
+	if (a[0] && gs_parse_addr_list("bdfs", a, la, &na, err, sizeof(err)))
+		return 0;
+	if (b[0] && gs_parse_addr_list("bdfs", b, lb, &nb, err, sizeof(err)))
+		return 0;
+	for (unsigned int i = 0; i < na; i++)
+		if (!gs_addr_listed(lb, nb, la[i].str))
+			return 0;
+	return 1;
+}
+
+unsigned int gs_lp_differences(const struct gs_module_state *m, const char *ari, const char *msix, const struct gs_livepatch_plan *p)
+{
+	unsigned int d = 0;
+
+	/* The module's own vfs counts only for the PFs of bdfs: a Blackwell-only host has none (its cards take blackwell_vfs and pf_vfs). */
+	if (((m->bdfs[0] || p->bdfs[0]) && gs_module_vfs(m) != p->vfs) || gs_module_bw_vfs(m) != p->bw_vfs || strcmp(m->pf_vfs, p->pf_map) != 0)
+		d |= GS_LPD_COUNT;
+	if (strcmp(m->ari, ari) != 0 || strcmp(m->msix, msix) != 0)
+		d |= GS_LPD_MODE;
+	if (!list_within(p->bdfs, m->bdfs) || !list_within(p->bw_bdfs, m->bw_bdfs))
+		d |= GS_LPD_JOINS;
+	if (!list_within(m->bdfs, p->bdfs) || !list_within(m->bw_bdfs, p->bw_bdfs))
+		d |= GS_LPD_LEAVES;
+	return d;
 }
 
 int gs_read_dev_attr(const char *sys, const char *bdf, const char *name, char *buf, size_t len)
@@ -258,16 +326,29 @@ int gs_vf_list(const char *sys, const struct gs_addr *pf, unsigned int numvfs, s
 	return 0;
 }
 
-int gs_select_cards(const char *sys, const struct gs_config *cfg, const struct gs_activate_opts *o,
-			struct gs_vgpu_card *out, unsigned int *n)
+int gs_vf_typed(const char *sys, const struct gs_addr *pf, unsigned int except, char *had, size_t len)
 {
-	const struct gs_addr *ada = NULL, *ampere = NULL;
+	char p[GS_PATH_MAX];
 
+	for (unsigned int k = 0; k < GS_VFS_MAX; k++) {
+		if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices/%s/virtfn%u", sys, pf->str, k) || !gs_exists(p))
+			break;
+		if (gs_pathf(p, sizeof(p), "%s/bus/pci/devices/%s/virtfn%u/nvidia/current_vgpu_type", sys, pf->str, k) ||
+		    gs_read_attr(p, had, len) || strcmp(had, "0") == 0 || (except && strtoul(had, NULL, 10) == except))
+			continue;
+		return (int)k;
+	}
+	return -1;
+}
+
+int gs_select_cards(const char *sys, const struct gs_config *cfg, const struct gs_activate_opts *o, struct gs_vgpu_card *out,
+		    unsigned int *n)
+{
 	*n = 0;
 	for (unsigned int i = 0; i < o->ndevices; i++) {
 		if (!gs_addr_listed(cfg->bdfs, cfg->nbdfs, o->devices[i].str)) {
-			fprintf(stderr, "geforce-sriov: refused, nothing changed: --device %s is not selected (bdfs= in %s)\n",
-				o->devices[i].str, gs_config_path());
+			fprintf(stderr, "geforce-sriov: refused, nothing changed: %s is not set up for VMs. Run: " GS_NEXT_SETUP "\n",
+				o->devices[i].str);
 			return GS_EXIT_REFUSED;
 		}
 	}
@@ -289,28 +370,15 @@ int gs_select_cards(const char *sys, const struct gs_config *cfg, const struct g
 				pf->str, c.vendor, c.device);
 			return GS_EXIT_REFUSED;
 		}
-		if (e->generation == GS_ADA && !ada)
-			ada = pf;
-		else if (e->generation == GS_AMPERE && !ampere)
-			ampere = pf;
 		/* Every field starts zeroed: the caller must never inherit a stale VF count or address list. */
 		memset(&out[*n], 0, sizeof out[*n]);
 		out[*n].pf = *pf;
 		out[*n].generation = e->generation;
-		out[(*n)++].type = o->type ? o->type : gs_config_vgpu_type(cfg, e->generation);
+		gs_vgpu_card_types(cfg, &c, &out[*n]);
+		(*n)++;
 	}
 	if (*n == 0) {
-		fprintf(stderr, "geforce-sriov: refused, nothing changed: no GPU is selected (bdfs= in %s)\n",
-			gs_config_path());
-		return GS_EXIT_REFUSED;
-	}
-	if (o->type && ada && ampere) {
-		fprintf(stderr, "geforce-sriov: refused, nothing changed: --type %u would set one vGPU type on Ada (%s) and Ampere (%s)\n"
-			"cards, and no type fits both (%u is not creatable on the professional counterpart of the Ampere cards, %u not on that of the Ada cards). Omit --type\n"
-			"for the per-generation defaults (%u Ada, %u Ampere), or, for check, name one generation's GPUs with --device.\n"
-			"Set type_ada= and type_ampere= in %s to choose one per generation\n", o->type, ada->str, ampere->str,
-			GS_VGPU_TYPE_ADA, GS_VGPU_TYPE_AMPERE, gs_config_vgpu_type(cfg, GS_ADA),
-			gs_config_vgpu_type(cfg, GS_AMPERE), gs_config_path());
+		fprintf(stderr, "geforce-sriov: no GPU is set up for VMs yet. Run: " GS_NEXT_SETUP "\n");
 		return GS_EXIT_REFUSED;
 	}
 	return 0;
@@ -451,12 +519,42 @@ int gs_display_lacking(const struct gs_build_src *src, const char *sys, const st
 	char why[256];
 
 	return gs_build_identity(src, gs_is_live_root(sys), &b) && b.record_read && strcmp(b.rec_kernel, b.release) == 0 &&
-	       b.display == 0 &&
-	       gs_display_effective(sys, cfg,
-				    gs_display_inputs(gs_is_live_root(sys) ? GS_INPUTS_DIR : NULL, NULL, NULL, NULL), why,
-				    sizeof(why));
+	       b.display == 0 && gs_display_effective(sys, cfg, why, sizeof(why));
 }
 
+int gs_build_choices_stale(const struct gs_build_src *src, const char *sys, const struct gs_config *cfg, char *why, size_t len)
+{
+	static const char *const key[] = { "ada_slot", "ada_placement", "display_idx39" };
+	static const char *const need[][2] = {
+		{ "no Ada GPU is selected", "an Ada GPU is selected" },
+		{ "no selected Ada GPU has host use", "a selected Ada GPU has host use (the host display on it, or host_cuda=on)" },
+		{ "the host display is not on an Ada or Ampere boot display GPU", "the host display is on an Ada or Ampere boot display GPU" },
+	};
+	struct gs_build b;
+	int want[3];
+	char have[16];
+
+	if (!gs_build_identity(src, gs_is_live_root(sys), &b) || !b.record_read || strcmp(b.rec_kernel, b.release) != 0)
+		return 0;
+	want[0] = !!gs_fb_ada_selected(sys, cfg->bdfs, cfg->nbdfs);
+	want[1] = want[0] && gs_fb_ada_host_use(sys, cfg);
+	want[2] = !!gs_fb_display_idx39(sys, cfg);
+	for (size_t k = 0; k < sizeof(key) / sizeof(key[0]); k++) {
+		/* A record without the key predates it; install builds such a record again (build_choices_differ()). */
+		if (!gs_record_value(b.record, key[k], have, sizeof(have)) || strcmp(have, want[k] ? "1" : "0") == 0)
+			continue;
+		snprintf(why, len, "the installed driver build records %s=%s, and this host now needs %s=%d: %s (the boot display GPU or the "
+			 "selection changed since the build). Run: sudo geforce-sriov rebuild",
+			 key[k], have, key[k], want[k], need[k][want[k]]);
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * The forms that build the display modules the installed build lacks. The build needs the Linux driver package and NVIDIA's
+ * public source, which an earlier install may have kept (0: nothing to name beyond a rebuild).
+ */
 int gs_display_forms(const struct gs_host *h, const char *selection_args, char *text, size_t len)
 {
 	char inputs[GS_PATH_MAX];
@@ -464,10 +562,10 @@ int gs_display_forms(const struct gs_host *h, const char *selection_args, char *
 	if (!gs_pathf(inputs, sizeof(inputs), "%s/" GS_INPUTS_NAME, h->state_dir) && gs_kept_input(inputs, "companion") &&
 	    gs_kept_input(inputs, "nvkms"))
 		return 0;
-	snprintf(text, len, "  sudo geforce-sriov install%s%s --no-display\n"
+	snprintf(text, len, "  sudo geforce-sriov install%s%s --display=off\n"
 		 "      (the host console stays on the firmware framebuffer; no display modules are built)\n"
-		 "  or, in the folder geforce-sriov was built in, with the Linux driver package and NVIDIA's public kernel source:\n"
-		 "  sudo ./geforce-sriov install%s%s --companion-file PATH --nvkms-source PATH\n",
+		 "  or, in the folder geforce-sriov was built in, with NVIDIA's vGPU software download and NVIDIA's public kernel source:\n"
+		 "  sudo ./geforce-sriov install%s%s --vgpu-bundle PATH --nvkms-source PATH\n",
 		 selection_args[0] ? " " : "", selection_args, selection_args[0] ? " " : "", selection_args);
 	return 1;
 }
@@ -621,7 +719,7 @@ int gs_selection_verdict(const struct gs_host *h, const struct gs_config *cfg, c
 	}
 	if (!nsel) {
 		msg_add(msg, len, &off, "No GPU that can be selected is at the selected addresses. `lspci -D -d 10de:` lists\n"
-			"the NVIDIA GPUs; select one with `sudo geforce-sriov install --device <BDF>`.\n"
+			"the NVIDIA GPUs. Run: " GS_NEXT_SETUP "\n"
 			"Nothing was written to any GPU.\n");
 		return 1;
 	}
@@ -637,7 +735,7 @@ int gs_selection_verdict(const struct gs_host *h, const struct gs_config *cfg, c
 			"then power the machine off and on. VMs that name VFs of a moved GPU must name its new VFs.\n", forms);
 	else
 		msg_add(msg, len, &off, "Nothing was written to any GPU. To select the GPUs that are there now, run:\n  %s\n"
-			"then power the machine off and on. VMs that name VFs of a moved GPU must name its new VFs.\n", cmd);
+			"then reboot the machine. VMs that name VFs of a moved GPU must name its new VFs.\n", cmd);
 	return 1;
 }
 

@@ -1,0 +1,29 @@
+=== 46-setup-first start (boot BOOT, kernel KERNEL, Ada=0000:03:00.0 Ampere=0000:04:00.0, dry=1, evidence DRYDIR/46-setup-first-BOOT)
+CHECK geforce-sriov 0.5.0 is the tree :: [ "$(/root/gs-work/rel050/geforce-sriov-0.5.0/geforce-sriov --version)" = "geforce-sriov $EXPECT_VER" ]
+CHECK no VM running :: vms_stopped
+CHECK nothing of the package is installed :: [ ! -e $CFG ] && [ ! -e $STATE/installed-files ]
++ snap before
+dry
++ expect -c 
+		set timeout 600
+		proc a {t} { expect { -- $t {} timeout { puts "\nEXPECT TIMEOUT waiting for: $t"; exit 99 } eof { puts "\nEXPECT EOF waiting for: $t"; exit 98 } } }
+		proc s {t} { send -- "$t\r" }
+		spawn /root/gs-work/rel050/geforce-sriov-0.5.0/geforce-sriov setup --driver-file /root/gs-hw/inputs/NVIDIA-Linux-x86_64-580.159.01-vgpu-kvm.run
+		a "Recommended plan"; a "1) Proceed with this plan (default, just press Enter)"; a "\n> "; s ""
+		a "Do you accept NVIDIA's license"; s "yes"
+		a "To repeat this setup without questions, run:"; a "Create a compatibility report now?"; s ""
+		expect eof
+		catch wait r
+		exit [lindex $r 3] > DRYDIR/46-setup-first-BOOT/first-setup.txt   (expect rc -)
+CHECK setup exited 0 :: [ "$(cat $EV/first-setup.rc)" = 0 ]
+CHECK first-setup prints /Recommended plan/ :: grep -Eq -- 'Recommended plan' DRYDIR/46-setup-first-BOOT/first-setup.txt
+CHECK first-setup prints /To repeat this setup without questions, run:/ :: grep -Eq -- 'To repeat this setup without questions, run:' DRYDIR/46-setup-first-BOOT/first-setup.txt
+CHECK first-setup prints /sudo geforce-sriov setup --no-prompt/ :: grep -Eq -- 'sudo geforce-sriov setup --no-prompt' DRYDIR/46-setup-first-BOOT/first-setup.txt
+CHECK first-setup does not print /EXPECT (TIMEOUT|EOF)/ :: ! grep -Eq -- 'EXPECT (TIMEOUT|EOF)' DRYDIR/46-setup-first-BOOT/first-setup.txt
+CHECK one question before the first step :: [ "$(sed -n "1,/== install --dry-run/p" $EV/first-setup.txt | grep -c "^> ")" = 1 ]
+CHECK units enabled :: systemctl is-enabled --quiet geforce-sriov-livepatch && systemctl is-enabled --quiet geforce-sriov-activate
+CHECK config names the card :: grep -q "^bdfs=.*$ADA" $CFG
++ snap installed
+CHECK stopcheck since TIME
+NEXT: cold power cycle (setup first: the install needs a full power off and on). Power-cycle the host completely, then run the next step.
+=== 46-setup-first: 0 failure(s)
