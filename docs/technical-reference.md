@@ -451,7 +451,7 @@ A change of a GPU's scheduler is written as NVIDIA's registry value `RmPVMRL` fo
 | Path in the tree | Installed as | What it is | License |
 |---|---|---|---|
 | `src/` | `<prefix>/bin/geforce-sriov` | CLI: setup, inspection, activation, VM changes, uninstall | MIT |
-| `kernel/geforce_sriov.c` | DKMS `geforce-sriov/0.5.0` in `/usr/src/geforce-sriov-0.5.0/` | Livepatch module, loaded only when a selected card needs it | GPL-2.0-only OR MIT |
+| `kernel/geforce_sriov.c` | DKMS `geforce-sriov/0.5.1` in `/usr/src/geforce-sriov-0.5.1/` | Livepatch module, loaded only when a selected card needs it | GPL-2.0-only OR MIT |
 | `hook/` | `<prefix>/lib/geforce-sriov/libgeforce_sriov.so` | `LD_PRELOAD` identity hook for `nvidia-vgpud` only | MIT |
 | `driver/` | `<prefix>/bin/geforce-sriov-patch` | Patcher for `nv-kernel.o_binary` and the vGPU plugin | MIT |
 | `scripts/geforce-sriov-driver.sh`, `scripts/gs-driver-*.sh`, `scripts/gs-driver-versions.tbl` | `<prefix>/bin/geforce-sriov-driver`, `<prefix>/bin/gs-driver-*.sh` | The driver step and its libraries. The version table is built into the CLI | MIT |
@@ -465,7 +465,7 @@ A change of a GPU's scheduler is written as NVIDIA's registry value `RmPVMRL` fo
 | `systemd/geforce-sriov-display-manager.conf.in` | `display-manager.service.d/geforce-sriov.conf` | When a selected GPU drives the host desktop, orders the display manager after activation, skips its start while the activation lock exists, and stops its restarts after 5 starts in 2 minutes | MIT |
 | `systemd/geforce-sriov-vm-autostart.conf.in` | `libvirt-guests.service.d/`, `pve-guests.service.d/` | Logs VF readiness at VM autostart without blocking it (the finish unit orders autostart after activation) | MIT |
 | `config/config.example` | `<prefix>/share/geforce-sriov/` | Example config | MIT |
-| `guest-tools/` | `geforce-sriov-guest-tools-0.5.0.iso` in the release tarball, `<prefix>/share/geforce-sriov/` and the ISO storage | [Guest tools](#guest-tools) | MIT |
+| `guest-tools/` | `geforce-sriov-guest-tools-0.5.1.iso` in the release tarball, `<prefix>/share/geforce-sriov/` and the ISO storage | [Guest tools](#guest-tools) | MIT |
 
 ## The kernel module
 
@@ -559,7 +559,7 @@ See [What activation does](#what-activation-does) for the step-by-step sequence.
 ## Install details
 
 `setup` runs `install` as its install step. `install` is a hidden command: `geforce-sriov --help-all` lists it.
-A live install copies the binaries to `--prefix` (default `/usr/local`), the hook to `$PREFIX/lib/geforce-sriov/` and the module source to `/usr/src/geforce-sriov-0.5.0/`. It then runs `dkms add/build/install` and installs the boot units.
+A live install copies the binaries to `--prefix` (default `/usr/local`), the hook to `$PREFIX/lib/geforce-sriov/` and the module source to `/usr/src/geforce-sriov-0.5.1/`. It then runs `dkms add/build/install` and installs the boot units.
 `install` writes:
 
 - in `/var/lib/geforce-sriov/`: `installed-files` with every file it recorded, `format` with the version stamp, and `selection` with the identity of each selected card;

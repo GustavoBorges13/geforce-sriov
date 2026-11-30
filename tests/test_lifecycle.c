@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * CLI and lifecycle tests for geforce-sriov 0.5.0.
+ * CLI and lifecycle tests for geforce-sriov 0.5.1.
  *
  * Fixture sysfs trees are built in a temporary directory; only read-only commands and DESTDIR
  * staging run against them. The activation flow is exercised in-process against a simulated
@@ -35,6 +35,7 @@
 #include "fx_vfbar.h"
 #include "gs_window.h"
 #include "gs_typetable.h"
+#include "gs_vm.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-const-variable"
 #include "../src/gs_internal.h" /* struct ctx and the install rollback, which has no other way in */
@@ -6930,8 +6931,8 @@ static void test_report_redact(void)
 	      contains(out, "run on <hostname> with pve-manager/8.3.2 and kernel 6.8.12-4-pve\n") && r.n_name == 5,
 	      "host and user names (%u): %s", r.n_name, out);
 	CHECK(!contains(out, "lic.example.com") && !contains(out, "client_configuration_token") && r.n_license == 3 &&
-	      contains(out, "<license line removed>\n<license line removed>\n<license line removed>\n"),
-	      "license lines (%u): %s", r.n_license, out);
+	      contains(out, "<line removed>\n<line removed>\n<line removed>\n"),
+	      "client configuration and licensing lines (%u): %s", r.n_license, out);
 	CHECK(contains(out, "keep 0000:03:00.0 10de:2783 580.159.01 7.0.14-16-pve 12:34:56 NVRM: Xid 79 std::string 1.2.3\n"),
 	      "PCI addresses, IDs and versions stay: %s", out);
 	free(out);
@@ -6957,13 +6958,126 @@ static void test_report_log_filter(void)
 	      contains(out, "geforce_sriov: loaded\n") && !contains(out, "NVRM: line 8") && !contains(out, "unrelated"),
 	      "the last 3 matching lines, %u left out: %s", omitted, out);
 	free(out);
+	out = gs_report_log_filter("[1.0] nvidia-modeset: ERROR: GPU:0: Error while waiting for GPU progress\n[2.0] other\n"
+				   "[3.0] nvidia-vgpu-vfio 00000000-0000-0000-0000-000000000000: start failed. status: 0x1\n", 5, &omitted);
+	CHECK(omitted == 0 && contains(out, "nvidia-modeset: ERROR") && contains(out, "nvidia-vgpu-vfio") && !contains(out, "other"),
+	      "nvidia-modeset and nvidia-vgpu-vfio lines are kept: %s", out);
+	free(out);
 	out = gs_report_log_filter("nothing here\n", 5, &omitted);
 	CHECK(omitted == 0 && out[0] == '\0', "no matching line gives no text");
 	free(out);
 	CHECK(gs_report_chid_note("[1.0] NVRM: kfifoChidMgrReserveSystemChids_IMPL: Failed to reserve channel IDs. Status = 0x51\n") &&
-	      contains(gs_report_chid_note("NVRM: Failed to reserve channel IDs\n"), "did not start because the GPU has no channel IDs left") &&
-	      contains(gs_report_chid_note("NVRM: Failed to reserve channel IDs\n"), "stop another VM, or stop the host desktop on this card") &&
-	      !gs_report_chid_note("[1.0] NVRM: unrelated\n"), "the channel-ID start failure is named, other lines are not");
+	      gs_report_chid_note("Nov 29 10:00:00 nvidia-vgpu-mgr[7]: error: vmiop_log: (0x0): Failed to reserve channel using placementID. Error 0x51\n") &&
+	      contains(gs_report_chid_note("NVRM: Failed to reserve channel IDs\n"), "had no channel IDs left") &&
+	      contains(gs_report_chid_note("NVRM: Failed to reserve channel IDs\n"), "with mixed vGPU sizes no VM starts while the host uses the card") &&
+	      contains(gs_report_chid_note("NVRM: Failed to reserve channel IDs\n"), "stop another VM, stop the host desktop on this card, or give its VFs one vGPU size") &&
+	      !gs_report_chid_note("[1.0] NVRM: unrelated\n"), "the channel-ID start failure is named, from the kernel log or the vGPU manager, other lines are not");
+}
+
+/*
+ * The vGPU sections of the report, from NVIDIA's host tools only: `nvidia-smi vgpu -q` kept to its listed fields, the vGPU starts and
+ * license state changes of the manager journal, the manager's warnings and errors once each, and the Proxmox VM lines the package
+ * depends on. Detects: a VM name, VM or vGPU UUID, MAC, disk, network or description line in the report, a missed license state
+ * change or frame_rate_limiter=0, backtrace frames in the problems, a VM without one of our VFs listed.
+ */
+static void test_report_vgpus(void)
+{
+	static const char smi[] =
+		"GPU 00000000:04:00.0\n    Active vGPUs                          : 1\n    vGPU ID                               : 1000000001\n"
+		"        VM UUID                           : 11111111-2222-3333-4444-555555555555\n        VM Name                           : Windows-11-alice\n"
+		"        vGPU Name                         : NVIDIA RTX Pro 6000 Blackwell DC-8Q\n        vGPU Type                         : 1525\n"
+		"        vGPU UUID                         : 66666666-7777-8888-9999-aaaaaaaaaaaa\n        Guest Driver Version              : 582.53\n"
+		"        License Status                    : Unlicensed (Restricted)\n        Frame Rate Limit                  : 60 FPS\n"
+		"        PCI\n            Bus Id                        : 00000000:01:00.0\n";
+	static const char journal[] =
+		"Nov 29 19:47:24 nvidia-vgpu-mgr[4242]: notice: vmiop_env_log: (0x0): Received start call from nvidia-vgpu-vfio module: mdev uuid "
+		"bbbbbbbb-cccc-dddd-eeee-ffffffffffff GPU PCI id 00:04:00.2 config params vgpu_type_id=1525\n"
+		"Nov 29 19:47:24 nvidia-vgpu-mgr[4242]: notice: vmiop_log: (0x0): FRL Value: 60 FPS\n"
+		"Nov 29 19:47:24 nvidia-vgpu-mgr[4242]: notice: vmiop_log: (0x0): vGPU UUID : 66666666-7777-8888-9999-aaaaaaaaaaaa\n"
+		"Nov 29 19:47:42 nvidia-vgpu-mgr[4242]: notice: vmiop_log: (0x0): vGPU license state: Unlicensed (Unrestricted)\n"
+		"Nov 29 19:47:42 nvidia-vgpu-mgr[4242]: error: vmiop_log: NVOS status 0x56\n"
+		"Nov 29 19:47:42 nvidia-vgpu-mgr[4242]: error: vmiop_log: (0x0): Failed to set guest license state in host\n"
+		"Nov 29 19:47:42 nvidia-vgpu-mgr[4242]: error: vmiop_log: 8 frames returned by backtrace\n"
+		"Nov 29 19:47:42 nvidia-vgpu-mgr[4242]: error: vmiop_log: /lib/x86_64-linux-gnu/libnvidia-vgpu.so(_nv011185vgpu+0x35) [0x7000000000a1]\n"
+		"Nov 29 19:47:42 nvidia-vgpu-mgr[4242]: error: vmiop_log: vgpu(+0x199a3) [0x5000000000b2]\n"
+		"Nov 29 20:00:01 nvidia-vgpu-mgr[4343]: notice: vmiop_env_log: (0x0): Received start call from nvidia-vgpu-vfio module: mdev uuid "
+		"bbbbbbbb-cccc-dddd-eeee-000000000000 GPU PCI id 00:04:00.3 config params vgpu_type_id=1525,frame_rate_limiter=0\n"
+		"Nov 29 20:00:01 nvidia-vgpu-mgr[4343]: notice: vmiop_log: (0x0): FRL Value: disabled\n"
+		"Nov 29 20:00:02 nvidia-vgpu-mgr[4343]: warning: vmiop_log: (0x0): placement_fb_length 0x7e000000 is not equal to allocation_size 0x78000000\n"
+		"Nov 29 20:07:43 nvidia-vgpu-mgr[4242]: notice: vmiop_log: (0x0): vGPU license state: Unlicensed (Restricted)\n"
+		"Nov 29 20:07:43 nvidia-vgpu-mgr[4242]: error: vmiop_log: NVOS status 0x56\n"
+		"Nov 29 20:07:43 nvidia-vgpu-mgr[4242]: error: vmiop_log: (0x0): Failed to set guest license state in host\n"
+		"Nov 29 20:08:00 nvidia-vgpu-mgr[4242]: error: vmiop_log: (0x0): Failed to reset guest's licence info in host\n";
+	static const char conf[] =
+		"agent: 1\nargs: -device vfio-pci,host=0000:04:00.5\nboot: order=scsi0\ndescription: alice's gaming box at 192.168.1.20\n"
+		"hookscript: local:snippets/alice.pl\nhostpci0: 0000:04:00.2,mdev=nvidia-1525,pcie=1,x-vga=1\nhostpci1: 0000:05:00.0\n"
+		"machine: pc-q35-9.2+pve1\nname: alice-desktop\nnet0: virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0\nostype: win11\n"
+		"scsi0: local-lvm:vm-900-disk-0,size=200G\nvga: none\n\n[snap1]\nhostpci0: 0000:04:00.3,mdev=nvidia-1521\nlocaltime: 1\n";
+	const char *vfs[] = { "0000:04:00.2", "0000:04:00.5" };
+	struct gs_map_entry entry = { .path = "0000:04:00.2", .iommugroup = -1 };
+	struct gs_mapping map = { .name = "alice-gpu", .mdev = 1, .map = &entry, .nmap = 1 };
+	struct gs_redactor r;
+	unsigned int omitted;
+	char line[1024], *out, *clean, *many;
+
+	out = gs_report_vgpu_q(smi);
+	CHECK(contains(out, "GPU 00000000:04:00.0\n  active vGPUs: 1\n  vGPU\n    vGPU Name: NVIDIA RTX Pro 6000 Blackwell DC-8Q\n    vGPU Type: 1525\n"
+			    "    Guest Driver Version: 582.53\n    Frame Rate Limit: 60 FPS\n") &&
+	      !contains(out, "Windows-11") && !contains(out, "11111111") && !contains(out, "66666666") && !contains(out, "Bus Id") && !strcasestr(out, "licen"),
+	      "nvidia-smi vgpu -q keeps only its listed fields, nothing about licensing: %s", out);
+	free(out);
+	out = gs_report_vgpu_starts(journal);
+	CHECK(!strcmp(out, "VF 00:04:00.2, started 19:47:24: config params vgpu_type_id=1525 (frame_rate_limiter=0: no), FRL 60 FPS\n"
+			   "VF 00:04:00.3, started 20:00:01: config params vgpu_type_id=1525,frame_rate_limiter=0 (frame_rate_limiter=0: yes), FRL disabled\n"),
+	      "each vGPU start with its params and FRL, no mdev UUID and nothing about licensing: %s", out);
+	free(out);
+	out = gs_report_mgr_problems(journal, 30, &omitted);
+	CHECK(omitted == 0 && !strcmp(out, "20:00:02 warning: vmiop_log: (0x0): placement_fb_length 0x7e000000 is not equal to allocation_size 0x78000000\n"
+					   "20:07:43 error: vmiop_log: NVOS status 0x56 (2 times)\n"),
+	      "the manager's warnings and errors once each, in the order of their last time, without backtraces or licensing lines: %s", out);
+	free(out);
+	out = gs_report_mgr_problems(journal, 1, &omitted);
+	CHECK(omitted == 1 && !strcmp(out, "20:07:43 error: vmiop_log: NVOS status 0x56 (2 times)\n"), "the last max messages: %s", out);
+	free(out);
+	/* More starts than the report keeps, and more distinct messages than its table holds: the newest stay, the rest are counted. */
+	many = malloc(300 * 200);
+	many[0] = '\0';
+	for (int i = 0; i < 20; i++)
+		sprintf(many + strlen(many), "Nov 29 10:00:%02d nvidia-vgpu-mgr[%d]: notice: vmiop_env_log: (0x0): Received start call from nvidia-vgpu-vfio "
+			"module: GPU PCI id 00:04:00.%d config params vgpu_type_id=%d\n", i, 100 + i, i % 8, 1500 + i);
+	out = gs_report_vgpu_starts(many);
+	CHECK(out == strstr(out, "(4 earlier starts left out)\nVF 00:04:00.4, started 10:00:04: config params vgpu_type_id=1504 (") &&
+	      contains(out, "vgpu_type_id=1519 (") && !contains(out, "vgpu_type_id=1503 "), "the last 16 starts and a count of the earlier ones: %s", out);
+	free(out);
+	many[0] = '\0';
+	for (int i = 0; i < 260; i++)
+		sprintf(many + strlen(many), "Nov 29 11:%02d:%02d nvidia-vgpu-mgr[7]: error: vmiop_log: message %d\n", i / 60, i % 60, i);
+	out = gs_report_mgr_problems(many, 30, &omitted);
+	CHECK(omitted == 230 && contains(out, "error: vmiop_log: message 259\n") && contains(out, "error: vmiop_log: message 230\n") &&
+	      !contains(out, "message 229\n"), "a full table drops the oldest messages and counts them (%u left out): %s", omitted, out);
+	free(out);
+	free(many);
+	CHECK(gs_report_pve_vm("900", conf, vfs, 2, NULL, 0, line, sizeof(line)) &&
+	      !strcmp(line, "VM 900: ostype win11, machine pc-q35-9.2+pve1, localtime unset, vga none, hostpci0 0000:04:00.2 mdev=nvidia-1525 pcie=1 "
+			    "(other options: x-vga), args names a VF: yes, hookscript: yes\n"),
+	      "the VM line: only the lines the package depends on, the snapshot section left out: %s", line);
+	gs_redactor_init(&r);
+	gs_redactor_add_user(&r, "alice");
+	clean = gs_redact(&r, line);
+	CHECK(!contains(clean, "alice") && !contains(clean, "192.168") && !contains(clean, "AA:BB") && !contains(clean, "vm-900-disk") &&
+	      !contains(clean, "snippets") && !contains(clean, "05:00.0") && !contains(clean, "1521"), "no name, address, disk or path of the VM: %s", clean);
+	free(clean);
+	CHECK(!gs_report_pve_vm("905", "ostype: l26\nhostpci0: 0000:04:00.20\nargs: -device vfio-pci,host=0000:14:00.2\n", vfs, 2, NULL, 0, line, sizeof(line)) &&
+	      gs_report_pve_vm("906", "hostpci0: 04:00.2,pcie=1\n", vfs, 2, NULL, 0, line, sizeof(line)) &&
+	      contains(line, "VM 906: ostype unset, machine unset (i440fx), localtime unset, vga unset, hostpci0 04:00.2 pcie=1, args names a VF: no"),
+	      "a VM without one of our VFs is not listed, the short address form is: %s", line);
+	/* Proxmox's other forms: host=ADDRESS, and a resource mapping that lists one of our VFs (shown without its name). */
+	CHECK(gs_report_pve_vm("907", "hostpci0: host=0000:04:00.5,pcie=1\n", vfs, 2, NULL, 0, line, sizeof(line)) && contains(line, "hostpci0 host=0000:04:00.5 pcie=1,"),
+	      "the host= form: %s", line);
+	CHECK(!gs_report_pve_vm("908", "hostpci0: mapping=alice-gpu,mdev=nvidia-1525,pcie=1\n", vfs, 2, NULL, 0, line, sizeof(line)) &&
+	      gs_report_pve_vm("908", "hostpci0: mapping=alice-gpu,mdev=nvidia-1525,pcie=1\n", vfs, 2, &map, 1, line, sizeof(line)) &&
+	      contains(line, "hostpci0 a resource mapping (its name left out) mdev=nvidia-1525 pcie=1,") && !contains(line, "alice"),
+	      "a resource mapping that lists one of our VFs, its name left out: %s", line);
 }
 
 /* The command through the built CLI on a fixture host: structure, options and the output file. */
@@ -6976,7 +7090,8 @@ static void test_report_command(void)
 	const char *no_out[] = { "report", "--out", NULL };
 	static const char *const sections[] = { "== Host ==", "== GPUs ==", "== Software and settings ==",
 		"== geforce-sriov status ==", "== geforce-sriov install --dry-run (the host checks) ==",
-		"== Kernel log (geforce_sriov, NVRM and AER lines of this boot) ==" };
+		"== Kernel log (geforce_sriov, NVRM, nvidia-modeset, nvidia-vgpu-vfio and AER lines of this boot) ==",
+		"vGPUs, the vGPU manager journal and the VMs: not collected (diagnostic root)" };
 
 	fixture("report", &topo_default, gpu_ampere, 0, NULL, root, sizeof(root));
 	gs_pathf(cfg, sizeof(cfg), "%s/config", root);
@@ -6984,8 +7099,8 @@ static void test_report_command(void)
 	writef(cfg, "bdfs=0000:03:00.0\nvfs=2\n");
 	CHECK(run_cli(&out, NULL, rep) == GS_EXIT_OK && !strncmp(out, "~~~text\ngeforce-sriov compatibility report (geforce-sriov ", 58),
 	      "report starts with a fence and a header: %s", out);
-	CHECK(contains(out, "Removed before this report was written: IP addresses (") && contains(out, "license lines (") &&
-	      contains(out, "Not included: anything from inside the guests"), "the header says what was removed: %s", out);
+	CHECK(contains(out, "Removed before this report was written: IP addresses (") && contains(out, "client configuration and similar lines (") &&
+	      contains(out, "The report reads only the host. It does not look inside your VMs"), "the header says what was removed: %s", out);
 	for (size_t i = 0; i < sizeof(sections) / sizeof(sections[0]); i++)
 		CHECK(contains(out, sections[i]), "report has the section %s: %s", sections[i], out);
 	CHECK(contains(out, "\nState: installed, not yet activated (a reboot may be pending), VFs: 0, VMs using a VF now: none\n\n== Host =="),
@@ -7009,7 +7124,7 @@ static void test_report_command(void)
 	}
 	CHECK(contains(out, "GPU 0000:03:00.0\n  PCI ID: 10de:") && contains(out, "  boot display: ") &&
 	      contains(out, "  generation: Ampere\n") && contains(out, "settings changed from the defaults (config: bdfs=0000:03:00.0, vfs=2)") &&
-	      contains(out, "VFs per card: 2 (set in the config)") && contains(out, "(exit status "),
+	      contains(out, "VFs per card: 2 (set in the config)") && contains(out, "frame-rate cap of 0000:03:00.0: NVIDIA's default\n") && contains(out, "(exit status "),
 	      "report lists the GPU, the settings and the command outputs: %s", out);
 	CHECK(strlen(out) > 7 && !strcmp(out + strlen(out) - 5, "\n~~~\n"), "report ends with the closing fence: %s", out);
 	saved = out;
@@ -9427,6 +9542,75 @@ static void stamp_installed(const char *root)
 	gs_mkdir_p(p, 0755);
 	gs_pathf(p, sizeof(p), "%s" GS_FORMAT_PATH, root);
 	writef(p, "%s\n", GS_VERSION);
+}
+
+/* setup on the simulated host with a build record of its own; the steps go to sim.root/setup.log. */
+static struct gs_build_src stale_src;
+static struct gs_install_opts stale_opts;
+static char stale_cfg[GS_PATH_MAX];
+static int stale_setup_host(void)
+{
+	struct gs_host h = sim_host();
+	struct gs_setup_host s;
+
+	h.run = setup_run;
+	h.build = &stale_src;
+	memset(&s, 0, sizeof(s));
+	s.h = &h;
+	s.in = -1;
+	s.driver_present = 1;
+	s.config = stale_cfg;
+	s.build = &stale_src;
+	return gs_setup(&s, &stale_opts);
+}
+
+/*
+ * A host whose running nvidia module is not the installed build (every rebuild changes the build-id: an uninstall and a setup without
+ * a reboot) and whose VFs of this boot are up: a settings change runs activation now, which applies the settings and starts the cap
+ * keeper, and says the reboot only loads the new module. When activation would load a module (here nvidia_uvm for host CUDA), setup
+ * leaves the GPUs to the next boot as before. Detects: a frame-rate cap change that needs a manual activate on such a host, a module
+ * of the new build loaded into the old core.
+ */
+static void test_setup_stale_module(void)
+{
+	static const unsigned char note[] = { 4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4 };
+	char root[GS_PATH_MAX], p[GS_PATH_MAX], *out, *steps;
+
+	for (int up = 1; up >= 0; up--) {
+		rerun_host(up ? "setup-stale-up" : "setup-stale-load", "0\n", NULL, root, sizeof(root));
+		build_for(&stale_src, root, 0);
+		gs_pathf(p, sizeof(p), "%s/module/nvidia/notes", root);
+		gs_mkdir_p(p, 0755);
+		gs_pathf(p, sizeof(p), "%s/module/nvidia/notes/.note.gnu.build-id", root);
+		write_bin(p, note, sizeof(note));
+		gs_pathf(stale_cfg, sizeof(stale_cfg), "%s/config", root);
+		writef(stale_cfg, "bdfs=0000:03:00.0\n%s", up ? "" : "host_cuda=on\n");
+		if (!up) {
+			gs_pathf(p, sizeof(p), "%s/module/nvidia_uvm", root);
+			rm_rf(p);
+		}
+		stamp_installed(root);
+		setup_write_config = NULL;
+		memset(&stale_opts, 0, sizeof(stale_opts));
+		stale_opts.ov.ari = stale_opts.ov.msix = GS_SW_UNSET;
+		stale_opts.ncard = 1;
+		gs_addr_parse("0000:03:00.0", &stale_opts.card[0].pf);
+		gs_frl_parse("off", &stale_opts.card[0].frl);
+		gs_pathf(p, sizeof(p), "%s/setup.log", root);
+		unlink(p);
+		CHECK(run_host(stale_setup_host, &out) == GS_EXIT_OK, "stale module, %s: setup (exit): %s", up ? "nothing to load" : "nvidia_uvm to load", out);
+		steps = slurp(p);
+		if (up)
+			CHECK(steps && contains(steps, " activate") &&
+			      contains(out, "The nvidia module that is running is not the installed build; the next boot loads it.") &&
+			      contains(out, "\nNext: reboot,"), "nothing to load: activation applies the settings now and the reboot is for the module: %s %s",
+			      out, steps ? steps : "(no log)");
+		else
+			CHECK(!(steps && contains(steps, " activate")) && contains(out, "so the GPUs were\nnot brought up. They start at the next boot."),
+			      "a module to load: no activation, the GPUs start at the next boot: %s %s", out, steps ? steps : "(no log)");
+		free(steps);
+		free(out);
+	}
 }
 
 /*
@@ -11873,8 +12057,10 @@ static void test_hostcheck_modes(void)
 	gs_pathf(cfg, sizeof(cfg), "%s/config", root);
 	writef(cfg, "bdfs=0000:03:00.0\n");
 
+	/* The count names what it counts (the check's WARN lines), not every warning above: setup's plan rows come before it. */
 	CHECK(run_hostcheck(&out, GS_HOSTCHECK_PRE, root, cfg, NULL) == GS_EXIT_OK && contains(out, "checking this host before install (nothing changes)") &&
-	      contains(out, "[OK  ] kernel livepatch support present") && contains(out, "\nNothing blocks the install ("),
+	      contains(out, "[OK  ] kernel livepatch support present") && contains(out, "\nNothing blocks the install (") &&
+	      contains(out, " WARN line") && contains(out, " in this check).\n") && !contains(out, "warnings above"),
 	      "before install: banner, OK lines and the summary: %s", out);
 	free(out);
 	CHECK(run_hostcheck(&out, GS_HOSTCHECK_POST, root, cfg, NULL) == GS_EXIT_OK && !contains(out, "[OK  ]") &&
@@ -15547,12 +15733,16 @@ static void test_percard_frl(void)
 		gs_pathf(p, sizeof(p), "%s/proc/4242/cmdline", sim.root);
 		write_bin(p, cmd, sizeof(cmd));
 	}
+	/* The keeper starts all the same: it gives the held VF the cap after that VM stops. Detects: the keeper left stopped (R2-N1). */
+	sim_writef("etc/systemd/system/" GS_UNIT_RETYPE_PATH, "[Path]\n");
 	sim_remove("sim.log");
 	rc = run_host(activate_host, &out);
 	log = sim_text("sim.log");
 	CHECK(rc == GS_EXIT_REFUSED && contains(out, "0000:03:00.4: the frame-rate cap is '', the config says frame_rate_limiter=0") && contains(out, "VM 100") &&
-	      contains(log, "W bus/pci/devices/0000:03:00.5/nvidia/vgpu_params frame_rate_limiter=0") && !contains(log, "0000:03:00.4/nvidia/vgpu_params"),
-	      "a VM holds one VF: named, the others are written: rc=%d %s %s", rc, out, log ? log : "");
+	      contains(log, "W bus/pci/devices/0000:03:00.5/nvidia/vgpu_params frame_rate_limiter=0") && !contains(log, "0000:03:00.4/nvidia/vgpu_params") &&
+	      contains(log, "systemctl start --no-block " GS_UNIT_RETYPE_PATH),
+	      "a VM holds one VF: named, the others are written, the keeper starts: rc=%d %s %s", rc, out, log ? log : "");
+	sim_remove("etc/systemd/system/" GS_UNIT_RETYPE_PATH);
 	free(log);
 	free(out);
 	sim_remove("var/run/qemu-server/100.pid");
@@ -15685,6 +15875,7 @@ int main(int argc, char **argv)
 	RUN(test_activate_display_two_cards);
 	RUN(test_kms_table);
 	RUN(test_setup_installed_copy);
+	RUN(test_setup_stale_module);
 	RUN(test_package_differs);
 	RUN(test_kms_reports);
 	RUN(test_activate_d3cold_consent);
@@ -15693,6 +15884,7 @@ int main(int argc, char **argv)
 	RUN(test_cli_smoke);
 	RUN(test_report_redact);
 	RUN(test_report_log_filter);
+	RUN(test_report_vgpus);
 	RUN(test_report_command);
 	RUN(test_setup_report_later);
 	RUN(test_driver_result);

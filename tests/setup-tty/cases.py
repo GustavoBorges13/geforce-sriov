@@ -239,7 +239,7 @@ def case_installed_keep():
     """Detects: a re-run that asks for anything beyond one answer when nothing changes."""
     s = Session(HOST, "installed-ada")
     try:
-        s.expect("This host is set up (geforce-sriov 0.5.0). Current settings")
+        s.expect("This host is set up (geforce-sriov 0.5.1). Current settings")
         s.expect("1) Keep these settings and check that every VF is ready (default, just press Enter)")
         s.send("")
         s.expect("== Checking the VFs")
@@ -356,7 +356,7 @@ def case_installed_other_build():
     a run from the installed build that installs again."""
     s = Session(HOST, "installed-build")
     try:
-        s.expect("This package is another build of geforce-sriov 0.5.0 than the installed one (/usr/local/bin/geforce-sriov differs).")
+        s.expect("This package is another build of geforce-sriov 0.5.1 than the installed one (/usr/local/bin/geforce-sriov differs).")
         s.expect("Setup installs this build.")
         s.expect("1) Keep these settings, install this build and check that every VF is ready (default, just press Enter)")
         s.send("")

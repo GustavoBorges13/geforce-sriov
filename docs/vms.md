@@ -67,7 +67,7 @@ Some VM-start warnings are harmless. See [Expected messages](recovery.md#expecte
 
 #### What attach changes
 
-On Proxmox VE, `vm attach` uses the lowest free `hostpci` slot, from 0 to 15, for each new PCI device line. It writes the attachment, the guest tools ISO and `localtime: 0` for a Windows VM in one `qm set` with the VM configuration digest. Proxmox refuses the write if the configuration has changed since `attach` read it. `vm detach` leaves `localtime: 0`. Set it back with `qm set VM --localtime 1`, or with the restore command `attach` printed. An attachment looks like this:
+On Proxmox VE, `vm attach` uses the lowest free `hostpci` slot, from 0 to 15, for each new PCI device line. It writes the attachment and the guest tools ISO in one `qm set` with the VM configuration digest. Proxmox refuses the write if the configuration has changed since `attach` read it. An attachment looks like this:
 
 ```text
 hostpci0: 0000:01:00.4,mdev=nvidia-525,pcie=1
@@ -88,7 +88,7 @@ Proxmox lists the types a VF offers with:
 pvesh get /nodes/<node>/hardware/pci/<VF address>/mdev
 ```
 
-The web interface adds neither the guest tools ISO nor `localtime: 0` for a Windows VM. Insert the ISO with `sudo geforce-sriov vm guest-tools VM`, and run `sudo geforce-sriov vm check VM` to check the attachment.
+The web interface does not add the guest tools ISO. Insert it with `sudo geforce-sriov vm guest-tools VM`, and run `sudo geforce-sriov vm check VM` to check the attachment.
 
 When you run `vm attach VM` on a stopped Proxmox VM whose attachment of a VF of a selected GPU lacks `mdev=`, it corrects that attachment in the same write:
 
@@ -106,7 +106,7 @@ A plain QEMU process has no definition to change. Run `geforce-sriov vm attach -
 - A root port without `addr=` would take the lowest free slot, which QEMU's default VGA at slot 1 or another device of the command can claim.
 - The slot must be free in your command. When another device there already uses that `addr=`, move the root ports to another free slot from 0x10 to 0x1e.
 
-A Windows VM needs its real-time clock in UTC. On libvirt and plain QEMU, `vm attach` prints the setting to add.
+A Windows guest reads its real-time clock as local time. Proxmox VE gives a Windows VM local time by default. On libvirt and plain QEMU, `vm attach` prints the setting to add. Keep the Windows time zone the same as the host's: NVIDIA refuses the license when the guest clock jumps back.
 
 Live migration and suspend to disk follow NVIDIA's support for the guest driver. geforce-sriov neither turns them on nor blocks them.
 

@@ -73,7 +73,7 @@ See [Configuration file](configuration.md#configuration-file) for the keys.
 - **What it is:** a small kernel module, `geforce_sriov`. It is a *livepatch*: while it is loaded, it replaces three kernel functions that find and read a card's PCI capabilities (`pci_find_ext_capability`, `pci_read_config_word` and `pci_write_config_word`).
 - **Why:** Ampere and Ada cards hide their SR-IOV capability, so Linux does not know the card can be split into VFs. A Blackwell card shows the capability but can report too few VFs. With the module, the kernel sees the SR-IOV capability and the VF count you chose. It does this only for the cards you selected. Every other device reads as before.
 - **What it changes:**
-  - its source in `/usr/src/geforce-sriov-0.5.0/`, built by DKMS for each kernel;
+  - its source in `/usr/src/geforce-sriov-0.5.1/`, built by DKMS for each kernel;
   - on Ampere and Ada cards, two settings in the hardware while the host runs. The first is a bit in the card that hides its MSI-X capability (the card's interrupt feature) from Linux. The module clears it, so Linux finds the capability. The second is ARI forwarding on the PCIe port above the card. ARI lets one device use more PCI function numbers than usual, and the port must forward them to reach the VFs. A reboot without the module leaves neither set.
 - **Is it always needed:** no. A host whose only selected cards are Blackwell cards that keep their own VF count does not get it.
 - **How to remove it:** `uninstall` runs `dkms remove`. The loaded copy stays until the next reboot, or until `uninstall --unload`.
@@ -141,7 +141,7 @@ A file of another package that is in the way is set aside first, and `uninstall`
 
 ### The guest tools disc on the host
 
-- **What it is:** `geforce-sriov-guest-tools-0.5.0.iso`, which comes in the release tarball. Its SHA-256 is built into the program, and `install` refuses another file.
+- **What it is:** `geforce-sriov-guest-tools-0.5.1.iso`, which comes in the release tarball. Its SHA-256 is built into the program, and `install` refuses another file.
 - **Where it goes:** your Proxmox VE ISO storage (`local` unless you set another), or `/var/lib/geforce-sriov/guest-tools/` on other hosts.
 - **How it reaches a VM:** `vm attach` puts it in the VM's CD drive. `vm guest-tools VM --detach` takes it out.
 - **How to remove it:** `uninstall` ejects it from every Proxmox VM and then deletes it. If a drive cannot be emptied, it keeps the file and prints the command. On libvirt it prints the eject command for you.

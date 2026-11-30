@@ -2163,12 +2163,20 @@ static int installed_host(struct run *r, const struct gs_install_opts *o)
 		return rc;
 	if (gs_config_load(r->path, &cfg, err, sizeof(err)))
 		return config_refused(err);
-	/* A stale running core is not made current by installing: activation would work on the old one. */
+	/*
+	 * A stale running core is not made current by installing. When the VFs of this boot are up and activation would load no module
+	 * (gs_activate_in_place(): a module of the new build in the old core can hang the host), activation applies the settings now and
+	 * only the new module waits for the reboot; otherwise the GPUs start at the next boot.
+	 */
 	if (gs_loaded_not_installed(h->sys, s->build)) {
-		printf("\nThe install is complete. The nvidia module that is running is not the installed build, so the GPUs were\n"
-		       "not brought up. They start at the next boot.\n");
 		reboot_needed = 1;
-		return GS_EXIT_OK;
+		if (!gs_activate_in_place(h, &cfg)) {
+			printf("\nThe install is complete. The nvidia module that is running is not the installed build, so the GPUs were\n"
+			       "not brought up. They start at the next boot.\n");
+			return GS_EXIT_OK;
+		}
+		printf("\nThe nvidia module that is running is not the installed build; the next boot loads it. The VFs of this boot\n"
+		       "are up, so activation applies the settings now.\n");
 	}
 	return finish(s, self, &cfg);
 }
@@ -2195,14 +2203,19 @@ static int first_install(struct run *r, struct gs_install_opts *a)
 	if (gs_config_load(r->path, &cfg, err, sizeof(err)))
 		return config_refused(err);
 	/*
-	 * The livepatch must load before NVIDIA's modules: with nvidia already loaded in this boot,
-	 * only the early unit at the next boot can do that. Installation is done; say so.
+	 * The livepatch must load before NVIDIA's modules: with nvidia already loaded in this boot, only the early unit at the next
+	 * boot can do that. When the VFs of this boot are already up and activation would load no module (setup again after an
+	 * uninstall without a reboot), activation applies the settings now and the next boot loads the new build.
 	 */
 	if (nvidia_loaded(h)) {
-		printf("\nThe install is complete. NVIDIA's driver is already loaded in this boot, so geforce-sriov's kernel module cannot\n"
-		       "load before it and the GPUs were not brought up. They start at the next boot; later boots need no extra step.\n");
 		reboot_needed = 1;
-		return GS_EXIT_OK;
+		if (!gs_activate_in_place(h, &cfg)) {
+			printf("\nThe install is complete. NVIDIA's driver is already loaded in this boot, so geforce-sriov's kernel module cannot\n"
+			       "load before it and the GPUs were not brought up. They start at the next boot; later boots need no extra step.\n");
+			return GS_EXIT_OK;
+		}
+		printf("\nNVIDIA's driver was already loaded in this boot and the VFs are up, so activation applies the settings now.\n"
+		       "The next boot loads the installed build.\n");
 	}
 	return finish(s, self, &cfg);
 }

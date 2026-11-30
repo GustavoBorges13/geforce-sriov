@@ -111,7 +111,7 @@ Use the guest drivers from the same NVIDIA vGPU software release as the host dri
 
 `install` and the guest tools find each place they patch by its code, not by the version number. They refuse a build whose code differs before anything changes, and the message gives the reason. See [Supported inputs](driver-patch.md#supported-inputs) for the refusal messages.
 
-These versions work on Ampere, Ada and Blackwell with 0.5.0:
+These versions work on Ampere, Ada and Blackwell with 0.5.1:
 
 | Part | Recommended version (vGPU software 19.5) |
 |---|---|

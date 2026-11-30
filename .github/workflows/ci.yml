@@ -48,8 +48,8 @@ jobs:
           "$RUNNER_TEMP/stage/usr/bin/geforce-sriov" install >"$RUNNER_TEMP/again" 2>&1 || true
           grep -q 'install needs root. Run: sudo geforce-sriov install' "$RUNNER_TEMP/again"
           ! grep -q 'run make first' "$RUNNER_TEMP/again"
-          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.0/dkms.conf"
-          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.0/include/gs_devices.h"
+          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.1/dkms.conf"
+          test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.1/include/gs_devices.h"
           grep -qx 'bdfs=0000:01:00.0' "$RUNNER_TEMP/stage/etc/geforce-sriov/config"
           ./geforce-sriov --version
 

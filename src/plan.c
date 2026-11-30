@@ -969,6 +969,8 @@ static void fill_opts(const struct gs_plan *p, const struct gs_install_opts *bas
 	for (unsigned i = 0; i < p->ncards; i++) {
 		if (!e->vfs[i] && !e->type[i] && !e->vf_types[i] && !e->frl[i] && !e->sched[i] && !p->card[i].vf_types_drop)
 			continue;
+		/* The slot starts empty: base's card at this index may be another GPU's, and none of its settings carry over. */
+		memset(&o->card[o->ncard], 0, sizeof(o->card[0]));
 		o->card[o->ncard].pf = p->card[i].pf;
 		o->card[o->ncard].vfs = e->vfs[i] ? p->card[i].vfs : 0;
 		o->card[o->ncard].type = e->type[i] && p->card[i].type_set ? p->card[i].type : 0;

@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.5.1] - 2026-11-30
+
+### Upgrading from 0.5.0
+
+Run `sudo geforce-sriov uninstall` from 0.5.0, reboot, then install 0.5.1. See [Another version installed](docs/upgrade-uninstall.md#another-version-installed).
+
+For each Windows VM that 0.5.0's `vm attach` set to `localtime: 0`, run `qm set <ID> --delete localtime`, then stop and start the VM. If you set `RealTimeIsUniversal` in that guest yourself, remove it at the same time. 0.5.0 kept no record of the line it wrote, so 0.5.1 changes no VM by itself. To find those VMs, run `grep -l '^localtime: 0' /etc/pve/qemu-server/*.conf`.
+
+On libvirt, if you added `<clock offset='utc'/>` to a Windows domain as 0.5.0's `vm attach` advised, change it to `<clock offset='localtime'/>` (`virsh edit <name>`). On plain QEMU, use `-rtc base=localtime` instead of `-rtc base=utc` for a Windows guest. Then shut the guest down and start it again.
+
+### Fixed
+
+- Windows VMs keep Proxmox's clock default. 0.5.0's `vm attach` set `localtime: 0`, so a Windows guest whose time zone was not UTC started off by hours, Windows Time wound the clock back, and NVIDIA's licensing refused the license (`Clock windback has been detected`) and restricted the vGPU 20 minutes after the driver loaded. `vm attach` no longer writes `localtime`, and the lines it prints for libvirt and plain QEMU give a Windows guest local time (`<clock offset='localtime'/>`, `-rtc base=localtime`). Keep the Windows time zone the same as the host's.
+- A settings change from `setup`, such as `--frame-rate-cap ADDRESS=off`, now takes effect at once when the running `nvidia` module is not the installed build but the VFs of this boot are up and `activate` would load no module, as after `uninstall` and `setup` without a reboot. Before, `setup` left the GPUs to the next boot, so the setting and the frame-rate cap keeper waited for a reboot, and VMs started before it got NVIDIA's 60 FPS cap. `setup` now runs `activate`, which applies the setting and starts the keeper, and says that the reboot only loads the new module. A change that needs a module loaded, such as the host display or host CUDA turned on, still waits for the reboot. A VF that a running VM holds gets the new cap after that VM stops, and the keeper now starts in that case too.
+- After `--frame-rate-cap ADDRESS=default`, the command that `setup` prints to repeat the setup no longer gives that cap to another GPU.
+- The host check before an install now says that its count is of its own `WARN` lines. Before, it said "0 warnings above" under a plan that showed a warning.
+- The release tarball's file modes no longer depend on the umask of the machine that built it, so the same release has the same SHA-256 on every build.
+
+### Changed
+
+- `geforce-sriov report` now also shows the vGPU state that NVIDIA's host tools report: each running vGPU's type and frame-rate limit, each vGPU start of this boot with its frame-rate settings, and up to 30 warnings and errors of NVIDIA's vGPU manager. It adds the Proxmox VM lines the package depends on for each VM with a VF of a selected GPU, the frame-rate cap and its keeper, the running and installed `nvidia` module build-ids, the guest tools ISO, the display modules' `gpu_allow` and the vGPU plugin in use. The kernel log part also keeps `nvidia-modeset` and `nvidia-vgpu-vfio` lines. The report still reads only the host, and it now leaves out every line about NVIDIA licensing. See [What the report holds](docs/compatibility.md#what-the-report-holds).
+- The compatibility report form asks, as optional fields, whether the guest time zone matches the host's and what the VM is used for.
+
 ## [0.5.0] - 2026-11-28
 
 This release adds Blackwell cards, the `vm` commands and a guest tools disc. `setup` now shows one plan for the whole host before it changes anything.

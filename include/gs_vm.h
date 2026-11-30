@@ -46,7 +46,7 @@ struct gs_vm {
 	char name[GS_VM_NAME_MAX];
 	int running;                    /* the QEMU process is alive */
 	int q35, ovmf, win, agent;       /* machine type q35, OVMF firmware, a Windows guest, the guest agent is enabled for the VM */
-	int clock_utc;                   /* the guest clock is UTC: Proxmox `localtime: 0`, libvirt <clock offset='utc'> */
+	int clock_local;                 /* libvirt: the guest clock is local time (<clock offset='localtime'>), as a Windows guest reads it */
 	int is_template, pending;        /* Proxmox: `template: 1`; a [PENDING] section of changes not applied yet */
 	char owner[24];                  /* a platform that owns the definition and regenerates it (OpenStack Nova, oVirt, ...): "" when none; attach and detach refuse such a VM */
 	struct gs_vm_attach at[GS_VM_AT_MAX];

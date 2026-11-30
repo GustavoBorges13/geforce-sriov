@@ -20,9 +20,10 @@ body:
         sudo geforce-sriov report
         ```
 
-        The command collects your GPU, host, driver, settings, `status` output and kernel log lines.
-        It removes IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and license
-        details before it prints. See
+        The command collects your GPU, host, driver, settings, `status` output, kernel log lines and
+        the vGPU state NVIDIA's host tools report. It reads only the host; it does not look inside
+        your VMs. It removes IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and
+        license details before it prints. See
         [docs/compatibility.md](https://github.com/noon-at-cgn/geforce-sriov/blob/main/docs/compatibility.md)
         for what it collects. Run it from the build folder as `sudo ./geforce-sriov report` if you
         have not installed geforce-sriov.
@@ -50,8 +51,21 @@ body:
     id: guests
     attributes:
       label: Guests you tried
-      description: The guest OS, its vGPU type and the NVIDIA guest driver version. The host cannot see these.
-      placeholder: "Windows 11 with RTXA6000-4Q and driver <version>; Debian 12 with RTXA6000-4Q and driver <version>"
+      description: The guest OS (and kernel for Linux, edition for Windows), its vGPU type and whether the guest tools ran. The host cannot see these.
+      placeholder: "Debian 12 (kernel 6.1) with RTX6000-Ada-3Q, guest tools OK; Windows 11 Pro with DC-8Q, guest tools OK"
+  - type: dropdown
+    id: timezone
+    attributes:
+      label: Is the guest time zone the same as the host's? (optional)
+      options:
+        - "Yes"
+        - "No"
+        - I do not know
+  - type: input
+    id: use
+    attributes:
+      label: What the VM is used for (optional)
+      placeholder: "Streaming with Sunshine at 1440p 120 fps"
   - type: textarea
     id: notes
     attributes:

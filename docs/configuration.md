@@ -603,7 +603,7 @@ The plan says so for each such GPU.
 - With nothing to change, it runs only `check`.
 - If a laptop GPU is selected and the config lacks D3cold consent, `setup` asks for it before `check`.
   Accepting or passing `--disable-d3cold` records it, and `setup` goes on. Declining stops `setup` with exit 3.
-- If the install completes while the loaded `nvidia` module is not the installed build, `setup` does not bring the GPUs up. It says so and tells you to reboot the machine.
+- If the install completes while the loaded `nvidia` module is not the installed build, `setup` brings the GPUs up only when their VFs of this boot are already up and `activate` would load no module, as after `uninstall` and `setup` without a reboot. It then runs `activate`, which applies the settings, and says that the next boot loads the installed build. Otherwise, for example when the host display or host CUDA is newly turned on, it does not bring the GPUs up. It says so and tells you to reboot the machine.
 - If `check` refuses, `setup` stops with its exit code and changes nothing.
 - With another version of geforce-sriov installed, `setup` refuses and names that version's own `uninstall` command. Run it, reboot the machine, then run `setup` of the new version.
 

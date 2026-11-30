@@ -3226,7 +3226,8 @@ static int activating_left(const struct gs_host *h)
 	return gs_pathf(p, sizeof(p), "%s/" GS_ACTIVATING_NAME, h->run_dir) || gs_exists(p);
 }
 
-int gs_activate_settled(const struct gs_host *h, const struct gs_config *cfg)
+/* gs_activate_settled(); no_load: also gs_activate_in_place()'s test that every module the short path would load is loaded as planned. */
+static int short_path(const struct gs_host *h, const struct gs_config *cfg, int no_load)
 {
 	struct gs_activate_opts none;
 	struct gs_vgpu_card *vc;
@@ -3245,8 +3246,32 @@ int gs_activate_settled(const struct gs_host *h, const struct gs_config *cfg)
 		settled = c.present && c.has_sriov && c.vf_bars_assigned > 0 && !vfs_ready(h, &vc[i], &c, why, sizeof(why)) &&
 			  vcard_progress(h, cfg, &vc[i]) > 0;
 	}
+	if (settled && no_load) {
+		/* The display stack and nvidia_uvm as finish_existing() judges them, and the livepatch as act_preflight does. */
+		char allow[256], pm[16], pb[16], pa[256];
+		struct gs_livepatch_plan lp;
+		struct gs_module_state m;
+		struct gs_build bb;
+
+		display_allowlist(h, cfg, vc, n, allow, sizeof(allow));
+		gs_livepatch_plan(h->sys, cfg, gs_build_judged(h->build, 0, &bb), &lp);
+		gs_read_module_state(h->sys, &m);
+		settled = (!allow[0] || (gs_module_loaded(h, "nvidia_drm") && drm_configured(h, allow, pm, pb, pa) && modeset_configured(h, allow, pa))) &&
+			  (!cfg->host_cuda || gs_module_loaded(h, "nvidia_uvm")) &&
+			  (!lp.needed || (m.lp_present && !lp_differs(&m, sw_yn(cfg->ari), sw_yn(cfg->msix), &lp)));
+	}
 	free(vc);
 	return settled;
+}
+
+int gs_activate_settled(const struct gs_host *h, const struct gs_config *cfg)
+{
+	return short_path(h, cfg, 0);
+}
+
+int gs_activate_in_place(const struct gs_host *h, const struct gs_config *cfg)
+{
+	return short_path(h, cfg, 1);
 }
 
 /*
@@ -3404,7 +3429,7 @@ static void plan_mode_kept(const struct gs_vgpu_card *k)
  * state that `check` cannot read for itself.
  */
 static int finish_existing(const struct gs_host *h, const struct gs_config *cfg, const struct gs_activate_opts *o,
-			   const struct gs_vgpu_card *vc, unsigned int n, const char *bdfs, int need_display, int ready)
+			   const struct gs_vgpu_card *vc, unsigned int n, const char *bdfs, int need_display, int ready, int *held_only)
 {
 	char why[1024], allow[256] = "", pm[16], pb[16], pa[256];
 	int changed = 0, uncertain = 0, display_ok = 1, uvm_ok = 1, rc = GS_EXIT_FAIL, r;
@@ -3454,7 +3479,8 @@ static int finish_existing(const struct gs_host *h, const struct gs_config *cfg,
 		}
 		verdict = gs_check_vfs(h, cfg, o);
 		/* A VF a running VM holds still has the old cap: that is not a finished activation. */
-		return held && verdict == GS_EXIT_OK ? GS_EXIT_REFUSED : verdict;
+		*held_only = held && verdict == GS_EXIT_OK;
+		return *held_only ? GS_EXIT_REFUSED : verdict;
 	}
 	/* A card whose VFs already hold the planned types and are on and active has nothing to write: it is left alone, so that a
 	 * change on one card never touches the VFs of another, which may carry running VMs. Judged once, before any write. */
@@ -3595,6 +3621,7 @@ struct activation {
 	int recoverable;   /* a daemon step failed with the state of every GPU known: the lock is not needed, a new activate finishes the run */
 	int guard, activating; /* the guard and the activating record are written */
 	int dm_stopped;    /* the display manager was stopped and has to be started again */
+	int held_only;     /* finish_existing() stopped only because a running VM holds a VF with the old cap */
 	int stop_dm;       /* the display manager may be stopped: --stop-display-manager or a typed yes */
 	int need_display, display_work, uvm_unload, ari_eff;
 	int enable_blocked; /* the enable-window module block is in place */
@@ -4178,7 +4205,7 @@ static enum act_next act_preflight(struct activation *a)
 			progress = 0;
 		if (progress) {
 			collect_vcards(a->cards, a->n, a->vc);
-			a->rc = finish_existing(h, cfg, o, a->vc, a->n, a->bdfs, a->need_display, progress == 2);
+			a->rc = finish_existing(h, cfg, o, a->vc, a->n, a->bdfs, a->need_display, progress == 2, &a->held_only);
 			return ACT_DONE;
 		}
 	}
@@ -5214,7 +5241,8 @@ int gs_activate(const struct gs_host *h, const struct gs_config *cfg, const stru
 		dm_start(a); /* any other way out that left it stopped */
 	rc = a->rc;
 	gs_win_probe_allow(0);
-	if (rc == GS_EXIT_OK && !o->dry_run && o->stage != GS_STAGE_ENABLE)
+	/* A VF a running VM holds gets the new cap from the keeper after that VM stops, so the keeper starts then too. */
+	if ((rc == GS_EXIT_OK || a->held_only) && !o->dry_run && o->stage != GS_STAGE_ENABLE)
 		keeper_watch(&hl, cfg);
 	if (rc == GS_EXIT_OK && !o->dry_run && !o->boot) {
 		/* A boot unit that failed earlier stays failed after the run that recovered the GPUs (the lock, not that flag, gates the display manager). */

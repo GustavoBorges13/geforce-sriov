@@ -319,6 +319,26 @@ static void test_cases(void)
 	o.card[0].frl.mode = GS_FRL_OFF;
 	CHECK(gs_plan_apply_opts(&cfg, &o, flags, sizeof(flags)) < 0 &&
 	      contains(flags, "--frame-rate-cap 0000:05:00.0=off needs the best effort scheduler on that card"), "cap off on an equal share card: %s", flags);
+	/*
+	 * The command names each card's own settings: a cap set back to default on one card (nothing to repeat) beside another card the
+	 * command names. Detects: that card given the first card's cap (--frame-rate-cap 0000:05:00.0=default).
+	 */
+	make_host("c-frl-default-slot", D | B, -1, root, sizeof(root));
+	read_facts(root, 0);
+	F->driver_present = 1;
+	no_flags(&o);
+	o.ndevices = 2;
+	gs_addr_parse("0000:04:00.0", &o.devices[0]);
+	gs_addr_parse("0000:05:00.0", &o.devices[1]);
+	o.ncard = 2;
+	gs_addr_parse("0000:04:00.0", &o.card[0].pf);
+	o.card[0].frl.mode = GS_FRL_DEFAULT;
+	gs_addr_parse("0000:05:00.0", &o.card[1].pf);
+	o.card[1].vfs = 2;
+	rc = plan(&o, &p);
+	gs_plan_flags(&p, &o, flags, sizeof(flags));
+	CHECK(rc == 0 && !p.refused && contains(flags, "--vfs 0000:05:00.0=2") && !contains(flags, "--frame-rate-cap"),
+	      "a cap back to default is not given to another card: rc=%d %s", rc, flags);
 
 	/*
 	 * D177: equal or fixed share and the host display on one GPU. The Blackwell card at 05:00.0 is the boot display. Detects the

@@ -1668,9 +1668,9 @@ static void test_vm_hermetic(void)
 }
 
 /*
- * A Windows guest keeps its clock in UTC (`localtime: 0`): the Proxmox attach sets it in the same digest-protected write when ostype is
- * win* and it is not 0, detach leaves it; libvirt and the printed lines say what to add. Detects: a Windows VM attached with the host's
- * local-time clock, a second key written for a VM that has it, a Linux VM changed, detach undoing the setting.
+ * A Windows guest keeps Proxmox's clock default (local time for ostype win*): attach writes no `localtime` and leaves one the VM has;
+ * libvirt and the printed lines name local time for a Windows guest, as virt-manager sets it. Detects: an attach that writes the
+ * clock key, changes a VM's own value, or tells a libvirt domain that already has local time.
  */
 static void test_vm_clock(void)
 {
@@ -1680,57 +1680,48 @@ static void test_vm_clock(void)
 	pve_host("vclk", root, sizeof(root));
 	pve_vm("601", "machine: q35\nostype: win11\n");
 	pve_vm("602", "machine: q35\nostype: win10\nlocaltime: 0\n");
-	pve_vm("603", "machine: q35\nostype: l26\n");
-	pve_vm("604", "machine: q35\nostype: win11\nlocaltime: 1\n");
 	sim_remove("sim.log");
 	rc = vmc("attach", "601", NULL, NULL, 0, &out);
 	conf = sim_text("etc/pve/qemu-server/601.conf");
 	log = sim_text("sim.log");
-	CHECK(rc == 0 && contains(conf, "localtime: 0\n") && contains(conf, "hostpci0: 0000:03:00.") && count_of(log, "R qm set 601") == 1 &&
-	      contains(log, " --localtime 0 --digest ") && contains(out, "setting localtime: 0"),
-	      "a Windows VM gets localtime: 0 in the attach's one write (rc=%d): %s / %s", rc, conf ? conf : "", log ? log : "");
+	CHECK(rc == 0 && !contains(conf, "localtime") && contains(conf, "hostpci0: 0000:03:00.") && count_of(log, "R qm set 601") == 1 &&
+	      !contains(log, "--localtime") && !contains(out, "localtime"),
+	      "a Windows VM keeps Proxmox's clock default: no localtime written (rc=%d): %s / %s", rc, conf ? conf : "", log ? log : "");
 	free(out);
 	free(conf);
 	free(log);
 	rc = vmc("detach", "601", NULL, NULL, 0, &out);
-	conf = sim_text("etc/pve/qemu-server/601.conf");
-	CHECK(rc == 0 && !contains(conf, "hostpci0") && contains(conf, "localtime: 0\n"), "detach removes the line and leaves the clock (rc=%d): %s", rc, conf ? conf : "");
 	free(out);
-	free(conf);
 	sim_remove("sim.log");
 	rc = vmc("attach", "602", NULL, NULL, 0, &out);
+	conf = sim_text("etc/pve/qemu-server/602.conf");
 	log = sim_text("sim.log");
-	CHECK(rc == 0 && !contains(log, "--localtime") && !contains(out, "localtime"), "a Windows VM with localtime: 0: the key is not written again (rc=%d): %s", rc, log ? log : "");
-	free(out);
-	free(log);
-	rc = vmc("attach", "603", NULL, NULL, 0, &out);
-	log = sim_text("sim.log");
-	CHECK(rc == 0 && !contains(log, "--localtime"), "a Linux VM keeps its clock setting (rc=%d): %s", rc, log ? log : "");
-	free(out);
-	free(log);
-	rc = vmc("attach", "604", NULL, NULL, 0, &out);
-	conf = sim_text("etc/pve/qemu-server/604.conf");
-	CHECK(rc == 0 && contains(conf, "localtime: 0\n") && !contains(conf, "localtime: 1"), "localtime: 1 becomes 0 (rc=%d): %s", rc, conf ? conf : "");
+	CHECK(rc == 0 && contains(conf, "localtime: 0\n") && !contains(log, "--localtime") && !contains(log, "--delete localtime"),
+	      "a VM's own localtime value stays (rc=%d): %s", rc, log ? log : "");
 	free(out);
 	free(conf);
+	free(log);
+	rc = vmc("detach", "602", NULL, NULL, 0, &out);
+	free(out);
 
 	rc = vmc("attach", NULL, NULL, NULL, 1, &out);
-	CHECK(rc == 0 && contains(out, "A Windows guest (ostype win*) also needs `localtime: 0`") && contains(out, "qm set <vmid> --localtime 0"),
-	      "--print names the clock line of each manager: %s", out);
+	CHECK(rc == 0 && !contains(out, "localtime: 0") && contains(out, "-rtc base=localtime"),
+	      "--print names local time for QEMU and no clock line for Proxmox: %s", out);
 	free(out);
 
-	/* libvirt: the line to add is printed; a domain that has it is not told. */
-	sim_writef("etc/libvirt/qemu/wlocal.xml", "<domain type='kvm'>\n  <name>wlocal</name>\n  <metadata><libosinfo:libosinfo xmlns:libosinfo='x'><libosinfo:os id='http://microsoft.com/win/11'/></libosinfo:libosinfo></metadata>\n"
-		   "  <os>\n    <type arch='x86_64' machine='pc-q35-8.2'>hvm</type>\n  </os>\n  <clock offset='localtime'/>\n  <devices>\n  </devices>\n</domain>\n");
+	/* libvirt: the line to add is printed for a domain without local time; a domain that has it is not told. */
 	sim_writef("etc/libvirt/qemu/wutc.xml", "<domain type='kvm'>\n  <name>wutc</name>\n  <metadata><libosinfo:libosinfo xmlns:libosinfo='x'><libosinfo:os id='http://microsoft.com/win/11'/></libosinfo:libosinfo></metadata>\n"
 		   "  <os>\n    <type arch='x86_64' machine='pc-q35-8.2'>hvm</type>\n  </os>\n  <clock offset='utc'/>\n  <devices>\n  </devices>\n</domain>\n");
-	rc = vmc("attach", "wlocal", NULL, NULL, 0, &out);
-	CHECK(rc == 0 && contains(out, "A Windows guest also needs its clock in UTC: add <clock offset='utc'/> to the domain (`virsh edit wlocal`)"), "libvirt: the line to add is printed (rc=%d): %s", rc, out);
-	free(out);
-	rc = vmc("detach", "wlocal", NULL, NULL, 0, &out);	/* the one free VF is the first domain's: free it for the second */
-	free(out);
+	sim_writef("etc/libvirt/qemu/wlocal.xml", "<domain type='kvm'>\n  <name>wlocal</name>\n  <metadata><libosinfo:libosinfo xmlns:libosinfo='x'><libosinfo:os id='http://microsoft.com/win/11'/></libosinfo:libosinfo></metadata>\n"
+		   "  <os>\n    <type arch='x86_64' machine='pc-q35-8.2'>hvm</type>\n  </os>\n  <clock offset='localtime'/>\n  <devices>\n  </devices>\n</domain>\n");
 	rc = vmc("attach", "wutc", NULL, NULL, 0, &out);
-	CHECK(rc == 0 && !contains(out, "clock"), "libvirt: a UTC clock is not told (rc=%d): %s", rc, out);
+	CHECK(rc == 0 && contains(out, "A Windows guest reads its clock as local time: add <clock offset='localtime'/> to the domain (`virsh edit wutc`)"),
+	      "libvirt: the line to add is printed (rc=%d): %s", rc, out);
+	free(out);
+	rc = vmc("detach", "wutc", NULL, NULL, 0, &out);	/* the one free VF is the first domain's: free it for the second */
+	free(out);
+	rc = vmc("attach", "wlocal", NULL, NULL, 0, &out);
+	CHECK(rc == 0 && !contains(out, "clock"), "libvirt: a local-time clock is not told (rc=%d): %s", rc, out);
 	free(out);
 }
 

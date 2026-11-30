@@ -995,8 +995,23 @@ void gs_redactor_collect(struct gs_redactor *r);
 char *gs_redact(struct gs_redactor *r, const char *text);
 /* The plain line for a VM start the driver refused for channel IDs, or NULL when the log has none. */
 const char *gs_report_chid_note(const char *log);
-/* The last max lines of log naming geforce_sriov, NVRM or AER; omitted counts the earlier ones. malloc'd. */
+/* The last max lines of log naming geforce_sriov, NVRM, nvidia-modeset, nvidia-vgpu-vfio or AER; omitted counts the earlier ones. malloc'd. */
 char *gs_report_log_filter(const char *log, unsigned int max, unsigned int *omitted);
+/* `nvidia-smi vgpu -q` kept to the GPU, its active vGPUs and per vGPU name, type, guest driver and frame-rate limit. malloc'd. */
+char *gs_report_vgpu_q(const char *text);
+/* The vGPU starts in NVIDIA's vGPU manager journal (`journalctl -o short`): VF, config params and FRL, the last 16. malloc'd. */
+char *gs_report_vgpu_starts(const char *journal);
+/* The manager journal's warnings and errors, each message once with its count, none about licensing, the last max; omitted counts the earlier ones. malloc'd. */
+char *gs_report_mgr_problems(const char *journal, unsigned int max, unsigned int *omitted);
+/*
+ * One line about a Proxmox VM definition that names one of vfs in a hostpci line (an address, host=, or a resource mapping of maps
+ * that lists one) or its args: ostype, machine, localtime, vga, the hostpci lines of those VFs (address, mdev=, pcie=, other options by
+ * name; a mapping without its name), whether args names a VF, whether a hookscript is set. Nothing else of the definition. 1 with out
+ * set, 0 when the VM names none of vfs.
+ */
+struct gs_mapping;
+int gs_report_pve_vm(const char *vmid, const char *conf, const char *const *vfs, unsigned int nvf, const struct gs_mapping *maps,
+		     unsigned int nmaps, char *out, size_t len);
 /* The report before redaction; malloc'd. */
 char *gs_report_body(const struct gs_report_opts *o);
 
@@ -1206,6 +1221,13 @@ int gs_activate(const struct gs_host *h, const struct gs_config *cfg, const stru
  * module that is missing; it stops no display manager and touches no PF. 0 otherwise, also when the state cannot be read.
  */
 int gs_activate_settled(const struct gs_host *h, const struct gs_config *cfg);
+/*
+ * gs_activate_settled(), and activate would load no module now: the display stack is loaded with the planned gpu_allow (or no
+ * selected card shows the host display), nvidia_uvm is loaded (or host CUDA is off), and the livepatch is loaded with the planned
+ * parameters (or no card needs it). Setup activates on a host whose running nvidia module is not the installed build only then:
+ * a module of the new build loaded into the old core can hang the host.
+ */
+int gs_activate_in_place(const struct gs_host *h, const struct gs_config *cfg);
 int gs_cmd_check(const struct gs_activate_opts *o);
 /*
  * check against h->sys with cfg (tests use a fixture host); a point-in-time read with no lock, so

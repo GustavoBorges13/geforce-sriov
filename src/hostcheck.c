@@ -1416,6 +1416,7 @@ int gs_hostcheck(const struct gs_diag_opts *o, enum gs_hostcheck_mode mode)
 		printf("\n%u problem%s must be fixed before install (marked FAIL above). Then run: " GS_NEXT_SETUP "\n", t.fail,
 		       t.fail == 1 ? "" : "s");
 	else if (pre)
-		printf("\nNothing blocks the install (%u warning%s above).\n", t.warn, t.warn == 1 ? "" : "s");
+		/* The count is this check's own WARN lines: setup prints its plan, with Warning rows of its own, before this check. */
+		printf("\nNothing blocks the install (%u WARN line%s in this check).\n", t.warn, t.warn == 1 ? "" : "s");
 	return t.fail ? GS_EXIT_REFUSED : GS_EXIT_OK;
 }

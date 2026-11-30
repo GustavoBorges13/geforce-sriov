@@ -91,7 +91,7 @@ See [Performance](docs/performance.md) for the full results, the method and wher
 
 If another version of geforce-sriov is installed, uninstall it first. See [Another version installed](docs/upgrade-uninstall.md#another-version-installed) for how. See [Before you start](docs/getting-started.md#before-you-start) for the full list of prerequisites.
 
-geforce-sriov supports every driver build of NVIDIA's R580 branch (vGPU software 19.x). `install` and the guest tools find each place they patch by its code, and they refuse a build whose code differs before anything changes. These versions work on Ampere, Ada and Blackwell with 0.5.0:
+geforce-sriov supports every driver build of NVIDIA's R580 branch (vGPU software 19.x). `install` and the guest tools find each place they patch by its code, and they refuse a build whose code differs before anything changes. These versions work on Ampere, Ada and Blackwell with 0.5.1:
 
 | Part | Recommended version |
 |---|---|

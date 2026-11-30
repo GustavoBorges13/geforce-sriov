@@ -165,8 +165,7 @@ size_t gs_vm_attach_text(enum gs_vm_hv hv, const struct gs_vm_card *c, const cha
 				      "  other attachment of a VF of ours the VM has. By hand (hostpci0, or the next number the VM does not use yet):\n"
 				      "    qm set <vmid> --hostpci0 %s,mdev=nvidia-%u,pcie=1\n"
 				      "  Always with mdev=: without it Proxmox binds the VF to vfio-pci, and the VF stays unusable until the machine is\n"
-				      "  powered off and on.\n"
-				      "  A Windows guest (ostype win*) also needs `localtime: 0` (its clock in UTC); the attach sets it, by hand: qm set <vmid> --localtime 0\n",
+				      "  powered off and on.\n",
 				      addr, type);
 		if (c->keeper)
 			n += (size_t)snprintf(buf + n, len - n, "%s has its frame-rate cap off, so geforce-sriov gives VF %s vGPU type %u and turns the cap off before each start "
@@ -182,7 +181,7 @@ size_t gs_vm_attach_text(enum gs_vm_hv hv, const struct gs_vm_card *c, const cha
 				      "    <source><address domain='0x%04x' bus='0x%02x' slot='0x%02x' function='0x%x'/></source>\n"
 				      "    <alias name='ua-gs-%04x-%02x-%02x-%x'/>\n"
 				      "  </hostdev>\n"
-				      "A Windows guest also needs its clock in UTC: <clock offset='utc'/> in <domain>.\n"
+				      "A Windows guest reads its clock as local time: <clock offset='localtime'/> in <domain>, as virt-manager sets it.\n"
 				      "VF %s gets vGPU type %u when `vm attach` adds it, and again at each boot. After adding these lines by hand, "
 				      "run `sudo geforce-sriov activate` to set the type now.\n",
 				      d, b, s, f, d, b, s, f, addr, type);
@@ -194,7 +193,7 @@ size_t gs_vm_attach_text(enum gs_vm_hv hv, const struct gs_vm_card *c, const cha
 			      "Give each further VF of the command the next number, so no two root ports share a place.\n"
 			      "The root port's addr= is its place on pcie.0: that slot must be free in your command (no other device with that addr=);\n"
 			      "otherwise move the root ports to another free slot from 0x10 to 0x1e.\n"
-			      "A Windows guest also needs its clock in UTC: -rtc base=utc\n"
+			      "A Windows guest reads its clock as local time: -rtc base=localtime\n"
 			      "Before QEMU starts, give VF %s its vGPU type: echo %u > /sys/bus/pci/devices/%s/nvidia/current_vgpu_type\n",
 			      pair, port, addr, type, addr);
 	return n;

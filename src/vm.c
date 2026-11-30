@@ -372,8 +372,6 @@ static int proxmox_vm(const char *root, const char *file, const char *vmid, stru
 			vm->ovmf = !strcmp(val, "ovmf");
 		} else if (!strcmp(line, "ostype")) {
 			vm->win = val[0] == 'w';
-		} else if (!strcmp(line, "localtime")) {
-			vm->clock_utc = val[0] == '0';
 		} else if (!strcmp(line, "agent")) {
 			vm->agent = val[0] == '1' || !strncmp(val, "enabled=1", 9);
 		} else if (!strcmp(line, "template")) {
@@ -511,7 +509,7 @@ static int libvirt_vm(const char *root, const char *file, const char *name, stru
 	}
 	vm->ovmf = strstr(xml, "<loader") != NULL;
 	vm->win = strstr(xml, "microsoft.com/win") != NULL;
-	vm->clock_utc = strstr(xml, "<clock offset='utc'") != NULL || strstr(xml, "<clock offset=\"utc\"") != NULL;
+	vm->clock_local = strstr(xml, "<clock offset='localtime'") != NULL || strstr(xml, "<clock offset=\"localtime\"") != NULL;
 	vm->agent = strstr(xml, "org.qemu.guest_agent.0") != NULL;
 	for (size_t i = 0; i < sizeof(owners) / sizeof(owners[0]); i++)
 		if (strstr(xml, owners[i][0]))

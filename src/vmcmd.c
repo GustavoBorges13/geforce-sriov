@@ -776,9 +776,9 @@ struct pve_line {
 	char value[GS_BDF_STR_SIZE + 48];
 };
 
-/* lines: hostpci lines to set; utc: also set the guest clock to UTC (`--localtime 0`), all in the same write. */
+/* lines: hostpci lines to set, all in the same write. */
 static int pve_write(struct vmctx *x, const struct gs_vm *vm, const char *digest, const char *del, const struct pve_line *lines,
-		     unsigned int nl, int utc, const struct gs_gt_change *gt, const char *backup)
+		     unsigned int nl, const struct gs_gt_change *gt, const char *backup)
 {
 	const char *argv[16 + 2 * GS_GT_SLOTS + 2 * GS_PVE_HOSTPCI_MAX];
 	char opt[GS_GT_SLOTS][24], hopt[GS_PVE_HOSTPCI_MAX][24];
@@ -795,10 +795,6 @@ static int pve_write(struct vmctx *x, const struct gs_vm *vm, const char *digest
 	if (del && del[0]) {
 		argv[k++] = "--delete";
 		argv[k++] = del;
-	}
-	if (utc) {
-		argv[k++] = "--localtime";
-		argv[k++] = "0";
 	}
 	for (unsigned int i = 0; gt && i < gt->n; i++) {
 		snprintf(opt[i], sizeof(opt[i]), "--%s", gt->slot[i]);
@@ -1019,7 +1015,7 @@ static int attach_proxmox(struct vmctx *x, const struct gs_vm *listed, int ci, c
 	int lci[GS_PVE_HOSTPCI_MAX], typed[GS_PVE_HOSTPCI_MAX] = { 0 }, need[GS_CFG_MAX_BDFS] = { 0 };
 	unsigned int nl = 0, nconv, ngone = 0, used, have = 0, total = 0;
 	const char *bad;
-	int rc = VM_REFUSED, r, utc, again = 0, want = !x->cfg->guest_tools_off && !o->no_guest_tools, planned = -1;
+	int rc = VM_REFUSED, r, again = 0, want = !x->cfg->guest_tools_off && !o->no_guest_tools, planned = -1;
 
 	memset(&gt, 0, sizeof(gt));
 	if (pve_snapshot(x, listed->ref, &s))
@@ -1115,7 +1111,6 @@ static int attach_proxmox(struct vmctx *x, const struct gs_vm *listed, int ci, c
 		else
 			printf("VM %s already has VF %s of %s; nothing changed\n", vm->ref, o->vf, x->cards[ci].pf.str);
 	}
-	utc = nl && vm->win && !vm->clock_utc;
 	/* The guest tools ISO goes in with the VF: one backup, one `qm set` under the digest. */
 	if (want)
 		planned = gs_guesttools_plan(x->h, x->cfg, vm, 0, &gt);
@@ -1130,8 +1125,6 @@ static int attach_proxmox(struct vmctx *x, const struct gs_vm *listed, int ci, c
 		for (unsigned int k = 0; k < nl; k++)
 			printf("VM %s: %s%s%s VF %s (vGPU type %u): %s: %s\n", vm->ref, k < nconv ? "replacing " : "adding", k < nconv ? was[k] : "",
 			       k < nconv ? " with" : "", lvf[k], planned_type(&x->cards[lci[k]], lvf[k]), line[k].slot, line[k].value);
-		if (utc)
-			printf("VM %s: setting localtime: 0 (a Windows guest's clock in UTC)\n", vm->ref);
 		/* A keeper card's VF gets its type and cap before the start; on any other card Proxmox sets the type at the start. */
 		for (unsigned int k = 0; k < nl; k++) {
 			r = x->cards[lci[k]].keeper ? type_vf(x, lci[k], lvf[k], &typed[k]) : type_free(x, lci[k], lvf[k]);
@@ -1140,7 +1133,7 @@ static int attach_proxmox(struct vmctx *x, const struct gs_vm *listed, int ci, c
 				goto untype;
 			}
 		}
-		if ((rc = pve_write(x, vm, s.digest, del, line, nl, utc, planned ? NULL : &gt, backup)) != VM_OK)
+		if ((rc = pve_write(x, vm, s.digest, del, line, nl, planned ? NULL : &gt, backup)) != VM_OK)
 			goto untype;
 		gs_vm_print_restore("proxmox", vm->ref, backup);
 		for (unsigned int k = nconv; k < nl; k++) {
@@ -1244,7 +1237,7 @@ static int detach_proxmox(struct vmctx *x, const struct gs_vm *listed, const str
 	}
 	for (unsigned int k = 0; k < nr; k++)
 		printf("VM %s: removing %s\n", vm->ref, removed[k]);
-	if ((rc = pve_write(x, vm, s.digest, del, NULL, 0, 0, &gt, backup)) == VM_OK) {
+	if ((rc = pve_write(x, vm, s.digest, del, NULL, 0, &gt, backup)) == VM_OK) {
 		gs_vm_print_restore("proxmox", vm->ref, backup);
 		pve_restore_boot(x, vm, &gt);
 		gs_guesttools_said(vm, &gt, 1);
@@ -1464,8 +1457,8 @@ static int attach_libvirt(struct vmctx *x, const struct gs_vm *vm, int ci, const
 	}
 	free(neu);
 	gs_vm_print_restore("libvirt", vm->ref, backup);
-	if (vm->win && !vm->clock_utc)
-		printf("A Windows guest also needs its clock in UTC: add <clock offset='utc'/> to the domain (`virsh edit %s`).\n", vm->ref);
+	if (vm->win && !vm->clock_local)
+		printf("A Windows guest reads its clock as local time: add <clock offset='localtime'/> to the domain (`virsh edit %s`), as virt-manager does.\n", vm->ref);
 	if (ex >= 0)
 		puts(STALE_DEVICE_NOTE);
 	else

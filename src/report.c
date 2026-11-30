@@ -21,6 +21,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include "gs_guesttools.h"
 #include "gs_hook.h"
 #include "gs_lifecycle.h"
 #include "gs_internal.h"
@@ -352,9 +353,10 @@ static void redact_line(struct gs_redactor *r, struct sbuf *o, const char *s, si
 {
 	const char *p;
 
-	if (ci_find(s, n, "token") || ci_find(s, n, "license server") || ci_find(s, n, "license server") ||
-	    ci_find(s, n, "serveraddress") || ci_find(s, n, "featuretype") || ci_find(s, n, "gridd.conf")) {
-		sb_str(o, "<license line removed>");
+	/* Client configuration lines, and every line about NVIDIA licensing: the report holds no license detail at all. */
+	if (ci_find(s, n, "token") || ci_find(s, n, "licen") || ci_find(s, n, "serveraddress") || ci_find(s, n, "featuretype") ||
+	    ci_find(s, n, "gridd.conf")) {
+		sb_str(o, "<line removed>");
 		r->n_license++;
 		return;
 	}
@@ -397,7 +399,7 @@ char *gs_redact(struct gs_redactor *r, const char *text)
 
 #define LOG_LINE_MAX 300
 
-/* The last max lines of log that name geforce_sriov, NVRM or AER; omitted counts the earlier matches. */
+/* The last max lines of log that name geforce_sriov, NVRM, nvidia-modeset, nvidia-vgpu-vfio or AER; omitted counts the earlier matches. */
 char *gs_report_log_filter(const char *log, unsigned int max, unsigned int *omitted)
 {
 	struct sbuf o = { 0 };
@@ -411,7 +413,8 @@ char *gs_report_log_filter(const char *log, unsigned int max, unsigned int *omit
 			const char *nl = strchr(s, '\n');
 			size_t n = nl ? (size_t)(nl - s) : strlen(s);
 
-			if (ci_find(s, n, "geforce_sriov") || memmem(s, n, "NVRM", 4) || memmem(s, n, "AER", 3)) {
+			if (ci_find(s, n, "geforce_sriov") || memmem(s, n, "NVRM", 4) || memmem(s, n, "nvidia-modeset", 14) ||
+			    memmem(s, n, "nvidia-vgpu-vfio", 16) || memmem(s, n, "AER", 3)) {
 				if (pass == 0) {
 					total++;
 				} else if (seen++ >= skip) {
@@ -427,13 +430,331 @@ char *gs_report_log_filter(const char *log, unsigned int max, unsigned int *omit
 	return o.p;
 }
 
-/* The plain line for a VM start the driver refused for channel IDs (RM status 0x51), or NULL when the log has no such line. */
+/* The plain line for a VM start the driver refused for channel IDs (status 0x51), or NULL when the log has no such line. */
 const char *gs_report_chid_note(const char *log)
 {
-	if (!strstr(log, "kfifoChidMgrReserveSystemChids") && !strstr(log, "Failed to reserve channel IDs"))
+	if (!strstr(log, "kfifoChidMgrReserveSystemChids") && !strstr(log, "Failed to reserve channel IDs") &&
+	    !strstr(log, "Failed to reserve channel using placementID"))
 		return NULL;
-	return "a VM did not start because the GPU has no channel IDs left (the driver log has `Failed to reserve channel IDs`, status 0x51): "
-	       "stop another VM, or stop the host desktop on this card\n";
+	return "a VM did not start because the GPU had no channel IDs left for it (`Failed to reserve channel IDs` in the kernel log, or "
+	       "`Failed to reserve channel using placementID. Error 0x51` from NVIDIA's vGPU manager). The host desktop and host CUDA on a "
+	       "card use channel IDs, and with mixed vGPU sizes no VM starts while the host uses the card: stop another VM, stop the host "
+	       "desktop on this card, or give its VFs one vGPU size\n";
+}
+
+/* ---- vGPU state from NVIDIA's host tools -------------------------------- */
+
+/* The text after "key" and its colon in line[0..n), trimmed, into out; 0 when line does not start with key (after spaces). */
+static int smi_field(const char *line, size_t n, const char *key, char *out, size_t len)
+{
+	size_t k = strlen(key), i = 0;
+	const char *colon;
+
+	while (i < n && line[i] == ' ')
+		i++;
+	if (n - i < k || strncmp(line + i, key, k) || (line[i + k] != ' ' && line[i + k] != ':') || !(colon = memchr(line + i, ':', n - i)))
+		return 0;
+	colon++;
+	while (colon < line + n && *colon == ' ')
+		colon++;
+	snprintf(out, len, "%.*s", (int)(line + n - colon), colon);
+	return 1;
+}
+
+/*
+ * `nvidia-smi vgpu -q`, kept to a list of fields: the GPU, its count of active vGPUs, and per vGPU its name, type, guest driver
+ * version and frame-rate limit. The VM's name and UUID, the vGPU UUID, the guest-side bus and anything about licensing are left out.
+ */
+char *gs_report_vgpu_q(const char *text)
+{
+	static const char *const keep[] = { "vGPU Name", "vGPU Type", "Guest Driver Version", "Frame Rate Limit" };
+	struct sbuf o = { 0 };
+	char v[256];
+
+	sb_put(&o, "", 0);
+	for (const char *s = text; *s;) {
+		const char *nl = strchr(s, '\n');
+		size_t n = nl ? (size_t)(nl - s) : strlen(s);
+
+		if (n > 4 && !strncmp(s, "GPU ", 4))
+			sb_printf(&o, "%.*s\n", (int)(n < 64 ? n : 64), s);
+		else if (smi_field(s, n, "Active vGPUs", v, sizeof(v)))
+			sb_printf(&o, "  active vGPUs: %s\n", v);
+		else if (smi_field(s, n, "vGPU ID", v, sizeof(v)))
+			sb_str(&o, "  vGPU\n");
+		else
+			for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); k++)
+				if (smi_field(s, n, keep[k], v, sizeof(v))) {
+					sb_printf(&o, "    %s: %s\n", keep[k], v);
+					break;
+				}
+		s += n + (nl ? 1 : 0);
+	}
+	return o.p;
+}
+
+/* One line of `journalctl -o short`: its time (HH:MM:SS), the process id and the message after "<ident>[<pid>]: ". 0 when not that form. */
+static int journal_line(const char *s, size_t n, char *when, size_t wlen, unsigned long *pid, const char **msg, size_t *mlen)
+{
+	const char *open = memchr(s, '[', n), *close, *colon, *t = s;
+	int fields = 0;
+
+	if (!open || !(close = memchr(open, ']', n - (size_t)(open - s))) || close + 2 >= s + n || close[1] != ':')
+		return 0;
+	/* "Mon DD HH:MM:SS ident[pid]:": the third field is the time. */
+	while (t < open && fields < 2) {
+		while (t < open && *t != ' ')
+			t++;
+		while (t < open && *t == ' ')
+			t++;
+		fields++;
+	}
+	colon = t;
+	while (colon < open && *colon != ' ')
+		colon++;
+	snprintf(when, wlen, "%.*s", (int)(colon - t), t);
+	*pid = strtoul(open + 1, NULL, 10);
+	*msg = close + 3;
+	*mlen = (size_t)(s + n - *msg);
+	return 1;
+}
+
+#define START_MAX 16u
+struct vgpu_start {
+	unsigned long pid;
+	char vf[32], when[16], params[160], frl[32];
+};
+
+static const char *after(const char *s, size_t n, const char *needle)
+{
+	const char *p = memmem(s, n, needle, strlen(needle));
+
+	return p ? p + strlen(needle) : NULL;
+}
+
+/*
+ * The vGPU starts of this boot in NVIDIA's vGPU manager journal (`journalctl -o short`, oldest first): per start the VF, the start's
+ * config params (with whether frame_rate_limiter=0 was in them) and the FRL value the manager logged. The last START_MAX starts, with
+ * a line that counts the earlier ones.
+ */
+char *gs_report_vgpu_starts(const char *journal)
+{
+	struct vgpu_start *st = calloc(START_MAX, sizeof(*st));
+	struct sbuf o = { 0 };
+	unsigned int n = 0, dropped = 0;
+
+	sb_put(&o, "", 0);
+	if (!st)
+		return o.p;
+	for (const char *s = journal; *s;) {
+		const char *nl = strchr(s, '\n'), *msg, *v;
+		size_t len = nl ? (size_t)(nl - s) : strlen(s), mlen;
+		char when[16];
+		unsigned long pid;
+		struct vgpu_start *cur = NULL;
+
+		if (journal_line(s, len, when, sizeof(when), &pid, &msg, &mlen)) {
+			for (unsigned int i = n; i-- > 0 && !cur;)
+				if (st[i].pid == pid)
+					cur = &st[i];
+			if (after(msg, mlen, "Received start call from nvidia-vgpu-vfio module")) {
+				const char *id = after(msg, mlen, "GPU PCI id "), *params = after(msg, mlen, "config params ");
+
+				if (n == START_MAX) {
+					memmove(st, st + 1, (START_MAX - 1) * sizeof(*st));
+					n--;
+					dropped++;
+				}
+				cur = &st[n++];
+				memset(cur, 0, sizeof(*cur));
+				cur->pid = pid;
+				gs_copy(cur->when, sizeof(cur->when), when);
+				if (id)
+					snprintf(cur->vf, sizeof(cur->vf), "%.*s", (int)strcspn(id, " \n"), id);
+				if (params)
+					snprintf(cur->params, sizeof(cur->params), "%.*s", (int)(msg + mlen - params), params);
+			} else if (cur && (v = after(msg, mlen, "FRL Value: "))) {
+				snprintf(cur->frl, sizeof(cur->frl), "%.*s", (int)(msg + mlen - v), v);
+			}
+		}
+		s += len + (nl ? 1 : 0);
+	}
+	if (dropped)
+		sb_printf(&o, "(%u earlier starts left out)\n", dropped);
+	for (unsigned int i = 0; i < n; i++)
+		sb_printf(&o, "VF %s, started %s: config params %s (frame_rate_limiter=0: %s), FRL %s\n", st[i].vf[0] ? st[i].vf : "unknown",
+			  st[i].when, st[i].params[0] ? st[i].params : "none", strstr(st[i].params, "frame_rate_limiter=0") ? "yes" : "no",
+			  st[i].frl[0] ? st[i].frl : "not logged");
+	free(st);
+	return o.p;
+}
+
+#define PROBLEM_MAX 256u
+struct problem {
+	char text[LOG_LINE_MAX], when[16];
+	unsigned int count, last;
+};
+
+/*
+ * The warnings and errors of this boot in NVIDIA's vGPU manager journal (oldest first), each message once with its count and the time
+ * it was last logged, ordered by that time; backtrace frames and every line about licensing are left out. The last max messages;
+ * omitted counts the earlier ones, also those that a full table dropped (the message last logged longest ago goes first).
+ */
+char *gs_report_mgr_problems(const char *journal, unsigned int max, unsigned int *omitted)
+{
+	struct problem *p = calloc(PROBLEM_MAX, sizeof(*p));
+	struct sbuf o = { 0 };
+	unsigned int n = 0, seq = 0, evicted = 0;
+
+	sb_put(&o, "", 0);
+	*omitted = 0;
+	if (!p)
+		return o.p;
+	for (const char *s = journal; *s;) {
+		const char *nl = strchr(s, '\n'), *msg;
+		size_t len = nl ? (size_t)(nl - s) : strlen(s), mlen;
+		char when[16];
+		unsigned long pid;
+
+		if (journal_line(s, len, when, sizeof(when), &pid, &msg, &mlen) && (!strncmp(msg, "error: ", 7) || !strncmp(msg, "warning: ", 9)) &&
+		    !memmem(msg, mlen, "(+0x", 4) && !memmem(msg, mlen, ") [0x", 5) && !memmem(msg, mlen, "frames returned by backtrace", 28) &&
+		    !ci_find(msg, mlen, "licen")) {
+			struct problem *hit = NULL;
+			size_t k = mlen < LOG_LINE_MAX - 1 ? mlen : LOG_LINE_MAX - 1;
+
+			for (unsigned int i = 0; i < n && !hit; i++)
+				if (strlen(p[i].text) == k && !strncmp(p[i].text, msg, k))
+					hit = &p[i];
+			if (!hit && n == PROBLEM_MAX) {
+				hit = &p[0];
+				for (unsigned int i = 1; i < n; i++)
+					if (p[i].last < hit->last)
+						hit = &p[i];
+				memset(hit, 0, sizeof(*hit));
+				evicted++;
+			} else if (!hit) {
+				hit = &p[n++];
+			}
+			if (!hit->count)
+				snprintf(hit->text, sizeof(hit->text), "%.*s", (int)k, msg);
+			hit->count++;
+			hit->last = ++seq;
+			gs_copy(hit->when, sizeof(hit->when), when);
+		}
+		s += len + (nl ? 1 : 0);
+	}
+	*omitted = evicted + (n > max ? n - max : 0);
+	/* In the order of their last time, the newest max of them. */
+	for (unsigned int done = 0; done < n; done++) {
+		struct problem *next = NULL;
+
+		for (unsigned int i = 0; i < n; i++)
+			if (p[i].count && (!next || p[i].last < next->last))
+				next = &p[i];
+		if (done >= *omitted - evicted) {
+			sb_printf(&o, "%s %s", next->when, next->text);
+			if (next->count > 1)
+				sb_printf(&o, " (%u times)", next->count);
+			sb_str(&o, "\n");
+		}
+		next->count = 0;
+	}
+	free(p);
+	return o.p;
+}
+
+/* 1 when value (a hostpci or args value) names vf, as 0000:04:00.2 or, for domain 0000, as 04:00.2. */
+static int names_vf(const char *value, const char *vf)
+{
+	const char *forms[2] = { vf, strncmp(vf, "0000:", 5) == 0 ? vf + 5 : NULL };
+
+	for (int f = 0; f < 2 && forms[f]; f++)
+		for (const char *p = value; (p = strstr(p, forms[f])); p++) {
+			char next = p[strlen(forms[f])];
+
+			if (!isxdigit((unsigned char)next) && (p == value || (!isxdigit((unsigned char)p[-1]) && p[-1] != ':')))
+				return 1;
+		}
+	return 0;
+}
+
+int gs_report_pve_vm(const char *vmid, const char *conf, const char *const *vfs, unsigned int nvf, const struct gs_mapping *maps,
+		     unsigned int nmaps, char *out, size_t len)
+{
+	char ostype[32] = "", machine[64] = "", localtime[16] = "", vga[64] = "";
+	struct sbuf pci = { 0 };
+	int args = 0, hook = 0;
+
+	sb_put(&pci, "", 0);
+
+	for (const char *s = conf; *s && *s != '[';) {
+		const char *nl = strchr(s, '\n');
+		size_t n = nl ? (size_t)(nl - s) : strlen(s);
+		const char *colon = memchr(s, ':', n);
+		char key[32], val[512];
+
+		if (colon && (size_t)(colon - s) < sizeof(key) && colon[1] == ' ') {
+			snprintf(key, sizeof(key), "%.*s", (int)(colon - s), s);
+			snprintf(val, sizeof(val), "%.*s", (int)(s + n - colon - 2), colon + 2);
+			if (!strcmp(key, "ostype"))
+				gs_copy(ostype, sizeof(ostype), val);
+			else if (!strcmp(key, "machine"))
+				gs_copy(machine, sizeof(machine), val);
+			else if (!strcmp(key, "localtime"))
+				gs_copy(localtime, sizeof(localtime), val);
+			else if (!strcmp(key, "vga"))
+				gs_copy(vga, sizeof(vga), val);
+			else if (!strcmp(key, "hookscript"))
+				hook = 1;
+			else if (!strcmp(key, "args"))
+				for (unsigned int i = 0; i < nvf; i++)
+					args |= names_vf(val, vfs[i]);
+			else if (!strncmp(key, "hostpci", 7) && isdigit((unsigned char)key[7])) {
+				char first[64], shown[64], *save = NULL, *tok;
+				int ours = 0, others = 0;
+
+				snprintf(first, sizeof(first), "%.*s", (int)strcspn(val, ","), val);
+				/* Proxmox's forms: an address (or several, ;-separated), host=ADDRESS, or mapping=NAME of a resource mapping. */
+				if (!strncmp(first, "mapping=", 8)) {
+					for (unsigned int m = 0; m < nmaps && !ours; m++)
+						if (!strcmp(maps[m].name, first + 8))
+							for (unsigned int e = 0; e < maps[m].nmap; e++)
+								for (unsigned int i = 0; i < nvf; i++)
+									ours |= names_vf(maps[m].map[e].path, vfs[i]);
+					gs_copy(shown, sizeof(shown), "a resource mapping (its name left out)");
+				} else {
+					for (unsigned int i = 0; i < nvf; i++)
+						ours |= names_vf(first, vfs[i]);
+					gs_copy(shown, sizeof(shown), first);
+				}
+				if (!ours)
+					goto next;
+				/* The address, mdev= and pcie= with their values; other options by name only. */
+				sb_printf(&pci, ", %s %s", key, shown);
+				for (tok = strtok_r(val + strlen(first), ",", &save); tok; tok = strtok_r(NULL, ",", &save))
+					if (!strncmp(tok, "mdev=", 5) || !strncmp(tok, "pcie=", 5))
+						sb_printf(&pci, " %s", tok);
+				save = NULL;
+				snprintf(val, sizeof(val), "%.*s", (int)(s + n - colon - 2), colon + 2);
+				for (tok = strtok_r(val + strlen(first), ",", &save); tok; tok = strtok_r(NULL, ",", &save))
+					if (strncmp(tok, "mdev=", 5) && strncmp(tok, "pcie=", 5))
+						sb_printf(&pci, "%s%.*s", others++ ? "," : " (other options: ", (int)strcspn(tok, "="), tok);
+				if (others)
+					sb_str(&pci, ")");
+			}
+		}
+next:
+		s += n + (nl ? 1 : 0);
+	}
+	if ((!pci.p || !pci.p[0]) && !args) {
+		free(pci.p);
+		return 0;
+	}
+	snprintf(out, len, "VM %s: ostype %s, machine %s, localtime %s, vga %s%s, args names a VF: %s, hookscript: %s\n", vmid,
+		 ostype[0] ? ostype : "unset", machine[0] ? machine : "unset (i440fx)", localtime[0] ? localtime : "unset", vga[0] ? vga : "unset",
+		 pci.p ? pci.p : "", args ? "yes" : "no", hook ? "yes" : "no");
+	free(pci.p);
+	return 1;
 }
 
 /* ---- collection --------------------------------------------------------- */
@@ -1075,8 +1396,8 @@ static void put_vfs(struct sbuf *b, const struct gs_config *cfg)
 }
 
 /*
- * The nvidia module of the installed build in the software section: its license and version and the NVRM line (live host
- * only). Versions only, so the redaction has nothing of it to remove.
+ * The nvidia module of the installed build in the software section: its flavor (from modinfo's license field) and version and the
+ * NVRM line (live host only). Versions only, so the redaction has nothing of it to remove.
  */
 static void put_module(struct sbuf *b, const struct gs_build *bi, int live)
 {
@@ -1089,7 +1410,10 @@ static void put_module(struct sbuf *b, const struct gs_build *bi, int live)
 		gs_run_capture(ver, v, sizeof(v));
 		l[strcspn(l, "\n")] = '\0';
 		v[strcspn(v, "\n")] = '\0';
-		sb_printf(b, "nvidia module for %s: license %s, version %s\n", bi->release, l[0] ? l : "not readable", v[0] ? v : "not readable");
+		/* modinfo's module license field tells the flavor: NVIDIA's proprietary module, or the open one ("Dual MIT/GPL"). */
+		sb_printf(b, "nvidia module for %s: %s, version %s\n", bi->release,
+			  !l[0] ? "flavor not readable" : !strcmp(l, "NVIDIA") ? "proprietary" : strstr(l, "MIT") ? "open (refused by geforce-sriov)" : "flavor unknown",
+			  v[0] ? v : "not readable");
 		if (!gs_pathf(p, sizeof(p), "%s/driver/nvidia/version", GS_LIVE_PROC) && gs_read_attr(p, nv, sizeof(nv)) == 0 && nv[0]) {
 			nv[strcspn(nv, "\n")] = '\0';
 			sb_printf(b, "NVRM version: %s\n", nv);
@@ -1099,12 +1423,263 @@ static void put_module(struct sbuf *b, const struct gs_build *bi, int live)
 	}
 }
 
+/* ---- vGPUs, VMs and the package's own pieces (live host only) ------------- */
+
+#define MGR_PROBLEMS_MAX 30
+
+/* The running nvidia module's build-id against the installed one's: the reboot that is pending, if any. */
+static void put_build_ids(struct sbuf *b, const char *sys, const struct gs_build *bi)
+{
+	char p[GS_PATH_MAX], id[129] = "", *data;
+	size_t dlen;
+
+	if (!gs_pathf(p, sizeof(p), "%s/module/nvidia/notes/.note.gnu.build-id", sys) && !gs_read_whole(p, &data, &dlen, 4096)) {
+		if (gs_note_build_id((const unsigned char *)data, dlen, id, sizeof(id)))
+			id[0] = '\0';
+		free(data);
+	}
+	sb_printf(b, "nvidia module build-id: running %.12s, installed %.12s%s\n", id[0] ? id : "none (not loaded)",
+		  bi && bi->found_id[0] ? bi->found_id : "not readable",
+		  id[0] && bi && bi->found_id[0] && strcmp(id, bi->found_id) ? " (they differ: a reboot is pending)" : "");
+}
+
+/* The frame-rate cap of each selected GPU and, on the live host, the state of the cap keeper's units. */
+static void put_frl(struct sbuf *b, const struct gs_config *cfg, int live)
+{
+	const char *active[] = { "systemctl", "is-active", GS_UNIT_RETYPE_PATH, NULL };
+	char state[64] = "";
+
+	for (unsigned int i = 0; i < cfg->nbdfs; i++)
+		sb_printf(b, "frame-rate cap of %s: %s\n", cfg->bdfs[i].str, gs_frl_keeper(cfg, cfg->bdfs[i].str) ? "off (frame_rate_cap=off)" : "NVIDIA's default");
+	if (!live)
+		return;
+	if (!gs_unit_file_present(GS_UNIT_RETYPE_PATH))
+		sb_str(b, "frame-rate cap keeper (" GS_UNIT_RETYPE_PATH "): not installed\n");
+	else
+		sb_printf(b, "frame-rate cap keeper (" GS_UNIT_RETYPE_PATH "): installed, %s\n",
+			  gs_run_capture(active, state, sizeof(state)) == 0 && !strncmp(state, "active", 6) ? "active" : "not active");
+}
+
+/* The guest tools ISO this host placed: its file name, whether it was built here, and whether its tools are this version's. */
+static void put_guest_tools(struct sbuf *b)
+{
+	char *data, *line, *save = NULL, name[128] = "";
+	size_t len;
+	int built = 0, current = 0;
+
+	if (gs_read_whole(GS_STATE_DIR "/" GS_GT_RECORD ".rec", &data, &len, 1 << 16)) {
+		sb_str(b, "guest tools ISO on this host: none placed\n");
+		return;
+	}
+	for (line = strtok_r(data, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		const char *tab = strchr(line, '\t'), *tools;
+
+		if (!strncmp(line, "built\t", 6)) {
+			built = 1;
+			tools = strstr(line, "\ttools=");
+			current = tools && !strncmp(tools + 7, gs_guesttools_pin, 64);
+		} else if (tab && !name[0]) {
+			const char *slash = strrchr(tab + 1, '/');
+
+			gs_copy(name, sizeof(name), slash ? slash + 1 : tab + 1);
+		}
+	}
+	free(data);
+	sb_printf(b, "guest tools ISO on this host: %s (%s)\n", name[0] ? name : "not readable",
+		  !built ? "the release ISO" : current ? "built on this host with NVIDIA's guest drivers, this version's tools" :
+		  "built on this host, with the tools of another version");
+}
+
+/* gpu_allow of NVIDIA's display modules: which GPUs they may take. */
+static void put_gpu_allow(struct sbuf *b, const char *sys)
+{
+	static const char *const mods[] = { "nvidia_modeset", "nvidia_drm" };
+
+	for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+		char p[GS_PATH_MAX], v[128] = "";
+
+		gs_pathf(p, sizeof(p), "%s/module/%s/parameters/gpu_allow", sys, mods[i]);
+		if (gs_read_attr(p, v, sizeof(v)) == 0)
+			v[strcspn(v, "\n")] = '\0';
+		sb_printf(b, "%s gpu_allow: %s\n", mods[i], v[0] ? v : "not loaded or not set");
+	}
+}
+
+/* The vGPU plugin each running NVIDIA vGPU manager process has mapped: path and SHA-256 prefix, once per file. */
+static void put_plugin(struct sbuf *b)
+{
+	char seen[8][GS_PATH_MAX];
+	unsigned int nseen = 0, procs = 0;
+	DIR *d = opendir(GS_LIVE_PROC);
+	struct dirent *de;
+
+	while (d && (de = readdir(d))) {
+		char p[GS_PATH_MAX], comm[64] = "", *maps, *hit;
+		size_t len;
+
+		if (!isdigit((unsigned char)de->d_name[0]) || gs_pathf(p, sizeof(p), GS_LIVE_PROC "/%s/comm", de->d_name) ||
+		    gs_read_attr(p, comm, sizeof(comm)) || (strcmp(comm, "nvidia-vgpu-mgr") && strcmp(comm, "vgpu")) ||
+		    gs_pathf(p, sizeof(p), GS_LIVE_PROC "/%s/maps", de->d_name) || gs_read_whole(p, &maps, &len, 8u << 20))
+			continue;
+		if ((hit = strstr(maps, "/libnvidia-vgpu.so"))) {
+			char *start = hit, *end = strchr(hit, '\n');
+			int dup = 0;
+
+			while (start > maps && start[-1] != ' ')
+				start--;
+			if (end)
+				*end = '\0';
+			procs++;
+			for (unsigned int i = 0; i < nseen; i++)
+				dup |= !strcmp(seen[i], start);
+			if (!dup && nseen < 8)
+				gs_copy(seen[nseen++], sizeof(seen[0]), start);
+		}
+		free(maps);
+	}
+	if (d)
+		closedir(d);
+	if (!nseen) {
+		sb_str(b, "vGPU plugin in use: none (no NVIDIA vGPU manager process has it mapped)\n");
+		return;
+	}
+	for (unsigned int i = 0; i < nseen; i++) {
+		char sha[65] = "";
+
+		if (gs_sha256_file(seen[i], sha))
+			gs_copy(sha, sizeof(sha), "not readable");
+		sb_printf(b, "vGPU plugin in use: %s (sha256 %.12s)\n", seen[i], sha);
+	}
+	sb_printf(b, "vGPU manager processes with the plugin mapped: %u\n", procs);
+}
+
+/*
+ * This boot's journal of NVIDIA's vGPU manager units, oldest first; NULL when unreadable. It is read newest first and turned around,
+ * so that a journal larger than the buffer keeps its newest part, as put_log does.
+ */
+static char *mgr_journal(void)
+{
+	const char *argv[] = { "journalctl", "-b", "--no-pager", "--no-hostname", "-o", "short", "-r", "-u", "nvidia-vgpu-mgr*", NULL };
+	char *buf = malloc(JOURNAL_MAX), *ordered;
+
+	if (!buf || gs_run_capture(argv, buf, JOURNAL_MAX) != 0 || !buf[0]) {
+		free(buf);
+		return NULL;
+	}
+	ordered = reverse_lines(buf);
+	free(buf);
+	return ordered;
+}
+
+/* The vGPUs NVIDIA's host tools report: `nvidia-smi vgpu -q` (selected fields), each vGPU start of this boot, the manager's problems. */
+static void put_vgpus(struct sbuf *b)
+{
+	const char *q[] = { "nvidia-smi", "vgpu", "-q", NULL };
+	char *buf = malloc(1u << 20), *text, *journal;
+	const char *chid;
+	unsigned int omitted;
+
+	sb_str(b, "\n== Running vGPUs (nvidia-smi vgpu -q) ==\n");
+	if (buf && gs_run_capture(q, buf, 1u << 20) == 0 && buf[0]) {
+		text = gs_report_vgpu_q(buf);
+		sb_str(b, text && text[0] ? text : "(no GPU listed)\n");
+		free(text);
+	} else {
+		sb_str(b, "not available (nvidia-smi is not installed, or NVIDIA's driver or vGPU manager is not running)\n");
+	}
+	free(buf);
+	journal = mgr_journal();
+	sb_str(b, "\n== vGPU starts this boot (nvidia-vgpu-mgr journal) ==\n");
+	if (!journal) {
+		sb_str(b, "not readable (run the command with sudo), or no vGPU manager ran this boot\n");
+		sb_str(b, "\n== nvidia-vgpu-mgr warnings and errors this boot ==\nnot readable\n");
+		return;
+	}
+	text = gs_report_vgpu_starts(journal);
+	sb_str(b, text && text[0] ? text : "(no vGPU started this boot)\n");
+	free(text);
+	sb_printf(b, "\n== nvidia-vgpu-mgr warnings and errors this boot (each once, the last %u) ==\n", MGR_PROBLEMS_MAX);
+	if ((chid = gs_report_chid_note(journal)))
+		sb_str(b, chid);
+	text = gs_report_mgr_problems(journal, MGR_PROBLEMS_MAX, &omitted);
+	if (omitted)
+		sb_printf(b, "(%u earlier messages left out)\n", omitted);
+	sb_str(b, text && text[0] ? text : "(none)\n");
+	free(text);
+	free(journal);
+}
+
+#define PVE_VMS_MAX 32u
+
+/*
+ * The Proxmox VMs of this node that hold a VF of a selected GPU: only the lines the package writes or depends on (gs_report_pve_vm()),
+ * by VM ID. Nothing else of a VM definition, and nothing from inside a VM.
+ */
+static void put_pve_vms(struct sbuf *b, const char *sys, const struct gs_config *cfg)
+{
+	static const char dir[] = "/etc/pve/qemu-server";
+	char vfstr[GS_CFG_MAX_BDFS * GS_VFS_MAX][GS_BDF_STR_SIZE];
+	const char *vfs[GS_CFG_MAX_BDFS * GS_VFS_MAX];
+	unsigned int nvf = 0, shown = 0, more = 0, nmaps = 0;
+	struct gs_mapping *maps = NULL;
+	char why[256];
+	DIR *d;
+	struct dirent *de;
+
+	if (!gs_exists(dir))
+		return;
+	sb_str(b, "\n== Proxmox VMs with a VF of a selected GPU ==\n");
+	for (unsigned int i = 0; i < cfg->nbdfs; i++) {
+		struct gs_card c;
+		struct gs_addr list[GS_VFS_MAX];
+		char cwhy[128];
+
+		gs_card_inspect(sys, &cfg->bdfs[i], &c);
+		if (!c.present || !c.numvfs || c.numvfs > GS_VFS_MAX || gs_vf_list(sys, &c.pf, c.numvfs, list, cwhy, sizeof(cwhy)))
+			continue;
+		for (unsigned int k = 0; k < c.numvfs && nvf < sizeof(vfs) / sizeof(vfs[0]); k++) {
+			gs_copy(vfstr[nvf], sizeof(vfstr[0]), list[k].str);
+			vfs[nvf] = vfstr[nvf];
+			nvf++;
+		}
+	}
+	if (gs_mappings_read("", &maps, &nmaps, why, sizeof(why)))
+		nmaps = 0;
+	if (nvf && (d = opendir(dir))) {
+		while ((de = readdir(d))) {
+			char p[GS_PATH_MAX], id[32], line[1024], pid[GS_PATH_MAX], *conf;
+			size_t len, k = strspn(de->d_name, "0123456789");
+
+			if (!k || k >= sizeof(id) || strcmp(de->d_name + k, ".conf") || gs_pathf(p, sizeof(p), "%s/%s", dir, de->d_name) ||
+			    gs_read_whole(p, &conf, &len, 1 << 20))
+				continue;
+			snprintf(id, sizeof(id), "%.*s", (int)k, de->d_name);
+			if (gs_report_pve_vm(id, conf, vfs, nvf, maps, nmaps, line, sizeof(line))) {
+				if (shown++ < PVE_VMS_MAX) {
+					gs_pathf(pid, sizeof(pid), "/var/run/qemu-server/%s.pid", id);
+					line[strcspn(line, "\n")] = '\0';
+					sb_printf(b, "%s, running: %s\n", line, gs_exists(pid) ? "yes" : "no");
+				} else {
+					more++;
+				}
+			}
+			free(conf);
+		}
+		closedir(d);
+	}
+	gs_mappings_free(maps, nmaps);
+	if (more)
+		sb_printf(b, "(%u more VMs left out)\n", more);
+	else if (!shown)
+		sb_str(b, "(none)\n");
+}
+
 /* The body of the report, before redaction. The caller frees it. */
 char *gs_report_body(const struct gs_report_opts *o)
 {
 	struct sbuf b = { 0 };
 	const char *sys = o->sysroot ? o->sysroot : GS_LIVE_SYSFS;
-	int live = gs_is_live_root(sys), rc_status = 0, rc_check = 0;
+	int live = gs_is_live_root(sys), rc_status = 0, rc_check = 0, have_bi;
 	struct gs_diag_opts dopts;
 	struct gs_config cfg;
 	char err[512], v[256], *smi = NULL, *text;
@@ -1175,8 +1750,16 @@ char *gs_report_body(const struct gs_report_opts *o)
 	sb_str(&b, "\n== Software and settings ==\n");
 	put_driver(&b, sys, live);
 	put_changed(&b, &cfg);
-	put_module(&b, gs_build_identity(o->build, live, &bi) ? &bi : NULL, live);
+	have_bi = gs_build_identity(o->build, live, &bi);
+	put_module(&b, have_bi ? &bi : NULL, live);
 	put_vfs(&b, &cfg);
+	put_frl(&b, &cfg, live);
+	if (live) {
+		put_build_ids(&b, sys, have_bi ? &bi : NULL);
+		put_guest_tools(&b);
+		put_gpu_allow(&b, sys);
+		put_plugin(&b);
+	}
 
 	sb_str(&b, "\n== geforce-sriov status ==\n");
 	job.fn = job_status;
@@ -1193,17 +1776,23 @@ char *gs_report_body(const struct gs_report_opts *o)
 	sb_printf(&b, "(exit status %d)\n", rc_check);
 	free(text);
 
-	sb_str(&b, "\n== Kernel log (geforce_sriov, NVRM and AER lines of this boot) ==\n");
+	sb_str(&b, "\n== Kernel log (geforce_sriov, NVRM, nvidia-modeset, nvidia-vgpu-vfio and AER lines of this boot) ==\n");
 	if (live)
 		put_log(&b);
 	else
 		sb_str(&b, "not collected (diagnostic root)\n");
+	if (live) {
+		put_vgpus(&b);
+		put_pve_vms(&b, sys, &cfg);
+	} else {
+		sb_str(&b, "\nvGPUs, the vGPU manager journal and the VMs: not collected (diagnostic root)\n");
+	}
 	return b.p;
 }
 
 static const char *const report_removed_fmt =
 	"Removed before this report was written: IP addresses (%u), MAC addresses (%u), serial numbers (%u),\n"
-	"GPU UUIDs (%u), host and user names (%u) and license lines (%u).\n";
+	"GPU UUIDs (%u), host and user names (%u) and client configuration and similar lines (%u).\n";
 
 int gs_cmd_report(const struct gs_report_opts *o)
 {
@@ -1224,7 +1813,7 @@ int gs_cmd_report(const struct gs_report_opts *o)
 	sb_str(&out, "~~~text\n");
 	sb_printf(&out, "geforce-sriov compatibility report (geforce-sriov %s)\n", GS_VERSION);
 	sb_printf(&out, report_removed_fmt, r.n_ip, r.n_mac, r.n_serial, r.n_uuid, r.n_name, r.n_license);
-	sb_str(&out, "Not included: anything from inside the guests. The issue form asks for those.\n\n");
+	sb_str(&out, "The report reads only the host. It does not look inside your VMs; the issue form asks about the guests.\n\n");
 	/* A line that starts with a fence would end the block early. */
 	for (const char *s = clean; *s;) {
 		const char *nl = strchr(s, '\n');

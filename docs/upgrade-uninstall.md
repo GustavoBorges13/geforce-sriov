@@ -11,7 +11,7 @@ Use this page to remove geforce-sriov, or to replace it with another version.
 
 `install` and `setup` refuse while another version of geforce-sriov is installed, and the refusal names the uninstall command to run. Remove that version with its own uninstall ([Uninstall](#uninstall)), reboot, then install this one as on a new host ([Run setup](getting-started.md#run-setup)).
 
-With this version installed, run `sudo geforce-sriov setup` to change settings, or `sudo geforce-sriov rebuild` after a kernel update. Neither needs an uninstall. Run `setup` from the folder of another build of the same version, and it installs that build: its plan says `This package is another build of geforce-sriov 0.5.0 than the installed one`.
+With this version installed, run `sudo geforce-sriov setup` to change settings, or `sudo geforce-sriov rebuild` after a kernel update. Neither needs an uninstall. Run `setup` from the folder of another build of the same version, and it installs that build: its plan says `This package is another build of geforce-sriov 0.5.1 than the installed one`.
 
 ## Uninstall
 
