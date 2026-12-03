@@ -43,6 +43,7 @@ flowchart LR
 ## Features
 
 - **Share one GPU across multiple VMs:** SR-IOV vGPU on Ampere, Ada, and Blackwell with up to 32 VFs via PCIe ARI, supporting stock Linux and Windows guests (including R620 Linux Wayland).
+- **Secure Boot and signed guest drivers:** Guest kernel drivers preserve original NVIDIA signatures with no need to disable Secure Boot or driver signature enforcement.
 - **Flexible VRAM sizing and profiles:** Automatic VRAM scaling, mixed-size vGPUs, multi-vGPU VMs, selectable schedulers, and optional 60 FPS cap removal.
 - **Optional host desktop, CUDA, and LXC containers:** Keep using the GPU on the host for console or desktop display, CUDA, NVENC, or LXC containers alongside active VMs.
 - **vGPU live migration and checkpoint/resume:** Migrate or snapshot running vGPU VMs across compatible hosts with native hardware pre-copy.

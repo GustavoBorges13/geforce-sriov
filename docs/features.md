@@ -6,6 +6,7 @@ Complete feature reference for `geforce-sriov`, ordered by impact for homelab an
 
 - [Feature summary](#feature-summary)
 - [Multi-VM SR-IOV vGPU and PCIe ARI](#multi-vm-sr-iov-vgpu-and-pcie-ari)
+- [Secure Boot and signed guest drivers](#secure-boot-and-signed-guest-drivers)
 - [Flexible VRAM profiles, mixed sizes, and multi-vGPU](#flexible-vram-profiles-mixed-sizes-and-multi-vgpu)
 - [Host display, host CUDA, and LXC containers](#host-display-host-cuda-and-lxc-containers)
 - [vGPU live migration and checkpoint/resume](#vgpu-live-migration-and-checkpointresume)
@@ -21,6 +22,7 @@ Complete feature reference for `geforce-sriov`, ordered by impact for homelab an
 | Feature | Default | Flag | Supported generations | Details |
 |---|---|---|---|---|
 | Multi-VM SR-IOV vGPU and PCIe ARI | `on` | `--vfs`, `--ari on\|off` | Ampere, Ada, Blackwell | [Multi-VM SR-IOV vGPU and PCIe ARI](#multi-vm-sr-iov-vgpu-and-pcie-ari) |
+| Secure Boot and signed guest drivers | Always on | None (automatic) | Ampere, Ada, Blackwell | [Secure Boot and signed guest drivers](#secure-boot-and-signed-guest-drivers) |
 | VRAM-scaled profiles, mixed sizes, multi-vGPU | Auto / `best-effort` | `--type`, `--vf-types`, `--scheduler`, `--fps-cap` | Ampere, Ada, Blackwell | [Flexible VRAM profiles, mixed sizes, and multi-vGPU](#flexible-vram-profiles-mixed-sizes-and-multi-vgpu) |
 | Host display, host CUDA, and LXC containers | `off` / `off` | `--host-display=off\|console\|desktop`, `--host-cuda=on\|off` | Ampere, Ada, Blackwell | [Host display, host CUDA, and LXC containers](#host-display-host-cuda-and-lxc-containers) |
 | vGPU live migration and checkpoint/resume | `on` | `--live-migration on\|off` | Ampere, Ada, Blackwell | [vGPU live migration and checkpoint/resume](#vgpu-live-migration-and-checkpointresume) |
@@ -48,6 +50,19 @@ Complete feature reference for `geforce-sriov`, ordered by impact for homelab an
   - **Smooth guest OpenGL:** `plugin-gr-caps` applies a trampoline in `libnvidia-vgpu.so` on both R580 and R620 to clear the guest cap bit that otherwise causes ~300 ms guest OpenGL pauses, while keeping bare-metal host Workstation OpenGL caps intact.
 
 See [VMs and guests](vms.md), [VF counts, types, and mixed sizes](configuration.md#vf-counts-types-and-mixed-sizes), [Ampere](ampere.md), [Ada](ada.md), and [Blackwell](blackwell.md).
+
+## Secure Boot and signed guest drivers
+
+**What it solves:** Patching Windows or Linux guest kernel drivers invalidates vendor digital signatures, forcing users to disable Secure Boot, enable Windows Test Signing Mode, or bypass driver signature enforcement inside every VM.
+
+**Use case:** Run Windows 10 and 11 VMs with Secure Boot and Driver Signature Enforcement enabled (including BitLocker, Windows Hello, and stock enterprise or personal templates) and Linux VMs with standard unmodified guest kernel drivers.
+
+- **Windows R620 (`621.x`) guests:** Zero guest driver files are modified. Every `.sys` and `.dll` retains its original NVIDIA WHQL/EV digital signature, requiring only reversible registry settings from `install.cmd`.
+- **Windows R580 (`582.x`) guests:** The Windows kernel driver (`nvlddmkm.sys`) remains completely untouched with its original NVIDIA WHQL signature intact.
+- **Linux guests (R580 and R620):** The guest kernel module (`nvidia.ko`) is built unmodified by NVIDIA's standard DKMS installer and works normally with guest Secure Boot MOK signing when enabled.
+- **Update protection:** On Windows guests, `install.cmd` prevents Windows Update from silently replacing the vGPU driver with an incompatible consumer package, and `uninstall.cmd` restores all prior settings cleanly.
+
+See [VMs and guests](vms.md#guest-tools-iso).
 
 ## Flexible VRAM profiles, mixed sizes, and multi-vGPU
 
