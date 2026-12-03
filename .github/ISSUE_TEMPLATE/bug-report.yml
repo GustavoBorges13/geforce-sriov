@@ -1,47 +1,42 @@
 name: Bug report
-description: A bug in geforce-sriov's own tools or documentation that does not depend on your hardware. Whether your hardware works or not goes in a compatibility report.
+description: Report a software bug in geforce-sriov tools or documentation.
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Use this form for software bugs only, for example a wrong message, a wrong exit status or a
-        documentation error. If your setup does not work on your hardware, please submit a
-        [compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml)
-        instead.
+        Use this form for software bugs only (CLI errors, wrong messages, or doc issues). Hardware setup results belong in a [compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml).
 
-        **This issue is public.** Remove IP and MAC addresses, serial numbers, GPU UUIDs, host and
-        user names and license details before you paste anything.
+        **This issue is public.** Remove IP and MAC addresses, serial numbers, GPU UUIDs, host/user names, and license details before posting (or use `sudo geforce-sriov report`, which removes them automatically).
   - type: textarea
     id: what-happened
     attributes:
       label: What happened
-      description: The command you ran and what it did.
+      description: Command you ran and what happened (include the error message).
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: What you expected
+      label: What you expected (optional)
+      description: What you expected to happen instead.
   - type: textarea
     id: output
     attributes:
-      label: Output of geforce-sriov status or report
-      description: "`geforce-sriov status -v` (or `sudo geforce-sriov setup --dry-run` before setup), if it relates to the bug."
+      label: Diagnostic output (optional)
+      description: "Paste `sudo geforce-sriov report` (auto-redacted), `geforce-sriov status -v`, or `sudo geforce-sriov setup --dry-run`."
       render: text
   - type: input
     id: versions
     attributes:
-      label: Versions
+      label: Versions (optional if included in report above)
       description: "`geforce-sriov --version`, `uname -r`, `modinfo -F version nvidia`"
-      placeholder: "geforce-sriov 0.6.0, kernel <kernel release>, NVIDIA 620.70.04"
-    validations:
-      required: true
+      placeholder: "geforce-sriov 0.6.0, kernel 6.8, NVIDIA 620.70.04"
   - type: checkboxes
     id: privacy
     attributes:
-      label: Private details
+      label: Privacy check
       options:
-        - label: I removed IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and license details from this report.
+        - label: I checked this report and confirmed no personal details or license files remain.
           required: true

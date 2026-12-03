@@ -1,37 +1,20 @@
 name: Compatibility report
-description: Tell us whether geforce-sriov works on your hardware, whether it worked or not.
+description: Share whether geforce-sriov works on your hardware.
 title: "[Compatibility] "
 labels: ["compatibility"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you for testing geforce-sriov. Reports are voluntary. **A setup that does not work is as
-        useful as one that works**: choose *Does not work* or *Partially* under Result and tell us
-        where it stopped. Software bugs that do not depend on your hardware go in a bug report.
+        Run `sudo geforce-sriov report` on the host (add `--windows-vm <VMID>` on Proxmox for a Windows guest; use `sudo ./build/geforce-sriov report` if not installed) and paste the output below.
 
-        The most useful report comes after the reboot and a first VM that ran with a vGPU.
-        A report taken right after the install says "not yet activated" on the `State:` line near its top.
-        Keep that one for later.
+        Working and non-working setups are equally useful. The command reads only the host and removes IPs, MACs, serial numbers, GPU UUIDs, host/user names, and license details before printing ([what it collects](https://github.com/noon-at-cgn/geforce-sriov/blob/main/docs/compatibility.md)).
 
-        Run this on the host and paste the output once:
-
-        ```
-        sudo geforce-sriov report
-        ```
-
-        The command collects your GPU, host, driver, settings, `status` output, kernel log lines and
-        the vGPU state NVIDIA's host tools report. It reads only the host; it does not look inside
-        your VMs. It removes IP and MAC addresses, serial numbers, GPU UUIDs, host and user names and
-        license details before it prints. See
-        [docs/compatibility.md](https://github.com/noon-at-cgn/geforce-sriov/blob/main/docs/compatibility.md)
-        for what it collects. Run it from the build folder as `sudo ./geforce-sriov report` if you
-        have not installed geforce-sriov.
+        Software bugs unrelated to your hardware belong in a [bug report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=bug-report.yml).
   - type: dropdown
     id: result
     attributes:
       label: Result
-      description: A setup that does not work is as useful a report as one that works.
       options:
         - Works
         - Works with caveats
@@ -42,39 +25,26 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: Output of geforce-sriov report
-      description: Paste everything the command printed, from the first `~~~text` line to the last `~~~` line.
+      label: Output of sudo geforce-sriov report
+      description: Paste everything printed by `sudo geforce-sriov report` (or `sudo geforce-sriov report --windows-vm <VMID>` on Proxmox).
       render: text
     validations:
       required: true
   - type: input
     id: guests
     attributes:
-      label: Guests you tried
-      description: The guest OS (and kernel for Linux, edition for Windows), its vGPU type and whether the guest tools ran. The host cannot see these.
-      placeholder: "Debian 12 (kernel 6.1) with RTX6000-Ada-3Q, guest tools OK; Windows 11 Pro with DC-8Q, guest tools OK"
-  - type: dropdown
-    id: timezone
-    attributes:
-      label: Is the guest time zone the same as the host's? (optional)
-      options:
-        - "Yes"
-        - "No"
-        - I do not know
-  - type: input
-    id: use
-    attributes:
-      label: What the VM is used for (optional)
-      placeholder: "Streaming with Sunshine at 1440p 120 fps"
+      label: Guests and workload (optional)
+      description: Guest OS, vGPU profile, and main workload (the host cannot see inside VMs).
+      placeholder: "Debian 12 (Wayland) with RTX6000-Ada-2Q; Windows 11 with DC-8Q (gaming, AI, Plex)"
   - type: textarea
     id: notes
     attributes:
-      label: What went wrong, and other notes
-      description: If something did not work, name the step, the message you got and what you tried. Mention a memory-modded or otherwise modified board here.
+      label: Notes or issues (optional)
+      description: Where it stopped, any caveats, or hardware notes such as VRAM-modded or custom-vBIOS cards.
   - type: checkboxes
     id: privacy
     attributes:
-      label: Private details
+      label: Privacy check
       options:
-        - label: I read the report above. It has no private details such as secrets or license files, and I removed any that I added myself.
+        - label: I checked the output above and confirmed no personal details or license files remain.
           required: true
