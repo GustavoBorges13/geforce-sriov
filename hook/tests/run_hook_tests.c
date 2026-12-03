@@ -296,6 +296,12 @@ static void m_alone(struct machine *m)
 	gpu(m, "0000:02:00.0", DEV_B);
 }
 
+/* One card at 01:00.0 whose device ID already is the Ampere target (D194: the identity rewrite is skipped). */
+static void m_target(struct machine *m)
+{
+	gpu(m, "0000:01:00.0", DEV_TA);
+}
+
 static void m_alone_broken(struct machine *m)
 {
 	m_alone(m);
@@ -514,13 +520,13 @@ static void expect_queries(char *out, size_t len, const char *spec, const struct
 
 static uint32_t presented_word(unsigned int dev)
 {
-	return WORD(gs_target_of(gs_device_lookup(dev))->device, GS_VENDOR_NVIDIA);
+	return WORD(gs_target_of(gs_device_entry(dev))->device, GS_VENDOR_NVIDIA);
 }
 
 /* The subsystem of a rewritten reply: the target's when it names one, else the board's own. */
 static uint32_t presented_sub(unsigned int dev)
 {
-	unsigned short sub = gs_target_of(gs_device_lookup(dev))->subsystem;
+	unsigned short sub = gs_target_of(gs_device_entry(dev))->subsystem;
 
 	return sub ? WORD(sub, GS_VENDOR_NVIDIA) : SUB_A;
 }
@@ -1022,6 +1028,16 @@ static const struct op ops_subsys_b_empty[] = {
 	PCI("0000:01:00.0", true), PCI("0000:02:00.0", true),
 };
 
+/* The selected card outside the table (04:00.0, below every range): inferred as Ampere and rewritten (D193). */
+static const struct op ops_unlisted[] = {
+	PCI("0000:04:00.0", true), PCI_NOQ("0000:01:00.0"),
+};
+
+/* m_target: its device ID is the target's already, so the reply keeps the card's own ID and subsystem, forced or not. */
+static const struct op ops_target[] = {
+	PCI("0000:01:00.0", true), VIRT("0000:01:00.0"),
+};
+
 /* m_twin, both identical cards selected, each with its own subsystem. */
 static const struct op ops_subsys_twins[] = {
 	PCI_SUB("0000:01:00.0", 0x1018), PCI_SUB("0000:03:00.0", 0x100c),
@@ -1054,6 +1070,9 @@ int main(int argc, char **argv)
 #define V595 "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.91.04  Release Build  (builder@host)  Fri Jul 17 18:53:03 UTC 2026\n"
 /* A 580 build this package never saw: any 580.x is active. */
 #define V580NEW "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.222.07  Release Build  (builder@host)  Fri Jul 17 18:53:03 UTC 2026\n"
+/* The second admitted major: the 620.70.04 vGPU host build, and a 620 build this package never saw. */
+#define V620 "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620.70.04  Mon Nov  2 00:00:00 UTC 2026\n"
+#define V620NEW "NVRM version: NVIDIA UNIX x86_64 Kernel Module  620.333.01  Mon Nov  2 00:00:00 UTC 2026\n"
 #define AB "bdfs=0000:01:00.0,0000:02:00.0\n"
 #define B01 "bdfs=0000:01:00.0\n"
 
@@ -1104,6 +1123,10 @@ int main(int argc, char **argv)
 		  .version = V580, .log_has = "invalid" },
 		{ .name = "active_580_178_05_only_selected_card", .config = B01,
 		  .version = V578, .map_a = true, .log_has = "active for driver 580.178.05" },
+		{ .name = "active_620_70_04", .config = AB, .version = V620, .map_a = true, .map_b = true,
+		  .log_has = "active for driver 620.70.04" },
+		{ .name = "active_unseen_620", .config = B01, .version = V620NEW, .map_a = true,
+		  .log_has = "active for driver 620.333.01" },
 		{ .name = "unselected_twin_no_longer_refused", .config = AB, .version = V580,
 		  .extra = SYS_TWIN, .map_a = true, .map_b = true },
 		{ .name = "non_nvidia_same_id_does_not_block", .config = AB, .version = V580,
@@ -1115,10 +1138,6 @@ int main(int argc, char **argv)
 		{ .name = "virt_mode_passes_through_mapped_cards", .config = AB,
 		  .version = V580, .map_a = true, .map_b = true,
 		  .log_has = "replies are matched to cards by bus address. vGPU types" },
-		{ .name = "selected_unmapped_gpu_skipped",
-		  .config = "bdfs=0000:01:00.0,0000:02:00.0,0000:04:00.0\n",
-		  .version = V580, .map_a = true, .map_b = true,
-		  .log_has = "card 0000:04:00.0: 10de:" },
 		{ .name = "driver_595_refused", .config = AB, .version = V595,
 		  .log_has = "is not supported: every ioctl passes through" },
 		{ .name = "missing_selected_card_skipped",
@@ -1276,7 +1295,15 @@ int main(int argc, char **argv)
 		{ .name = "config_absent", .version = V580, .log_has = "no config" },
 		{ .name = "no_bdfs", .config = "vfs=2\n", .version = V580, .log_has = "no bdfs" },
 		{ .name = "bdfs_unlisted_card", .config = "bdfs=0000:04:00.0\n",
-		  .version = V580, .log_has = "not in the device table" },
+		  .version = V580, OPS(ops_unlisted),
+		  .log_has = "is not in the tested list; it is treated as Ampere (its device ID is outside every known generation range" },
+		{ .name = "identity_skipped_for_target_id", .config = "bdfs=0000:01:00.0\n", .version = V580,
+		  .machine = m_target, OPS(ops_target),
+		  .log_has = "identity rewrite skipped (force.0000:01:00.0=identity applies it)" },
+		{ .name = "identity_forced_for_target_id", .config = "bdfs=0000:01:00.0\nforce.0000:01:00.0=identity\n",
+		  .version = V580, .machine = m_target, OPS(ops_target), .log_has = "presented as RTX A6000 (10de:2230)" },
+		{ .name = "force_bad_list", .config = "bdfs=0000:01:00.0\nforce.0000:01:00.0=identity,bogus\n",
+		  .version = V580, .log_has = "force.<address> needs a PF" },
 		{ .name = "bdfs_virtual_function", .config = "bdfs=0000:05:00.0\n",
 		  .version = V580, .machine = m_vf_fn0, OPS(ops_inert_01),
 		  .log_has = "card 0000:05:00.0: is a virtual function; skipped" },
@@ -1321,6 +1348,12 @@ int main(int argc, char **argv)
 		{ .name = "driver_other_major", .config = AB,
 		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  575.57.08  Fri Apr 24 2026\n",
 		  .log_has = "driver 575.57.08 is not supported" },
+		{ .name = "driver_windows_major_621", .config = AB,
+		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  621.14.01  x\n",
+		  .log_has = "driver 621.14.01 is not supported" },
+		{ .name = "driver_major_prefix_62", .config = AB,
+		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  62.70.04  x\n",
+		  .log_has = "driver 62.70.04 is not supported" },
 		{ .name = "driver_version_extra_component", .config = AB,
 		  .version = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.159.01.1  x\n",
 		  .log_has = "driver version unknown" },

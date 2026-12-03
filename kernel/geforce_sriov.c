@@ -1,654 +1,436 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * geforce_sriov - livepatch that lets the kernel use the SR-IOV capability of
- * the NVIDIA physical functions (PFs) named in its bdfs parameter, with at
- * most vfs (default GS_DEFAULT_VFS, 4) virtual functions, never more than the
- * card's hardware TotalVFs. pf_vfs gives a PF its own count (address=N), so
- * two cards of one host can present different counts. Cards are described only
- * by the reviewed table in include/gs_devices.h.
+ * geforce_sriov - PCI bus-ops helper that exposes and sizes SR-IOV for listed
+ * NVIDIA physical functions (PFs) without CONFIG_LIVEPATCH.
  *
- * Three exported vmlinux functions are replaced, in the way
- * samples/livepatch/livepatch-sample.c shows. All replacements are written
- * for this module on top of exported PCI accessors; for every device that is
- * not a listed, validated PF they return exactly what the kernel's own
- * functions return, and pci_write_config_word() writes exactly what it is
- * given for every device.
+ * Uses Linux's public EXPORT_SYMBOL pci_bus_set_ops() to wrap bus->ops on the
+ * PCI buses carrying the listed PFs:
+ *   - Zero CONFIG_LIVEPATCH / ftrace dependency and zero livepatch taint ('K').
+ *   - Works across Linux 5.15+ on x86_64 and arm64, including CONFIG_LTO_CLANG
+ *     (bus->ops->read/write is an indirect function pointer in struct pci_bus).
+ *   - Cleanly rmmod-able and reloadable without rebooting (restores original
+ *     bus->ops and quiesces in-flight config readers via RCU + atomic refcount).
+ *   - Survives empty-bus endpoint remove/rescan (struct pci_bus persists while
+ *     only endpoint devices are removed and rescanned).
  *
- * pci_find_ext_capability():
- *   Ampere/Ada keep SR-IOV (and ARI) in config space but out of the extended
- *   capability chain. For a listed PF whose chain has no SR-IOV and whose
- *   table offset holds an SR-IOV version-1 header, an SR-IOV lookup returns
- *   that offset. With ari=1 and a usable hidden ARI header (see
- *   gs_hidden_ari()), the SR-IOV lookup made by pci_iov_init() turns on ARI
- *   Forwarding in the upstream port when the port supports it. That side
- *   effect is the mechanism that brings ARI to the port: on a kernel whose
- *   pci_configure_ari() inlines its ARI lookup, it never calls this function
- *   (see gs_enable_ari_forwarding()). An ARI lookup returns the hidden ARI
- *   offset for the same PFs; on such a kernel its caller is pci_scan_slot()'s
- *   inlined next_ari_fn(), which uses it only to find the next function once
- *   forwarding is on. This ARI scheme (forwarding set from the SR-IOV
- *   lookup) is on by default; if VF enable does not complete, load with
- *   ari=0 (ari=off).
+ * Two per-PF modes are supported:
  *
- * pci_read_config_word():
- *   sriov_init() and sriov_enable() read TotalVFs and InitialVFs through this
- *   exported function. For a listed PF whose hidden SR-IOV header validates
- *   (ID and version 1 checked before every override) those reads return
- *   gs_vf_limit(): the vfs parameter, never more than the hardware value,
- *   except that a hardware value of exactly 1 counts as 4 on Ada (0 stays
- *   0). This also sizes the VF BAR reservation. User-space config reads
- *   (lspci, setpci, sysfs config) go through pci_user_read_config_word() and
- *   still show the hardware values. NVIDIA's driver does not read these
- *   words: on Ada it reads a BAR0 mirror, which no accessor sees, and gets 4
- *   from the VF-count revision of the vendor object instead.
+ * 1. Standard-chain VF-count PFs (vfcount_bdfs / blackwell_bdfs, vfcount_vfs /
+ *    blackwell_vfs, 1-32 VFs):
+ *    For PFs whose standard extended capability chain already links SR-IOV
+ *    (Blackwell, Rubin, and ARI-unlocked Ampere/Ada), bus->ops->read() raises
+ *    InitialVFs and TotalVFs (1, 2, or 4-byte reads overlapping
+ *    sriov_pos + PCI_SRIOV_INITIAL_VF) via gs_vf_raise() to that PF's
+ *    configured count (never raising hardware 0 and never lowering hardware
+ *    TotalVFs). Geometry is validated once at load against the bus's active or
+ *    pending 8-bit ARI decode (256 functions) or 3-bit slot decode (8).
  *
- *   The same function guards where the kernel puts the VFs while it sets
- *   up SR-IOV, and only then. sriov_init() (drivers/pci/iov.c) runs
- *   compute_max_vf_buses(), which writes every NumVFs from TotalVFs (at
- *   most vfs here) down to 1, with the ARI bit sriov_init() has just written,
- *   and reads First VF Offset and VF Stride through pci_iov_set_numvfs().
- *   It refuses offset 0, or stride 0 with more than one VF, with -EIO;
- *   sriov_init() then drops all SR-IOV state of the PF, so no VF can ever be
- *   enabled on it. For a listed PF the offset and stride reads return 0 so
- *   the kernel takes that path when NumVFs does not read back the value the
- *   kernel wrote (a card may clamp or ignore it) or when that many VFs would
- *   not all land on free functions 1-7 of the PF's slot (gs_vf_setup_check(),
- *   gs_guard_vf_geometry()). sriov_init() runs only from pci_device_add(),
- *   before device_add() registers the device; only reads made then are
- *   changed.
+ * 2. Legacy hidden-capability PFs (bdfs, vfs 1-4, default GS_DEFAULT_VFS):
+ *    Fallback for Ampere/Ada PFs whose SR-IOV (and ARI) extended capabilities
+ *    remain unlinked from the standard chain. bus->ops->read() splices the
+ *    hidden SR-IOV header (and hidden ARI header when ari=1 and usable) into
+ *    the extended capability chain, caps InitialVFs/TotalVFs via gs_vf_limit(),
+ *    and guards First VF Offset / VF Stride during pre-enable SR-IOV setup
+ *    against 3-bit slot aliasing while bus->ops->write() records NumVFs writes.
  *
- * pci_write_config_word():
- *   Unchanged for every device and register. It only records, per listed
- *   PF that is not yet registered, the NumVFs value the kernel writes, so
- *   the guard checks the count the kernel asked for rather than what the
- *   register reads back.
+ * MSI-X unhide (msix=1):
+ *    On Ampere and Ada PFs (in either bdfs or vfcount_bdfs/blackwell_bdfs),
+ *    clearing NVIDIA's CYA bit 0x41C[29] at load relinks a hidden MSI-X
+ *    capability at 0xC8 before the CLI removes and rescans the PF. Natively
+ *    linked MSI-X and generations without hidden MSI-X (Blackwell) are left
+ *    untouched.
  *
- * Not guarded: sriov_enable() and sriov_restore_state() run on a registered
- *   device and do not check the offset and stride they read; a 0 there
- *   would place VF0 on the PF, so those reads keep the hardware values and a
- *   bad layout is only logged. They rely on the card giving the same offset
- *   and stride for the same NumVFs and ARI bit as during sriov_init() (the
- *   kernel writes only the ARI bit sriov_init() chose and restores it); a
- *   card that changes its answer after setup, or after a reset, is not
- *   supported. A NumVFs read-back that matches does not show that a card
- *   whose hardware TotalVFs is lower (the Ada path) really provides that
- *   many VFs.
+ * Pre-hook hardware TotalVFs (hw_totalvfs):
+ *    Because bus->ops->read() also serves /sys/bus/pci/devices/<bdf>/config
+ *    and lspci, the module caches each listed PF's true hardware TotalVFs
+ *    before installing bus->ops and exposes it read-only via
+ *    /sys/module/geforce_sriov/parameters/hw_totalvfs (address=N,...).
  *
- * Blackwell (blackwell_bdfs, blackwell_vfs): a Blackwell PF keeps its SR-IOV capability in the standard chain, so it needs
- *   none of the hidden-capability handling above and the module leaves it alone unless the CLI lists it in blackwell_bdfs
- *   and passes blackwell_vfs, a count the CLI derived for that card from what the built driver can present and what the
- *   card's address space holds (this module has no default of its own). For such a PF the TotalVFs and InitialVFs words that
- *   sriov_init() reads (the same pci_read_config_word() replacement) return blackwell_vfs when the card's own value is
- *   smaller, and the card's own value otherwise; 0 is never raised. No capability header is validated, because the chain
- *   is the card's own. Before anything is patched the load refuses a PF that is not a Blackwell PF, shows no SR-IOV
- *   capability, reads TotalVFs 0, has VFs enabled, would get a count that is not above its own TotalVFs, or whose
- *   blackwell_vfs VFs would not all land on free functions of its bus (gs_vf_geometry_check_fns(): functions 1-7 of its slot, or up to
- *   function 31 when the port above it forwards ARI, as measured with 8 VFs on functions 2-9). ARI and MSI-X are not touched. The kernel sees the raised count only after the PF is removed
- *   and rescanned, and the VFs need address space: the PCI core sizes the bridge window above the card at boot and this module
- *   does not change it, so the CLI checks the fit before it passes a count and never removes a root port.
+ * Locking discipline inside bus->ops->{read,write}:
+ *    Under CONFIG_PCI_LOCKLESS_CONFIG (x86), pci_bus_read_config_* runs
+ *    locklessly inside RCU, whereas pci_user_read_config_* and non-x86 arches
+ *    hold raw_spin_lock_irqsave(&pci_lock). Therefore gs_ops_read() and
+ *    gs_ops_write() never mutate bus->ops, never sleep, never printk, and
+ *    never re-enter pci_read_config_* / pci_bus_read_config_* — all hardware
+ *    accesses go directly through slot->orig_ops->{read,write}(). Each hooked
+ *    bus gets its own static struct pci_ops copy preserving orig_ops->map_bus
+ *    and orig_ops->add_bus for ARM64/ECAM compatibility.
  *
- *   Observation, not a gate of this module (Blackwell, one GeForce RTX 5060 Ti, Linux 7.0): with a build
- *   of this row the kernel's sriov_totalvfs read the raised count after the PF was removed and rescanned, although the
- *   card's register still read 1; the open driver build whose RM takes its VF count from the kernel's TotalVFs (patch
- *   6-blackwell-host-totalvfs) accepted more than one VF and two guests ran at once; the bridge window above the card did
- *   NOT grow when only the card was removed and rescanned. What the package does with that is decided by the CLI.
+ * Unload: disable VFs first, then rmmod geforce_sriov. The MSI-X hide bit is
+ * volatile (reset by FLR, secondary-bus reset or cold boot) and is not
+ * re-hidden at unload.
  *
- * MSI-X (msix=1): NVIDIA's CYA bit 0x41C[29] unlinks MSI-X from the
- *   standard chain. At load, for each listed PF whose MSI-X is not linked, the
- *   module validates the MSI-X capability at its table offset, clears that bit,
- *   reads it back and checks that the chain now links MSI-X there. It does not
- *   touch struct pci_dev: the CLI removes and rescans the PF afterwards, and
- *   the PCI core then finds MSI-X on its own. A natively linked MSI-X is left
- *   alone. In two cases the load succeeds with MSI-X still hidden, after a
- *   warning: there is no MSI-X capability at the table's MSI-X offset, or bit
- *   29 is already clear while MSI-X is not linked. Any other failed check
- *   restores the bit and refuses the load. A PF reset (FLR, secondary-bus
- *   reset, AER recovery) hides MSI-X again and silently stops the PF's
- *   interrupts until the next cold boot (msix=0 avoids it).
- *
- * Counts are fixed at load: vfs, blackwell_vfs and pf_vfs are read-only (0444), like bdfs and blackwell_bdfs. The CLI
- *   never writes them on a loaded module, and an enabled livepatch module cannot be removed, so a changed count takes
- *   effect at the next boot.
- *
- * This module never removes, rescans, resets or binds a device. PCI
- * enumeration runs before modules load, so the CLI must remove and rescan each
- * listed PF after the patch is enabled; then the kernel sees the capability.
- *
- * Disable: echo 0 > /sys/kernel/livepatch/geforce_sriov/enabled, wait for
- * transition=0, then rmmod. Never with VFs enabled. The MSI-X hide bit is
- * volatile (FLR, secondary-bus reset or a cold boot set it again) and is not
- * set again at unload.
- *
- * No MODULE_DEVICE_TABLE on purpose: udev must never autoload a livepatch.
+ * No MODULE_DEVICE_TABLE on purpose: udev must never autoload this module.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/build_bug.h>
 #include <linux/compiler.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
-#include <linux/livepatch.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/pci.h>
 #include <linux/printk.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/version.h>
 
 #include "gs_devices.h"
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
-#error "geforce_sriov supports Linux 6.8 and later"
-#endif
-/*
- * pci_dev_is_disconnected() is public in <linux/pci.h> from 6.9 and in stable
- * backports that LINUX_VERSION_CODE cannot see; Kbuild probes for it.
- */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0) && \
-	!defined(GS_HAVE_PUBLIC_DISCONNECTED)
-#error "geforce_sriov needs pci_dev_is_disconnected() in <linux/pci.h> (Linux 6.9, or a stable backport)"
-#endif
-#if !IS_ENABLED(CONFIG_LIVEPATCH)
-#error "geforce_sriov needs CONFIG_LIVEPATCH"
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+#error "geforce_sriov supports Linux 5.15 and later"
 #endif
 #if !IS_ENABLED(CONFIG_PCI_IOV)
 #error "geforce_sriov needs CONFIG_PCI_IOV"
-#endif
-/*
- * The patch replaces three exported PCI functions (drivers/pci/access.c and
- * pci.c) and relies on drivers/pci/iov.c calling them, not inlined copies.
- * Linux's LIVEPATCH does not exclude Clang LTO
- * (CONFIG_LTO_CLANG, full or thin), which can inline across files, so such a
- * kernel is refused.
- */
-#if IS_ENABLED(CONFIG_LTO_CLANG)
-#error "geforce_sriov does not support kernels built with Clang LTO (CONFIG_LTO_CLANG): drivers/pci/iov.c may use inlined copies of the PCI config accessors the patch replaces"
 #endif
 
 static_assert(GS_VENDOR_NVIDIA == PCI_VENDOR_ID_NVIDIA);
 static_assert(GS_EXT_CAP_ID_SRIOV == PCI_EXT_CAP_ID_SRIOV);
 static_assert(GS_EXT_CAP_ID_ARI == PCI_EXT_CAP_ID_ARI);
 static_assert(GS_CAP_ID_MSIX == PCI_CAP_ID_MSIX);
+static_assert((PCI_SRIOV_INITIAL_VF & 3) == 0);
+static_assert(PCI_SRIOV_TOTAL_VF == PCI_SRIOV_INITIAL_VF + 2);
+static_assert((PCI_SRIOV_VF_OFFSET & 3) == 0);
+static_assert(PCI_SRIOV_VF_STRIDE == PCI_SRIOV_VF_OFFSET + 2);
 
 /* ------------------------------------------------------------- parameters */
 
 static bool ari = true;
 module_param(ari, bool, 0444);
-MODULE_PARM_DESC(ari, "Present the hidden ARI capability of listed function-0 PFs and enable ARI Forwarding on their upstream port (default Y). pci=noari is not visible to modules: pass ari=0 with it");
+MODULE_PARM_DESC(ari, "Present hidden ARI on legacy bdfs PFs and allow pre-rescan ARI detection (default Y). Pass ari=0 with pci=noari");
 
 static bool msix = true;
 module_param(msix, bool, 0444);
-MODULE_PARM_DESC(msix, "At load, relink the hidden MSI-X capability of listed PFs (default Y)");
+MODULE_PARM_DESC(msix, "At load, relink hidden MSI-X (0x41C[29]=0) on listed Ampere/Ada PFs (default Y)");
 
 static unsigned int vfs = GS_DEFAULT_VFS;
 module_param(vfs, uint, 0444);
-MODULE_PARM_DESC(vfs, "VFs per PF of bdfs, 1-4 (Ampere and Ada: no ARI decoding, so the VFs are functions 4-7 of the slot), at most the card's hardware TotalVFs (default 4)");
-static_assert(GS_DEFAULT_VFS == 4 && GS_VFS_CEILING_HIDDEN == 4); /* the text above */
+MODULE_PARM_DESC(vfs, "VFs per legacy hidden-capability PF in bdfs, 1-4, at most hardware TotalVFs (default 4)");
+static_assert(GS_DEFAULT_VFS == 4 && GS_VFS_CEILING_HIDDEN == 4);
 
 static char *bdfs = "";
 module_param(bdfs, charp, 0444);
-MODULE_PARM_DESC(bdfs, "Required: 1-32 comma-separated PFs dddd:bb:ss.0 as named in /sys/bus/pci/devices (lowercase, function 0). Only these are changed; empty refuses to load");
-static_assert(GS_MAX_PFS == 32 && GS_BDF_LIST_STR_SIZE <= 1024); /* the text above; charp limit */
+MODULE_PARM_DESC(bdfs, "Optional: 1-32 comma-separated PFs dddd:bb:ss.0 using hidden-capability synthesis (lowercase, function 0)");
+static_assert(GS_MAX_PFS == 32 && GS_BDF_LIST_STR_SIZE <= 1024);
 
 static unsigned int blackwell_vfs;
 module_param(blackwell_vfs, uint, 0444);
-MODULE_PARM_DESC(blackwell_vfs, "VFs shown to the kernel for the PFs in blackwell_bdfs, 2-16, above the card's own TotalVFs (0, the default: no Blackwell PF is changed). The CLI derives it per host; the load refuses a PF it does not fit");
-static_assert(GS_VFS_MAX == 16); /* the text above */
+MODULE_PARM_DESC(blackwell_vfs, "VFs shown for standard-chain PFs in blackwell_bdfs (or vfcount_bdfs), 1-32 (0 = unused; alias: vfcount_vfs)");
+static_assert(GS_VFS_MAX == 32);
 
 static char *blackwell_bdfs = "";
 module_param(blackwell_bdfs, charp, 0444);
-MODULE_PARM_DESC(blackwell_bdfs, "Optional: 1-32 comma-separated Blackwell PFs dddd:bb:ss.0 (the format of bdfs) whose TotalVFs and InitialVFs are raised to blackwell_vfs. Needs blackwell_vfs; a PF is in one of the two lists");
+MODULE_PARM_DESC(blackwell_bdfs, "Optional: 1-32 comma-separated standard-chain PFs dddd:bb:ss.0 whose TotalVFs/InitialVFs are raised (alias: vfcount_bdfs)");
+
+static unsigned int vfcount_vfs;
+module_param(vfcount_vfs, uint, 0444);
+MODULE_PARM_DESC(vfcount_vfs, "VFs shown for standard-chain PFs in vfcount_bdfs (or blackwell_bdfs), 1-32 (0 = unused; generalized alias for blackwell_vfs)");
+
+static char *vfcount_bdfs = "";
+module_param(vfcount_bdfs, charp, 0444);
+MODULE_PARM_DESC(vfcount_bdfs, "Optional: 1-32 comma-separated standard-chain PFs dddd:bb:ss.0 (Blackwell, Rubin, ARI-unlocked Ada/Ampere) whose TotalVFs/InitialVFs are raised (generalized alias for blackwell_bdfs)");
 
 static char *pf_vfs = "";
 module_param(pf_vfs, charp, 0444);
-MODULE_PARM_DESC(pf_vfs, "Optional: comma-separated address=N entries (address dddd:bb:ss.0 of a PF in bdfs, N 1-4, or in blackwell_bdfs, N 1-16) that give that PF its own VF count in place of vfs or blackwell_vfs. A PF not named keeps the count of its list");
+MODULE_PARM_DESC(pf_vfs, "Optional: comma-separated address=N per-PF VF counts (1-4 for bdfs, 1-32 for vfcount_bdfs/blackwell_bdfs)");
 
-/*
- * Parsed bdfs and, per PF, the functions of its slot in use at load (bit n =
- * function n, the PF itself included). Written once in init before the patch
- * is enabled.
- */
-static struct gs_bdf gs_sel[GS_MAX_PFS];
-static unsigned int gs_occupied[GS_MAX_PFS];
-static unsigned int gs_nsel;
+/* ----------------------------------------------------------- runtime state */
 
-/*
- * The VF count of each listed PF: its entry of pf_vfs, else vfs (gs_sel) or blackwell_vfs (gs_bw_sel). Filled once in init
- * before the patch is enabled; 0 until then.
- */
-static unsigned int gs_sel_vfs[GS_MAX_PFS];
-static unsigned int gs_bw_vfs[GS_MAX_PFS];
-
-/*
- * The Blackwell PFs of blackwell_bdfs and, per PF, where the standard chain holds its SR-IOV capability (read at load).
- * Written once in init before the patch is enabled.
- */
-static struct gs_bdf gs_bw_sel[GS_MAX_PFS];
-static u16 gs_bw_pos[GS_MAX_PFS];
-static unsigned int gs_nbw;
-
-/*
- * The NumVFs value the kernel last wrote to each listed PF while it was not
- * yet registered, i.e. during sriov_init() (gs_pci_write_config_word()):
- * the value (bits 15:0) with GS_REQ_VALID, stored before the hardware write
- * whatever it returns (pci_iov_set_numvfs() ignores the result), and
- * GS_REQ_WRITE_OK added once the write returned 0. One word, so READ_ONCE()/
- * WRITE_ONCE() see it whole. A write to a registered PF clears it. Every
- * sriov_init() writes NumVFs before it reads offset or stride, so the
- * record a read sees in that window is from the same enumeration.
- */
 #define GS_REQ_VALID	BIT(16)
 #define GS_REQ_WRITE_OK	BIT(17)
-static u32 gs_req[GS_MAX_PFS];
 
-/*
- * TotalVFs, InitialVFs, First VF Offset and VF Stride offsets of the
- * distinct table SR-IOV positions for the read hook, and their NumVFs
- * offsets for the write hook (a separate list, so NumVFs reads are never
- * capped by gs_vf_limit()). Filled once in init before the patch is enabled
- * (the table has one position).
- */
-static const int gs_watch_regs[] = {
-	PCI_SRIOV_TOTAL_VF, PCI_SRIOV_INITIAL_VF,
-	PCI_SRIOV_VF_OFFSET, PCI_SRIOV_VF_STRIDE,
+struct gs_pf {
+	struct gs_bdf bdf;
+	struct pci_bus *bus;
+	const struct gs_device *entry;
+
+	bool is_std;			/* true: standard-chain vfcount path */
+	bool sriov_hidden;		/* true: legacy hidden SR-IOV */
+	bool sriov_next_override_valid;	/* rewrite sriov_pos ext-cap next */
+	bool ari_next_override_valid;	/* rewrite ari_pos ext-cap next */
+
+	u16 sriov_pos;			/* SR-IOV extended capability offset */
+	u16 ari_pos;			/* hidden ARI offset (when used) */
+	u16 relink_pos;			/* ext-cap offset whose next splices */
+	u16 relink_orig_next;		/* expected hardware next at relink_pos */
+	u16 relink_target;		/* spliced next target (sriov/ari) */
+	u16 sriov_next_override;	/* replacement next at sriov_pos */
+	u16 ari_next_override;		/* replacement next at ari_pos */
+
+	u16 hw_totalvfs;		/* pre-hook hardware TotalVFs */
+	u16 want_vfs;			/* configured VF count */
+	unsigned int occupied_slot;	/* bitmask of fns 0..7 in use at load */
+	u32 req_numvfs;			/* last NumVFs written (legacy guard) */
 };
-static int gs_watch_where[ARRAY_SIZE(gs_watch_regs) * GS_DEVICE_COUNT];
-static unsigned int gs_nwatch_where;
-static int gs_numvf_where[GS_DEVICE_COUNT];
-static unsigned int gs_nnumvf_where;
 
-static void gs_init_watch_where(void)
+struct gs_bus_hook {
+	struct pci_bus *bus;
+	struct pci_ops *orig_ops;
+	struct pci_ops ops;		/* per-bus copy preserving map_bus */
+};
+
+static struct gs_pf gs_pfs[GS_MAX_PFS];
+static unsigned int gs_npfs;
+
+static struct gs_bus_hook gs_buses[GS_MAX_PFS];
+static unsigned int gs_nbuses;
+
+static atomic_t gs_in_flight = ATOMIC_INIT(0);
+
+/* ----------------------------------------------------- hw_totalvfs sysfs */
+
+static int gs_hw_totalvfs_set(const char *val, const struct kernel_param *kp)
 {
-	unsigned int i, j, k;
-	int pos;
+	return -EPERM;
+}
 
-	for (i = 0; i < GS_DEVICE_COUNT; i++) {
-		pos = gs_devices[i].sriov_pos;
-		for (j = 0; j < gs_nwatch_where; j++)
-			if (gs_watch_where[j] == pos + gs_watch_regs[0])
-				break;
-		if (j < gs_nwatch_where)
-			continue;
-		for (k = 0; k < ARRAY_SIZE(gs_watch_regs); k++)
-			gs_watch_where[gs_nwatch_where++] = pos + gs_watch_regs[k];
-		gs_numvf_where[gs_nnumvf_where++] = pos + PCI_SRIOV_NUM_VF;
+static int gs_hw_totalvfs_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int i, n = READ_ONCE(gs_npfs);
+	int len = 0;
+
+	for (i = 0; i < n; i++) {
+		const struct gs_pf *p = &gs_pfs[i];
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "%s%04x:%02x:%02x.%u=%u",
+				 i ? "," : "", p->bdf.domain, p->bdf.bus,
+				 PCI_SLOT(p->bdf.devfn), PCI_FUNC(p->bdf.devfn),
+				 p->hw_totalvfs);
 	}
+	if (len < PAGE_SIZE - 1)
+		buf[len++] = '\n';
+	buf[len] = '\0';
+	return len;
 }
 
-/* ------------------------------------------------------------- predicates */
+static const struct kernel_param_ops gs_hw_totalvfs_ops = {
+	.set = gs_hw_totalvfs_set,
+	.get = gs_hw_totalvfs_get,
+};
+module_param_cb(hw_totalvfs, &gs_hw_totalvfs_ops, NULL, 0444);
+MODULE_PARM_DESC(hw_totalvfs, "Read-only pre-hook hardware TotalVFs per configured PF (address=N,...)");
 
-/* The index of @dev in gs_sel, or -1 if it is not listed. */
-static int gs_sel_index(const struct pci_dev *dev)
+/* ------------------------------------------------------- bus-ops handlers */
+
+static struct gs_bus_hook *gs_find_bus_hook(const struct pci_bus *bus)
 {
-	unsigned int i;
+	unsigned int i, n = READ_ONCE(gs_nbuses);
 
-	for (i = 0; i < gs_nsel; i++)
-		if (gs_sel[i].domain == (unsigned int)pci_domain_nr(dev->bus) &&
-		    gs_sel[i].bus == dev->bus->number &&
-		    gs_sel[i].devfn == dev->devfn)
-			return (int)i;
-	return -1;
+	for (i = 0; i < n; i++)
+		if (READ_ONCE(gs_buses[i].bus) == bus)
+			return &gs_buses[i];
+	return NULL;
 }
 
-/* The table entry of a listed PF, or NULL for every other device. */
-static const struct gs_device *gs_entry(const struct pci_dev *dev)
+static struct gs_pf *gs_find_pf(const struct pci_bus *bus, unsigned int devfn)
 {
-	const struct gs_device *e;
+	unsigned int i, n = READ_ONCE(gs_npfs);
 
-	if (dev->vendor != PCI_VENDOR_ID_NVIDIA || dev->is_virtfn ||
-	    PCI_FUNC(dev->devfn) != 0)
-		return NULL;
-	e = gs_device_lookup(dev->device);
-	if (!e || !gs_generation_hidden_caps(e->generation) || gs_sel_index(dev) < 0)
-		return NULL;
-	return e;
-}
-
-/* Does @pos hold an extended capability header @id, version 1? Reads only. */
-static bool gs_ext_hdr_at(struct pci_dev *dev, u16 pos, u16 id)
-{
-	u32 hdr;
-
-	if (pos < PCI_CFG_SPACE_SIZE || pos + 4 > dev->cfg_size)
-		return false;
-	if (pci_read_config_dword(dev, pos, &hdr))
-		return false;
-	return gs_ext_cap_hdr_is(hdr, id, 1);
+	for (i = 0; i < n; i++)
+		if (READ_ONCE(gs_pfs[i].bus) == bus &&
+		    gs_pfs[i].bdf.devfn == devfn)
+			return &gs_pfs[i];
+	return NULL;
 }
 
 /*
- * The validated SR-IOV offset of @dev under @e, or 0: the chain has no
- * SR-IOV and the table offset holds a v1 header.
+ * Guard First VF Offset / VF Stride on a legacy (non-ARI) hidden-SR-IOV PF
+ * during pre-enable setup (VFE == 0). Uses only orig_ops->read() so it is
+ * safe under both lockless x86 config reads and pci_lock spinlock contexts.
+ * Never zeroes reads while VFE is set (sriov_enable post-VFE / restore).
  */
-static u16 gs_sriov_pos(struct pci_dev *dev, const struct gs_device *e)
+static void gs_guard_hidden_geom_raw(struct pci_bus *bus, struct pci_ops *orig,
+				     unsigned int devfn, const struct gs_pf *p,
+				     u32 *geom_dword)
 {
-	if (pci_find_next_ext_capability(dev, 0, PCI_EXT_CAP_ID_SRIOV))
-		return 0;
-	return gs_ext_hdr_at(dev, e->sriov_pos, PCI_EXT_CAP_ID_SRIOV) ?
-	       e->sriov_pos : 0;
+	u32 req = READ_ONCE(p->req_numvfs);
+	u32 ctrl = 0, numvfs = 0;
+	unsigned int requested;
+	u16 offset, stride;
+
+	if (!(req & GS_REQ_VALID))
+		return;
+	requested = req & 0xffffU;
+	if (!requested)
+		return;
+
+	if (orig->read(bus, devfn, p->sriov_pos + PCI_SRIOV_CTRL, 2, &ctrl))
+		return;
+	if (ctrl & PCI_SRIOV_CTRL_VFE)
+		return;
+
+	if (!(req & GS_REQ_WRITE_OK) ||
+	    orig->read(bus, devfn, p->sriov_pos + PCI_SRIOV_NUM_VF, 2, &numvfs)) {
+		*geom_dword = 0;
+		return;
+	}
+
+	offset = *geom_dword & 0xffffU;
+	stride = (*geom_dword >> 16) & 0xffffU;
+	if (gs_vf_setup_check(requested, numvfs & 0xffffU, offset, stride,
+			      p->occupied_slot) != GS_GEOM_OK)
+		*geom_dword = 0;
 }
 
-/*
- * Should @dev's hidden ARI capability be presented? Besides the header, its
- * Next Function Number must be non-zero: with ARI Forwarding on,
- * pci_scan_slot() follows it and would stop after function 0, dropping the
- * card's audio function. The public config-space dumps show 1 (0xC18 =
- * 00000100); the value is checked on every card. Read as a dword so the
- * patched word accessor is not involved.
- *
- * Never with PCI_SCAN_ALL_PCIE_DEVS (pci=pcie_scan_all or a platform quirk):
- * the rescan then probes slots 1-31 below the port, and with ARI Forwarding
- * on those devfns (8, 16, ...) reach the card, whose 3-bit function decode
- * answers them as aliases of the PF and its audio function. The kernel would
- * add phantom devices and size their BARs through the real PF.
- */
-static bool gs_hidden_ari(struct pci_dev *dev, const struct gs_device *e)
+static int gs_ops_read(struct pci_bus *bus, unsigned int devfn,
+		       int where, int size, u32 *val)
 {
-	u32 cap;
+	struct gs_bus_hook *bh;
+	struct gs_pf *p;
+	int ret, reg = where & ~3;
+	u32 d = 0, hdr = 0;
+	u32 shift = (unsigned int)(where & 3) * 8U;
+	u32 mask = (size == 1) ? 0xffU : (size == 2) ? 0xffffU : 0xffffffffU;
+	bool hit_std_cnt, hit_relink, hit_sriov_hdr, hit_ari_hdr;
+	bool hit_hidden_cnt, hit_hidden_geom;
 
-	if (!ari || dev->devfn != 0 ||
-	    pci_has_flag(PCI_SCAN_ALL_PCIE_DEVS) ||
-	    pci_find_next_ext_capability(dev, 0, PCI_EXT_CAP_ID_ARI) ||
-	    !gs_ext_hdr_at(dev, e->ari_pos, PCI_EXT_CAP_ID_ARI) ||
-	    e->ari_pos + PCI_ARI_CAP + 4 > dev->cfg_size ||
-	    pci_read_config_dword(dev, e->ari_pos + PCI_ARI_CAP, &cap))
-		return false;
-	return PCI_ARI_CAP_NFN(cap & 0xffff) != 0;
+	atomic_inc(&gs_in_flight);
+	smp_mb__after_atomic();
+
+	bh = gs_find_bus_hook(bus);
+	if (!bh || !bh->orig_ops) {
+		ret = PCIBIOS_DEVICE_NOT_FOUND;
+		goto out;
+	}
+
+	p = gs_find_pf(bus, devfn);
+	if (!p || (size != 1 && size != 2 && size != 4) ||
+	    (where & 3) + size > 4) {
+		ret = bh->orig_ops->read(bus, devfn, where, size, val);
+		goto out;
+	}
+
+	hit_std_cnt = p->is_std && p->sriov_pos &&
+		      reg == (int)p->sriov_pos + PCI_SRIOV_INITIAL_VF;
+	hit_relink = !p->is_std && p->relink_pos && reg == (int)p->relink_pos;
+	hit_sriov_hdr = !p->is_std && p->sriov_next_override_valid &&
+			reg == (int)p->sriov_pos;
+	hit_ari_hdr = !p->is_std && p->ari_next_override_valid &&
+		      reg == (int)p->ari_pos;
+	hit_hidden_cnt = !p->is_std && p->sriov_hidden &&
+			 reg == (int)p->sriov_pos + PCI_SRIOV_INITIAL_VF;
+	hit_hidden_geom = !p->is_std && p->sriov_hidden &&
+			  reg == (int)p->sriov_pos + PCI_SRIOV_VF_OFFSET;
+
+	if (!(hit_std_cnt || hit_relink || hit_sriov_hdr || hit_ari_hdr ||
+	      hit_hidden_cnt || hit_hidden_geom)) {
+		ret = bh->orig_ops->read(bus, devfn, where, size, val);
+		goto out;
+	}
+
+	ret = bh->orig_ops->read(bus, devfn, reg, 4, &d);
+	if (ret || d == ~0U) {
+		if (!ret)
+			*val = (d >> shift) & mask;
+		goto out;
+	}
+
+	if (hit_std_cnt) {
+		if (!bh->orig_ops->read(bus, devfn, p->sriov_pos, 4, &hdr) &&
+		    gs_ext_cap_hdr_is(hdr, PCI_EXT_CAP_ID_SRIOV, 1)) {
+			u16 init_vf = (u16)gs_vf_raise(d & 0xffffU, p->want_vfs);
+			u16 total_vf = (u16)gs_vf_raise((d >> 16) & 0xffffU,
+							p->want_vfs);
+
+			d = ((u32)total_vf << 16) | (u32)init_vf;
+		}
+	} else if (hit_relink) {
+		if (d && PCI_EXT_CAP_NEXT(d) == p->relink_orig_next)
+			d = (d & 0x000fffffU) | ((u32)p->relink_target << 20);
+	} else if (hit_sriov_hdr) {
+		if (gs_ext_cap_hdr_is(d, PCI_EXT_CAP_ID_SRIOV, 1))
+			d = (d & 0x000fffffU) |
+			    ((u32)p->sriov_next_override << 20);
+	} else if (hit_ari_hdr) {
+		if (gs_ext_cap_hdr_is(d, PCI_EXT_CAP_ID_ARI, 1))
+			d = (d & 0x000fffffU) |
+			    ((u32)p->ari_next_override << 20);
+	} else if (hit_hidden_cnt) {
+		if (!bh->orig_ops->read(bus, devfn, p->sriov_pos, 4, &hdr) &&
+		    gs_ext_cap_hdr_is(hdr, PCI_EXT_CAP_ID_SRIOV, 1)) {
+			u16 init_vf = (u16)gs_vf_limit(p->entry, d & 0xffffU,
+						       p->want_vfs);
+			u16 total_vf = (u16)gs_vf_limit(p->entry,
+							(d >> 16) & 0xffffU,
+							p->want_vfs);
+
+			d = ((u32)total_vf << 16) | (u32)init_vf;
+		}
+	} else if (hit_hidden_geom) {
+		if (!bh->orig_ops->read(bus, devfn, p->sriov_pos, 4, &hdr) &&
+		    gs_ext_cap_hdr_is(hdr, PCI_EXT_CAP_ID_SRIOV, 1))
+			gs_guard_hidden_geom_raw(bus, bh->orig_ops, devfn, p, &d);
+	}
+
+	*val = (d >> shift) & mask;
+	ret = PCIBIOS_SUCCESSFUL;
+
+out:
+	smp_mb__before_atomic();
+	atomic_dec(&gs_in_flight);
+	return ret;
 }
 
-/*
- * Enable ARI Forwarding on the port above @dev, as the PCI core does for a
- * function 0 whose ARI capability it can see.
- *
- * pci_configure_ari() runs just before pci_iov_init() during enumeration. On
- * a kernel where its ARI lookup is inlined, it never reaches the replaced
- * pci_find_ext_capability(), misses the hidden header and leaves the port
- * with ari_enabled = 0. The SR-IOV lookup in pci_iov_init() is the first
- * replaced call after it, and sriov_init() reads pci_ari_enabled() right
- * after that lookup, so that is where the port is set. On a kernel whose
- * pci_configure_ari() does call the replaced lookup, it enables the port
- * itself and this finds ari_enabled already set. A later lookup changes
- * nothing either.
- */
-static void gs_enable_ari_forwarding(struct pci_dev *dev)
+static int gs_ops_write(struct pci_bus *bus, unsigned int devfn,
+			int where, int size, u32 val)
 {
-	struct pci_dev *port = dev->bus->self;
-	u32 devcap2 = 0;
+	struct gs_bus_hook *bh;
+	struct gs_pf *p;
+	bool track_numvf = false;
+	u16 numvf_val = 0;
 	int ret;
 
-	if (!port || port->ari_enabled || !pci_is_pcie(dev))
-		return;
-	pcie_capability_read_dword(port, PCI_EXP_DEVCAP2, &devcap2);
-	if (!(devcap2 & PCI_EXP_DEVCAP2_ARI)) {
-		pci_info_ratelimited(dev, KBUILD_MODNAME ": port %s does not support ARI Forwarding; ARI stays off\n",
-				     pci_name(port));
-		return;
-	}
-	ret = pcie_capability_set_word(port, PCI_EXP_DEVCTL2,
-				       PCI_EXP_DEVCTL2_ARI);
-	if (ret) {
-		pci_warn(dev, KBUILD_MODNAME ": cannot enable ARI Forwarding on %s (%d); ARI stays off\n",
-			 pci_name(port), ret);
-		return;
-	}
-	port->ari_enabled = 1;
-	pci_info(dev, KBUILD_MODNAME ": ARI capability is not linked; enabled ARI Forwarding on %s\n",
-		 pci_name(port));
-}
+	atomic_inc(&gs_in_flight);
+	smp_mb__after_atomic();
 
-/* ------------------------------------------------- replaced functions */
-
-/* pci_find_ext_capability(), plus the hidden SR-IOV and ARI fallbacks */
-static u16 gs_pci_find_ext_capability(struct pci_dev *dev, int cap)
-{
-	const struct gs_device *e;
-	u16 pos = pci_find_next_ext_capability(dev, 0, cap);
-
-	if (pos || (cap != PCI_EXT_CAP_ID_SRIOV && cap != PCI_EXT_CAP_ID_ARI))
-		return pos;
-	e = gs_entry(dev);
-	if (!e)
-		return 0;
-
-	if (cap == PCI_EXT_CAP_ID_ARI)
-		return gs_hidden_ari(dev, e) ? e->ari_pos : 0;
-
-	if (!gs_ext_hdr_at(dev, e->sriov_pos, PCI_EXT_CAP_ID_SRIOV))
-		return 0;
-	if (gs_hidden_ari(dev, e))
-		gs_enable_ari_forwarding(dev);
-	pci_info_ratelimited(dev, KBUILD_MODNAME ": SR-IOV capability at %#x is not linked; using it with at most %u VFs\n",
-			     e->sriov_pos, gs_sel_vfs[gs_sel_index(dev)]);
-	return e->sriov_pos;
-}
-
-/* Is @where a watched SR-IOV register offset of a table SR-IOV position? */
-static bool gs_watched_offset(int where)
-{
-	unsigned int i;
-
-	for (i = 0; i < gs_nwatch_where; i++)
-		if (where == gs_watch_where[i])
-			return true;
-	return false;
-}
-
-/*
- * The First VF Offset or VF Stride read (@where, hardware value in *@val) of
- * a listed PF whose SR-IOV header at @e->sriov_pos validated. NumVFs, offset
- * and stride are read again from the hardware with the unpatched bus
- * accessor.
- *
- * Before device_add() registers the PF (device_is_registered() is false)
- * these reads come from sriov_init(): pci_iov_init() is called only from
- * pci_init_capabilities() in pci_device_add(), and nothing else in that
- * window calls pci_iov_set_numvfs(). The NumVFs value checked is the one the
- * kernel wrote just before (gs_req), not the register: a card may clamp or
- * ignore the write, and the kernel would still create that many VFs later.
- * gs_vf_setup_check() refuses a read-back that differs and a bad layout;
- * a missing record or a failed non-zero write is refused as well. A refusal
- * reads as 0, and compute_max_vf_buses() then refuses SR-IOV for the PF with
- * -EIO. A requested 0 (its final reset) places no VF and keeps the hardware
- * value, whatever the write returned.
- *
- * On a registered PF the reads come from sriov_enable() or
- * sriov_restore_state(), which use offset and stride without checking them:
- * a 0 would put VF0 on the PF's own routing ID. There the hardware value is
- * kept and a bad layout at the register's NumVFs is only logged.
- *
- * Logs only on the offset read: the stride read follows for the same NumVFs.
- */
-static void gs_guard_vf_geometry(struct pci_dev *dev, const struct gs_device *e,
-				 int where, u16 *val)
-{
-	u16 numvfs = 0, offset = 0, stride = 0;
-	int pos = e->sriov_pos, i = gs_sel_index(dev);
-	bool log = where == pos + PCI_SRIOV_VF_OFFSET, readable;
-	unsigned int requested = 0;
-	enum gs_vf_geometry g;
-	const char *why;
-	u32 req;
-
-	if (i < 0)
-		return;
-	readable = !pci_bus_read_config_word(dev->bus, dev->devfn,
-					     pos + PCI_SRIOV_NUM_VF, &numvfs) &&
-		   !pci_bus_read_config_word(dev->bus, dev->devfn,
-					     pos + PCI_SRIOV_VF_OFFSET, &offset) &&
-		   !pci_bus_read_config_word(dev->bus, dev->devfn,
-					     pos + PCI_SRIOV_VF_STRIDE, &stride);
-
-	if (device_is_registered(&dev->dev)) {
-		if (readable) {
-			g = gs_vf_geometry_check(numvfs, offset, stride,
-						 gs_occupied[i]);
-			if (g == GS_GEOM_OK)
-				return;
-			why = gs_vf_geometry_text(g);
-		} else {
-			why = "NumVFs, offset or stride could not be read";
-		}
-		if (log)
-			dev_err_ratelimited(&dev->dev, KBUILD_MODNAME ": unexpected VF layout after SR-IOV setup at NumVFs %u (first VF offset %u, stride %u, functions in use %#04x): %s; the kernel uses it anyway: disable the VFs, then remove and rescan the PF\n",
-					    numvfs, offset, stride,
-					    gs_occupied[i], why);
-		return;
+	bh = gs_find_bus_hook(bus);
+	if (!bh || !bh->orig_ops) {
+		ret = PCIBIOS_DEVICE_NOT_FOUND;
+		goto out;
 	}
 
-	req = READ_ONCE(gs_req[i]);
-	if (!(req & GS_REQ_VALID)) {
-		why = "no NumVFs write by the kernel was seen before this read";
-	} else {
-		requested = req & 0xffff;
-		if (!requested)
-			return;
-		if (!(req & GS_REQ_WRITE_OK)) {
-			why = "the kernel's NumVFs write failed";
-		} else if (!readable) {
-			why = "NumVFs, offset or stride could not be read";
-		} else {
-			g = gs_vf_setup_check(requested, numvfs, offset, stride,
-					      gs_occupied[i]);
-			if (g == GS_GEOM_OK)
-				return;
-			why = gs_vf_geometry_text(g);
-		}
+	p = gs_find_pf(bus, devfn);
+	if (p && !p->is_std && p->sriov_hidden &&
+	    where == (int)p->sriov_pos + PCI_SRIOV_NUM_VF &&
+	    (size == 2 || size == 4)) {
+		track_numvf = true;
+		numvf_val = (u16)(val & 0xffffU);
+		WRITE_ONCE(p->req_numvfs, (u32)numvf_val | GS_REQ_VALID);
 	}
-	*val = 0;
-	if (log)
-		pci_err(dev, KBUILD_MODNAME ": VF layout for %u requested VFs (NumVFs reads %u, first VF offset %u, stride %u, functions in use %#04x): %s; SR-IOV is not set up on this PF\n",
-			requested, numvfs, offset, stride, gs_occupied[i], why);
-}
 
-/* The index of @dev in gs_bw_sel, or -1 if it is not a listed Blackwell PF. */
-static int gs_bw_index(const struct pci_dev *dev)
-{
-	unsigned int i;
+	ret = bh->orig_ops->write(bus, devfn, where, size, val);
 
-	if (dev->vendor != PCI_VENDOR_ID_NVIDIA || dev->is_virtfn)
-		return -1;
-	for (i = 0; i < gs_nbw; i++)
-		if (gs_bw_sel[i].domain == (unsigned int)pci_domain_nr(dev->bus) &&
-		    gs_bw_sel[i].bus == dev->bus->number &&
-		    gs_bw_sel[i].devfn == dev->devfn)
-			return (int)i;
-	return -1;
-}
+	if (track_numvf && !ret)
+		WRITE_ONCE(p->req_numvfs,
+			   (u32)numvf_val | GS_REQ_VALID | GS_REQ_WRITE_OK);
 
-/*
- * The TotalVFs or InitialVFs word (@where, hardware value in *@val) of a listed Blackwell PF: raised to blackwell_vfs
- * (gs_vf_raise()). True when @where is one of those two words of such a PF's SR-IOV capability, false for every other read.
- * The capability must still be where the load found it; otherwise the read is left as it is.
- */
-static bool gs_bw_raise(const struct pci_dev *dev, int where, u16 *val)
-{
-	int i;
-
-	/* The capability is an extended one: a cheap test before the list. */
-	if (where < PCI_CFG_SPACE_SIZE)
-		return false;
-	i = gs_bw_index(dev);
-	if (i < 0 || (where != gs_bw_pos[i] + PCI_SRIOV_TOTAL_VF &&
-		      where != gs_bw_pos[i] + PCI_SRIOV_INITIAL_VF))
-		return false;
-	if (pci_find_next_ext_capability((struct pci_dev *)dev, 0,
-					 PCI_EXT_CAP_ID_SRIOV) != gs_bw_pos[i])
-		return false;
-	*val = gs_vf_raise(*val, gs_bw_vfs[i]);
-	return true;
-}
-
-/*
- * pci_read_config_word(), plus the TotalVFs/InitialVFs override and the VF
- * layout guard
- */
-static int gs_pci_read_config_word(const struct pci_dev *dev, int where,
-				   u16 *val)
-{
-	const struct gs_device *e;
-	struct pci_dev *pdev;
-	int ret, pos;
-
-	if (pci_dev_is_disconnected(dev)) {
-		PCI_SET_ERROR_RESPONSE(val);
-		return PCIBIOS_DEVICE_NOT_FOUND;
-	}
-	ret = pci_bus_read_config_word(dev->bus, dev->devfn, where, val);
-	/* Cheap tests first: this runs for every in-kernel config word read. */
-	if (ret)
-		return ret;
-	if (gs_nbw && gs_bw_raise(dev, where, val))
-		return ret;
-	if (!gs_watched_offset(where))
-		return ret;
-
-	e = gs_entry(dev);
-	if (!e)
-		return ret;
-	pos = e->sriov_pos;
-	if (where != pos + PCI_SRIOV_TOTAL_VF &&
-	    where != pos + PCI_SRIOV_INITIAL_VF &&
-	    where != pos + PCI_SRIOV_VF_OFFSET &&
-	    where != pos + PCI_SRIOV_VF_STRIDE)
-		return ret;
-	pdev = (struct pci_dev *)dev; /* the code below only reads */
-	if (gs_sriov_pos(pdev, e) != pos)
-		return ret;
-	if (where == pos + PCI_SRIOV_VF_OFFSET ||
-	    where == pos + PCI_SRIOV_VF_STRIDE)
-		gs_guard_vf_geometry(pdev, e, where, val);
-	else
-		*val = gs_vf_limit(e, *val, gs_sel_vfs[gs_sel_index(pdev)]);
+out:
+	smp_mb__before_atomic();
+	atomic_dec(&gs_in_flight);
 	return ret;
 }
 
-/* Is @where a NumVFs offset of a table SR-IOV position? */
-static bool gs_numvf_offset(int where)
+static void gs_ops_remove_bus(struct pci_bus *bus)
 {
-	unsigned int i;
+	struct gs_bus_hook *bh = gs_find_bus_hook(bus);
+	struct pci_ops *orig = bh ? bh->orig_ops : NULL;
+	unsigned int i, n = READ_ONCE(gs_npfs);
 
-	for (i = 0; i < gs_nnumvf_where; i++)
-		if (where == gs_numvf_where[i])
-			return true;
-	return false;
-}
-
-/*
- * pci_write_config_word(), unchanged, plus a record of the NumVFs value the
- * kernel writes to a listed PF that is not yet registered (gs_req, read by
- * gs_guard_vf_geometry()). The disconnect check, the hardware write, the
- * value and the return code are those of the kernel's own function; nothing
- * else is read or written, and nothing is logged (this runs for every
- * in-kernel config word write). On a registered PF the record is cleared.
- */
-static int gs_pci_write_config_word(const struct pci_dev *dev, int where,
-				    u16 val)
-{
-	const struct gs_device *e;
-	bool unregistered = false;
-	int ret, i = -1;
-
-	if (pci_dev_is_disconnected(dev))
-		return PCIBIOS_DEVICE_NOT_FOUND;
-	/* Cheap test first. */
-	if (gs_numvf_offset(where)) {
-		e = gs_entry(dev);
-		if (e && where == e->sriov_pos + PCI_SRIOV_NUM_VF)
-			i = gs_sel_index(dev);
-	}
-	if (i >= 0) {
-		unregistered =
-			!device_is_registered(&((struct pci_dev *)dev)->dev);
-		WRITE_ONCE(gs_req[i], unregistered ?
-				      (u32)val | GS_REQ_VALID : 0);
-	}
-	ret = pci_bus_write_config_word(dev->bus, dev->devfn, where, val);
-	if (i >= 0 && unregistered && !ret)
-		WRITE_ONCE(gs_req[i], (u32)val | GS_REQ_VALID | GS_REQ_WRITE_OK);
-	return ret;
+	if (bh)
+		WRITE_ONCE(bh->bus, NULL);
+	for (i = 0; i < n; i++)
+		if (READ_ONCE(gs_pfs[i].bus) == bus)
+			WRITE_ONCE(gs_pfs[i].bus, NULL);
+	if (orig && orig->remove_bus)
+		orig->remove_bus(bus);
 }
 
 /* ----------------------------------------------------------- MSI-X unhide */
@@ -671,9 +453,8 @@ static int gs_set_msix_hidden(struct pci_dev *pf, const struct gs_device *e,
 }
 
 /*
- * Relink a hidden MSI-X capability by clearing its hide bit; the MSI-X
- * capability itself is not written. Sets *@unhid
- * when it cleared the hide bit. 0 also covers "nothing to do".
+ * Relink a hidden MSI-X capability by clearing 0x41C[29]; the MSI-X
+ * capability itself is not written. Sets *@unhid when it cleared the bit.
  * The caller holds @pf's device lock.
  */
 static int gs_unhide_msix_locked(struct pci_dev *pf, const struct gs_device *e,
@@ -714,7 +495,6 @@ static int gs_unhide_msix_locked(struct pci_dev *pf, const struct gs_device *e,
 		return -EINVAL;
 	}
 
-	/* The capability itself must be there, merely unlinked. */
 	ret = pci_read_config_byte(pf, e->msix_pos + PCI_CAP_LIST_ID, &id);
 	if (!ret)
 		ret = pci_read_config_word(pf, e->msix_pos + PCI_MSIX_FLAGS,
@@ -767,12 +547,6 @@ static int gs_unhide_msix_locked(struct pci_dev *pf, const struct gs_device *e,
 	return 0;
 }
 
-/*
- * gs_unhide_msix_locked() under @pf's device lock, which the driver core
- * holds while a driver binds or unbinds and sriov_numvfs_store() holds while
- * VFs are enabled or disabled: from the checks to the read-back, no driver
- * binds to @pf and no VF is enabled.
- */
 static int gs_unhide_msix(struct pci_dev *pf, const struct gs_device *e,
 			  bool *unhid)
 {
@@ -786,19 +560,128 @@ static int gs_unhide_msix(struct pci_dev *pf, const struct gs_device *e,
 
 /* ------------------------------------------------------- load-time checks */
 
-/*
- * The functions of the bus that hold a device, as a mask (bit n = function n,
- * n below @fns), the PF itself included. Without ARI @fns is GS_SLOT_FNS and
- * only the PF's slot counts; with ARI the function number is slot * 8 +
- * function of the bus. @pf's own VFs are left out: they are the VFs the layout
- * check places. Every reference pci_get_slot() returns is put.
- */
-static unsigned int gs_slot_occupied(struct pci_dev *pf, unsigned int fns)
+static bool gs_ext_hdr_at(struct pci_dev *dev, u16 pos, u16 id, u32 *hdr_out)
 {
-	unsigned int fn, base = fns == GS_SLOT_FNS ? PCI_DEVFN(PCI_SLOT(pf->devfn), 0) : 0;
-	unsigned int self = pf->devfn - base, mask = 1u << self;
+	u32 hdr = 0;
+
+	if (pos < PCI_CFG_SPACE_SIZE || pos + 4 > dev->cfg_size)
+		return false;
+	if (pci_read_config_dword(dev, pos, &hdr))
+		return false;
+	if (!gs_ext_cap_hdr_is(hdr, id, 1))
+		return false;
+	if (hdr_out)
+		*hdr_out = hdr;
+	return true;
+}
+
+/*
+ * Check whether @dev's hidden ARI capability is usable on the legacy bdfs path:
+ * version 1 header, non-zero Next Function Number (preserves HDA audio at fn 1),
+ * and PCI_SCAN_ALL_PCIE_DEVS is not set (which would probe slots 1-31 on a
+ * 3-bit-decoding card and create phantom aliases).
+ */
+static bool gs_hidden_ari(struct pci_dev *dev, const struct gs_device *e,
+			  u32 *ari_hdr_out)
+{
+	u32 hdr = 0, cap = 0;
+
+	if (!ari || dev->devfn != 0 ||
+	    pci_has_flag(PCI_SCAN_ALL_PCIE_DEVS) ||
+	    pci_find_next_ext_capability(dev, 0, PCI_EXT_CAP_ID_ARI) ||
+	    !gs_ext_hdr_at(dev, e->ari_pos, PCI_EXT_CAP_ID_ARI, &hdr) ||
+	    e->ari_pos + PCI_ARI_CAP + 4 > dev->cfg_size ||
+	    pci_read_config_dword(dev, e->ari_pos + PCI_ARI_CAP, &cap))
+		return false;
+	if (PCI_ARI_CAP_NFN(cap & 0xffffU) == 0)
+		return false;
+	if (ari_hdr_out)
+		*ari_hdr_out = hdr;
+	return true;
+}
+
+/*
+ * Determine whether @pf uses (or will use on the upcoming rescan) 8-bit ARI
+ * function numbering (0..255) rather than 3-bit slot numbering (0..7).
+ *
+ * When ARI Forwarding is already enabled on @pf->bus, return true.
+ * When Linux has not yet enumerated SR-IOV on @pf (e.g. Ada/Ampere right after
+ * unlocking hardware ARI/SR-IOV before the single empty-bus rescan), check
+ * whether ARI is already linked in @pf's standard chain and supported by the
+ * upstream port so a single rescan suffices without falsely capping at 4 VFs.
+ */
+static bool gs_ari_enabled(struct pci_dev *pf)
+{
+	struct pci_dev *port;
+	u32 devcap2 = 0;
+
+	if (pf->devfn != 0)
+		return false;
+	if (pci_ari_enabled(pf->bus))
+		return true;
+	if (pci_sriov_get_totalvfs(pf) > 0)
+		return false;
+	if (!ari || pci_has_flag(PCI_SCAN_ALL_PCIE_DEVS))
+		return false;
+	if (!pci_find_next_ext_capability(pf, 0, PCI_EXT_CAP_ID_ARI))
+		return false;
+	port = pf->bus->self;
+	if (!port || !pci_is_pcie(pf))
+		return false;
+	if (pcie_capability_read_dword(port, PCI_EXP_DEVCAP2, &devcap2))
+		return false;
+	return !!(devcap2 & PCI_EXP_DEVCAP2_ARI);
+}
+
+/*
+ * Walk @pf's hardware extended capability chain to locate:
+ *   - *@match_pos: the capability whose next pointer equals @want_next (if non-zero),
+ *   - *@last_pos:  the tail capability whose next pointer is 0.
+ */
+static int gs_find_ext_splice_point(struct pci_dev *pf, u16 want_next,
+				    u16 *match_pos, u16 *last_pos)
+{
+	int pos = PCI_CFG_SPACE_SIZE;
+	int ttl = (PCI_CFG_SPACE_EXP_SIZE - PCI_CFG_SPACE_SIZE) / 8;
+	u32 hdr = 0;
+
+	*match_pos = 0;
+	*last_pos = 0;
+	if (pf->cfg_size <= PCI_CFG_SPACE_SIZE)
+		return -EINVAL;
+
+	while (pos >= PCI_CFG_SPACE_SIZE && pos + 4 <= pf->cfg_size && ttl-- > 0) {
+		u16 next;
+
+		if (pci_read_config_dword(pf, pos, &hdr))
+			return -EIO;
+		if (!hdr || hdr == ~0U)
+			break;
+		next = PCI_EXT_CAP_NEXT(hdr);
+		if (want_next && next == want_next && !*match_pos)
+			*match_pos = (u16)pos;
+		if (!next) {
+			*last_pos = (u16)pos;
+			break;
+		}
+		pos = next;
+	}
+	return (*match_pos || *last_pos) ? 0 : -EINVAL;
+}
+
+/*
+ * Record occupied functions of @pf's bus (below @fns), excluding @pf's own VFs.
+ */
+static void gs_slot_occupied(struct pci_dev *pf, unsigned int fns,
+			     struct gs_fn_mask *mask)
+{
+	unsigned int fn;
+	unsigned int base = fns == GS_SLOT_FNS ? PCI_DEVFN(PCI_SLOT(pf->devfn), 0) : 0;
+	unsigned int self = pf->devfn - base;
 	struct pci_dev *d;
 
+	memset(mask, 0, sizeof(*mask));
+	gs_fn_mask_set(mask, self);
 	for (fn = 0; fn < fns; fn++) {
 		if (fn == self)
 			continue;
@@ -806,47 +689,114 @@ static unsigned int gs_slot_occupied(struct pci_dev *pf, unsigned int fns)
 		if (!d)
 			continue;
 		if (!d->is_virtfn || pci_physfn(d) != pf)
-			mask |= 1u << fn;
+			gs_fn_mask_set(mask, fn);
 		pci_dev_put(d);
 	}
-	return mask;
 }
 
 /*
- * Fill gs_sel_vfs and gs_bw_vfs from pf_vfs (gs_parse_pf_vfs() of the shared header): the count of each listed PF is its
- * entry, else vfs for a PF of bdfs and blackwell_vfs for a PF of blackwell_bdfs.
+ * Plan the extended-capability chain splice for a legacy hidden-cap PF.
  */
-static int gs_init_pf_vfs(unsigned int n, unsigned int nbw)
+static int gs_plan_legacy_relink(struct pci_dev *pf, const struct gs_device *e,
+				 struct gs_pf *p, bool linked_sriov,
+				 bool use_hidden_ari, u32 sriov_hdr,
+				 u32 ari_hdr)
 {
-	switch (gs_parse_pf_vfs(pf_vfs, gs_sel, n, gs_bw_sel, nbw, gs_sel_vfs, gs_bw_vfs, vfs, blackwell_vfs)) {
-	case GS_PF_VFS_OK:
+	u16 match_pos = 0, last_pos = 0;
+	u16 sriov_next, tail_next, ari_next;
+	int ret;
+
+	if (!linked_sriov) {
+		sriov_next = PCI_EXT_CAP_NEXT(sriov_hdr);
+		tail_next = sriov_next;
+		if (sriov_next == e->ari_pos &&
+		    e->ari_pos >= PCI_CFG_SPACE_SIZE &&
+		    e->ari_pos + 4 <= pf->cfg_size) {
+			u32 raw_ari_hdr = ari_hdr;
+
+			if (!raw_ari_hdr &&
+			    !pci_read_config_dword(pf, e->ari_pos, &raw_ari_hdr) &&
+			    raw_ari_hdr && raw_ari_hdr != ~0U)
+				tail_next = PCI_EXT_CAP_NEXT(raw_ari_hdr);
+			else if (raw_ari_hdr && raw_ari_hdr != ~0U)
+				tail_next = PCI_EXT_CAP_NEXT(raw_ari_hdr);
+		}
+
+		ret = gs_find_ext_splice_point(pf, tail_next, &match_pos, &last_pos);
+		if (ret) {
+			pci_err(pf, KBUILD_MODNAME ": cannot locate extended capability splice point\n");
+			return ret;
+		}
+
+		if (match_pos) {
+			p->relink_pos = match_pos;
+			p->relink_orig_next = tail_next;
+			p->relink_target = e->sriov_pos;
+			if (use_hidden_ari) {
+				if (sriov_next != e->ari_pos) {
+					p->sriov_next_override_valid = true;
+					p->sriov_next_override = e->ari_pos;
+					p->ari_next_override_valid = true;
+					p->ari_next_override = tail_next;
+				}
+			} else if (sriov_next != tail_next) {
+				p->sriov_next_override_valid = true;
+				p->sriov_next_override = tail_next;
+			}
+		} else {
+			p->relink_pos = last_pos;
+			p->relink_orig_next = 0;
+			p->relink_target = e->sriov_pos;
+			if (use_hidden_ari) {
+				p->sriov_next_override_valid = true;
+				p->sriov_next_override = e->ari_pos;
+				p->ari_next_override_valid = true;
+				p->ari_next_override = 0;
+			} else {
+				p->sriov_next_override_valid = true;
+				p->sriov_next_override = 0;
+			}
+		}
 		return 0;
-	case GS_PF_VFS_NOT_LISTED:
-		pr_err("pf_vfs names a PF that is in neither bdfs nor blackwell_bdfs, got \"%s\"\n", pf_vfs);
-		return -EINVAL;
-	case GS_PF_VFS_TWICE:
-		pr_err("pf_vfs names a PF twice, got \"%s\"\n", pf_vfs);
-		return -EINVAL;
-	default:
-		pr_err("pf_vfs must be comma-separated address=N entries (address dddd:bb:ss.0 of a listed PF, N 1-%u for bdfs, 1-%u for blackwell_bdfs), got \"%s\"\n",
-		       GS_VFS_CEILING_HIDDEN, GS_VFS_MAX, pf_vfs);
-		return -EINVAL;
 	}
+
+	/* Forced reveal: SR-IOV already in standard chain; splice hidden ARI only if usable. */
+	if (use_hidden_ari) {
+		ari_next = PCI_EXT_CAP_NEXT(ari_hdr);
+		ret = gs_find_ext_splice_point(pf, ari_next, &match_pos, &last_pos);
+		if (ret) {
+			pci_err(pf, KBUILD_MODNAME ": cannot locate extended capability splice point for ARI\n");
+			return ret;
+		}
+		if (match_pos) {
+			p->relink_pos = match_pos;
+			p->relink_orig_next = ari_next;
+			p->relink_target = e->ari_pos;
+		} else {
+			p->relink_pos = last_pos;
+			p->relink_orig_next = 0;
+			p->relink_target = e->ari_pos;
+			p->ari_next_override_valid = true;
+			p->ari_next_override = 0;
+		}
+	}
+	return 0;
 }
 
 /*
- * Validate one listed PF before anything is patched or written: identity,
- * table entry, the SR-IOV header the patch will rely on and where its VFs
- * would land. *@occupied gets the functions of its slot in use.
+ * Validate one legacy hidden-capability PF (from bdfs=).
  */
-static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned int want,
-		       const struct gs_device **entry, unsigned int *occupied)
+static int gs_check_legacy_pf(struct pci_dev *pf, const struct gs_bdf *b,
+			      unsigned int want, struct gs_pf *p)
 {
 	const struct gs_device *e;
+	struct gs_fn_mask slot;
 	u16 linked, total = 0, numvfs = 0, offset = 0, stride = 0;
+	u32 sriov_hdr = 0, ari_hdr = 0;
 	enum gs_vf_geometry g;
 	unsigned int limit;
-	u32 hdr = 0;
+	bool use_hidden_ari;
+	int ret;
 
 	if (!pf) {
 		pr_err("%04x:%02x:%02x.%x: no such PCI device\n", b->domain,
@@ -858,14 +808,18 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned int 
 			pf->vendor, pf->device, pf->is_virtfn ? " (VF)" : "");
 		return -EINVAL;
 	}
-	e = gs_device_lookup(pf->device);
-	if (!e) {
-		pci_err(pf, KBUILD_MODNAME ": 10de:%04x is not in the device table\n",
-			pf->device);
-		return -EINVAL;
+	if (pci_num_vf(pf)) {
+		pci_err(pf, KBUILD_MODNAME ": %d VFs are enabled; refusing\n",
+			pci_num_vf(pf));
+		return -EBUSY;
 	}
+	e = gs_device_entry(pf->device);
+	if (!gs_device_listed(e))
+		pci_warn(pf, KBUILD_MODNAME ": " GS_UNLISTED_FMT "\n", pf->device,
+			 gs_generation_name(e->generation),
+			 gs_device_unlisted_tail(pf->device));
 	if (!gs_generation_hidden_caps(e->generation)) {
-		pci_err(pf, KBUILD_MODNAME ": 10de:%04x (%s) shows its SR-IOV capability and needs no livepatch; refusing\n",
+		pci_err(pf, KBUILD_MODNAME ": 10de:%04x (%s) has no hidden capabilities to reveal; use vfcount_bdfs/blackwell_bdfs\n",
 			pf->device, gs_generation_name(e->generation));
 		return -EINVAL;
 	}
@@ -875,86 +829,103 @@ static int gs_check_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned int 
 		 pf->subsystem_vendor, pf->subsystem_device,
 		 gs_target_of(e)->device, gs_target_of(e)->name);
 
+	p->bdf = *b;
+	p->bus = pf->bus;
+	p->entry = e;
+	p->is_std = false;
+	p->want_vfs = (u16)want;
+
+	gs_slot_occupied(pf, GS_SLOT_FNS, &slot);
+	p->occupied_slot = (unsigned int)slot.w[0];
+
+	use_hidden_ari = gs_hidden_ari(pf, e, &ari_hdr);
+	if (use_hidden_ari)
+		p->ari_pos = e->ari_pos;
+
 	linked = pci_find_next_ext_capability(pf, 0, PCI_EXT_CAP_ID_SRIOV);
+	if (linked) {
+		p->sriov_pos = linked;
+		p->sriov_hidden = false;
+		if (pf->cfg_size >= linked + PCI_SRIOV_TOTAL_VF + 2)
+			pci_read_config_word(pf, linked + PCI_SRIOV_TOTAL_VF,
+					     &p->hw_totalvfs);
+		pci_info(pf, KBUILD_MODNAME ": SR-IOV is in the standard chain at %#x (listed by force): it is used as it is; only hidden ARI and MSI-X handling apply\n",
+			 linked);
+		ret = gs_plan_legacy_relink(pf, e, p, true, use_hidden_ari,
+					    0, ari_hdr);
+		if (ret)
+			return ret;
+		goto ari_warn;
+	}
+
 	if (pf->cfg_size < e->sriov_pos + PCI_SRIOV_VF_STRIDE + 2 ||
-	    pci_read_config_dword(pf, e->sriov_pos, &hdr) ||
-	    pci_user_read_config_word(pf, e->sriov_pos + PCI_SRIOV_TOTAL_VF, &total) ||
-	    pci_user_read_config_word(pf, e->sriov_pos + PCI_SRIOV_NUM_VF, &numvfs) ||
-	    pci_user_read_config_word(pf, e->sriov_pos + PCI_SRIOV_VF_OFFSET, &offset) ||
-	    pci_user_read_config_word(pf, e->sriov_pos + PCI_SRIOV_VF_STRIDE, &stride)) {
+	    pci_read_config_dword(pf, e->sriov_pos, &sriov_hdr) ||
+	    pci_read_config_word(pf, e->sriov_pos + PCI_SRIOV_TOTAL_VF, &total) ||
+	    pci_read_config_word(pf, e->sriov_pos + PCI_SRIOV_NUM_VF, &numvfs) ||
+	    pci_read_config_word(pf, e->sriov_pos + PCI_SRIOV_VF_OFFSET, &offset) ||
+	    pci_read_config_word(pf, e->sriov_pos + PCI_SRIOV_VF_STRIDE, &stride)) {
 		pci_err(pf, KBUILD_MODNAME ": cannot read config space at %#x (size %d)\n",
 			e->sriov_pos, pf->cfg_size);
 		return -EIO;
 	}
-	if (!gs_ext_cap_hdr_is(hdr, PCI_EXT_CAP_ID_SRIOV, 1)) {
+	if (!gs_ext_cap_hdr_is(sriov_hdr, PCI_EXT_CAP_ID_SRIOV, 1)) {
 		pci_err(pf, KBUILD_MODNAME ": %#x reads %#010x, not an SR-IOV version 1 header; refusing\n",
-			e->sriov_pos, hdr);
+			e->sriov_pos, sriov_hdr);
 		return -EINVAL;
 	}
-	if (linked) {
-		pci_err(pf, KBUILD_MODNAME ": SR-IOV is already linked at %#x; this card needs no livepatch; refusing\n",
-			linked);
-		return -EINVAL;
-	}
-	/*
-	 * pci_user_read_config_word() never goes through the patched
-	 * pci_read_config_word(), so these are the hardware values even when an
-	 * earlier instance of the patch is active.
-	 *
-	 * TotalVFs 0: sriov_init() stops without SR-IOV state, and 0 is never
-	 * raised (it may mean no usable VF resources).
-	 */
 	if (!total) {
 		pci_err(pf, KBUILD_MODNAME ": TotalVFs at %#x reads 0; this card offers no VFs; refusing\n",
 			e->sriov_pos);
 		return -EINVAL;
 	}
+
 	limit = gs_vf_limit(e, total, want);
-	/*
-	 * Every VF must land on a free function 1-7 of the PF's own slot: the
-	 * device decodes only function bits 2:0, so function 8 and up alias the
-	 * PF and its audio function, and a VF on a function already in use would
-	 * give the kernel a second device at that address. Offset and stride are
-	 * read with NumVFs as found (0 at load; the public config-space dumps
-	 * show 4/1 there). The values the kernel reads for each NumVFs it
-	 * writes, 1 to the limit, with its own ARI setting, are checked again
-	 * when it sets up SR-IOV after the rescan (gs_guard_vf_geometry()).
-	 */
-	*occupied = gs_slot_occupied(pf, GS_SLOT_FNS);
-	g = gs_vf_geometry_check(limit, offset, stride, *occupied);
+	g = gs_vf_geometry_check(limit, offset, stride, p->occupied_slot);
 	if (g != GS_GEOM_OK) {
 		pci_err(pf, KBUILD_MODNAME ": first VF offset %u / stride %u (read at NumVFs %u) for %u VFs, functions in use %#04x: %s; refusing\n",
-			offset, stride, numvfs, limit, *occupied,
+			offset, stride, numvfs, limit, p->occupied_slot,
 			gs_vf_geometry_text(g));
 		return -EINVAL;
 	}
-	pci_info(pf, KBUILD_MODNAME ": SR-IOV hidden at %#x: hardware TotalVFs %u, vfs=%u, VF offset %u, stride %u; %u VFs visible after a rescan\n",
-		 e->sriov_pos, total, want, offset, stride, limit);
 
-	if (ari && pf->devfn == 0 &&
-	    pci_has_flag(PCI_SCAN_ALL_PCIE_DEVS))
+	p->sriov_pos = e->sriov_pos;
+	p->sriov_hidden = true;
+	p->hw_totalvfs = total;
+
+	ret = gs_plan_legacy_relink(pf, e, p, false, use_hidden_ari,
+				    sriov_hdr, ari_hdr);
+	if (ret)
+		return ret;
+
+	pci_info(pf, KBUILD_MODNAME ": SR-IOV hidden at %#x (splice %#x -> %#x): hardware TotalVFs %u, vfs=%u, VF offset %u, stride %u; %u VFs visible after a rescan\n",
+		 e->sriov_pos, p->relink_pos, p->relink_target, total, want,
+		 offset, stride, limit);
+
+ari_warn:
+	if (ari && pf->devfn == 0 && pci_has_flag(PCI_SCAN_ALL_PCIE_DEVS))
 		pci_warn(pf, KBUILD_MODNAME ": ARI stays off for this card: pci=pcie_scan_all (or a platform quirk) scans every slot below the port, and hidden ARI would expose function aliases\n");
 	else if (ari && pf->devfn == 0 &&
 		 !pci_find_next_ext_capability(pf, 0, PCI_EXT_CAP_ID_ARI) &&
-		 !gs_hidden_ari(pf, e))
+		 !use_hidden_ari)
 		pci_warn(pf, KBUILD_MODNAME ": ARI stays off for this card: no usable hidden ARI capability at %#x (needs version 1 and a non-zero next function number)\n",
 			 e->ari_pos);
 
-	*entry = e;
 	return 0;
 }
 
 /*
- * Validate one listed Blackwell PF before anything is patched: identity, a generation whose SR-IOV capability is in the
- * standard chain, that capability, and where blackwell_vfs VFs would land. No capability header is checked beyond the
- * chain's own walk, and nothing is written. *@pos gets the capability's offset.
+ * Validate one standard-chain PF (from vfcount_bdfs / blackwell_bdfs).
  */
-static int gs_check_bw_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned int want, u16 *pos)
+static int gs_check_std_pf(struct pci_dev *pf, const struct gs_bdf *b,
+			   unsigned int want, struct gs_pf *p)
 {
 	const struct gs_device *e;
-	u16 total = 0, numvfs = 0, offset = 0, stride = 0;
+	u16 pos, total = 0, numvfs = 0, offset = 0, stride = 0;
 	enum gs_vf_geometry g;
-	unsigned int occupied, fns;
+	unsigned int fns;
+	struct gs_fn_mask occupied;
+	char used[96];
+	bool ari_active;
 
 	if (!pf) {
 		pr_err("%04x:%02x:%02x.%x: no such PCI device\n", b->domain,
@@ -966,228 +937,341 @@ static int gs_check_bw_pf(struct pci_dev *pf, const struct gs_bdf *b, unsigned i
 			pf->vendor, pf->device, pf->is_virtfn ? " (VF)" : "");
 		return -EINVAL;
 	}
-	e = gs_device_lookup(pf->device);
-	if (!e) {
-		pci_err(pf, KBUILD_MODNAME ": 10de:%04x is not in the device table\n",
-			pf->device);
-		return -EINVAL;
-	}
-	if (gs_generation_hidden_caps(e->generation) ||
-	    !gs_generation_host_totalvfs_patch(e->generation)) {
-		pci_err(pf, KBUILD_MODNAME ": 10de:%04x (%s) is not a Blackwell PF; blackwell_bdfs lists Blackwell PFs only; refusing\n",
-			pf->device, gs_generation_name(e->generation));
-		return -EINVAL;
-	}
-	pci_info(pf, KBUILD_MODNAME ": %s %s (%s) subsystem %04x:%04x\n", e->die,
-		 e->name, gs_generation_name(e->generation),
-		 pf->subsystem_vendor, pf->subsystem_device);
-
-	*pos = pci_find_next_ext_capability(pf, 0, PCI_EXT_CAP_ID_SRIOV);
-	if (!*pos) {
-		pci_err(pf, KBUILD_MODNAME ": its standard capability chain has no SR-IOV capability; refusing\n");
-		return -EINVAL;
-	}
-	/* The user accessors never go through the replaced function: these are the hardware values. */
-	if (pf->cfg_size < *pos + PCI_SRIOV_VF_STRIDE + 2 ||
-	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_TOTAL_VF, &total) ||
-	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_NUM_VF, &numvfs) ||
-	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_VF_OFFSET, &offset) ||
-	    pci_user_read_config_word(pf, *pos + PCI_SRIOV_VF_STRIDE, &stride)) {
-		pci_err(pf, KBUILD_MODNAME ": cannot read config space at %#x (size %d)\n",
-			*pos, pf->cfg_size);
-		return -EIO;
-	}
-	if (!total) {
-		pci_err(pf, KBUILD_MODNAME ": TotalVFs at %#x reads 0; this card offers no VFs; refusing\n",
-			*pos);
-		return -EINVAL;
-	}
-	if (want <= total) {
-		pci_err(pf, KBUILD_MODNAME ": blackwell_vfs=%u is not above the card's own TotalVFs %u; nothing to raise; refusing\n",
-			want, total);
-		return -EINVAL;
-	}
 	if (pci_num_vf(pf)) {
 		pci_err(pf, KBUILD_MODNAME ": %d VFs are enabled; refusing\n",
 			pci_num_vf(pf));
 		return -EBUSY;
 	}
-	/* ARI numbers the functions of the bus 0-255: a PF at function 0 of slot 0 behind a port that forwards ARI may place VFs beyond function 7. */
-	fns = (pf->devfn == 0 && pci_ari_enabled(pf->bus)) ? GS_ARI_FNS : GS_SLOT_FNS;
-	occupied = gs_slot_occupied(pf, fns);
-	g = gs_vf_geometry_check_fns(want, offset, stride, occupied, fns);
+	e = gs_device_entry(pf->device);
+	if (!gs_device_listed(e))
+		pci_warn(pf, KBUILD_MODNAME ": " GS_UNLISTED_FMT "\n", pf->device,
+			 gs_generation_name(e->generation),
+			 gs_device_unlisted_tail(pf->device));
+	pci_info(pf, KBUILD_MODNAME ": %s %s (%s) subsystem %04x:%04x\n", e->die,
+		 e->name, gs_generation_name(e->generation),
+		 pf->subsystem_vendor, pf->subsystem_device);
+
+	pos = pci_find_next_ext_capability(pf, 0, PCI_EXT_CAP_ID_SRIOV);
+	if (!pos) {
+		pci_err(pf, KBUILD_MODNAME ": its standard capability chain has no SR-IOV capability; refusing\n");
+		return -EINVAL;
+	}
+	if (pf->cfg_size < pos + PCI_SRIOV_VF_STRIDE + 2 ||
+	    pci_read_config_word(pf, pos + PCI_SRIOV_TOTAL_VF, &total) ||
+	    pci_read_config_word(pf, pos + PCI_SRIOV_NUM_VF, &numvfs) ||
+	    pci_read_config_word(pf, pos + PCI_SRIOV_VF_OFFSET, &offset) ||
+	    pci_read_config_word(pf, pos + PCI_SRIOV_VF_STRIDE, &stride)) {
+		pci_err(pf, KBUILD_MODNAME ": cannot read config space at %#x (size %d)\n",
+			pos, pf->cfg_size);
+		return -EIO;
+	}
+	if (!total) {
+		pci_err(pf, KBUILD_MODNAME ": TotalVFs at %#x reads 0; this card offers no VFs; refusing\n",
+			pos);
+		return -EINVAL;
+	}
+	if (want <= total)
+		pci_info(pf, KBUILD_MODNAME ": configured vfs=%u is not above hardware TotalVFs %u: the card keeps its own count\n",
+			 want, total);
+
+	ari_active = gs_ari_enabled(pf);
+	fns = ari_active ? GS_ARI_FNS : GS_SLOT_FNS;
+	gs_slot_occupied(pf, fns, &occupied);
+	g = gs_vf_geometry_check_fns(want, offset, stride, &occupied, fns);
 	if (g != GS_GEOM_OK) {
-		pci_err(pf, KBUILD_MODNAME ": first VF offset %u / stride %u (read at NumVFs %u) for %u VFs, functions in use %#04x: %s; refusing\n",
-			offset, stride, numvfs, want, occupied,
+		gs_fn_mask_text(&occupied, fns, used, sizeof(used));
+		pci_err(pf, KBUILD_MODNAME ": first VF offset %u / stride %u (read at NumVFs %u) for %u VFs (ARI=%d), functions in use %s: %s; refusing\n",
+			offset, stride, numvfs, want, ari_active, used,
 			gs_vf_geometry_text(g));
 		return -EINVAL;
 	}
-	pci_info(pf, KBUILD_MODNAME ": SR-IOV at %#x: hardware TotalVFs %u, blackwell_vfs=%u, VF offset %u, stride %u; %u VFs visible after a rescan\n",
-		 *pos, total, want, offset, stride, want);
+
+	p->bdf = *b;
+	p->bus = pf->bus;
+	p->entry = e;
+	p->is_std = true;
+	p->sriov_pos = pos;
+	p->hw_totalvfs = total;
+	p->want_vfs = (u16)want;
+
+	pci_info(pf, KBUILD_MODNAME ": SR-IOV at %#x: hardware TotalVFs %u -> %u VFs (ARI=%d, offset %u, stride %u) after a rescan\n",
+		 pos, total, gs_vf_raise(total, want), ari_active, offset, stride);
 	return 0;
 }
 
-/* --------------------------------------------------------------- livepatch */
-
-static void gs_post_patch(struct klp_object *obj)
+static int gs_init_pf_vfs(const struct gs_bdf *sel, unsigned int n,
+			  const struct gs_bdf *std, unsigned int nstd,
+			  unsigned int *sel_vfs, unsigned int *std_vfs,
+			  unsigned int std_default)
 {
-	pr_info("patch active for %u PF(s) and %u Blackwell PF(s): ari=%d msix=%d vfs=%u blackwell_vfs=%u; remove and rescan each PF now\n",
-		gs_nsel, gs_nbw, ari, msix, vfs, blackwell_vfs);
+	switch (gs_parse_pf_vfs(pf_vfs, sel, n, std, nstd, sel_vfs, std_vfs,
+				vfs, std_default)) {
+	case GS_PF_VFS_OK:
+		return 0;
+	case GS_PF_VFS_NOT_LISTED:
+		pr_err("pf_vfs names a PF that is in neither bdfs nor vfcount_bdfs/blackwell_bdfs, got \"%s\"\n",
+		       pf_vfs);
+		return -EINVAL;
+	case GS_PF_VFS_TWICE:
+		pr_err("pf_vfs names a PF twice, got \"%s\"\n", pf_vfs);
+		return -EINVAL;
+	default:
+		pr_err("pf_vfs must be comma-separated address=N entries (address dddd:bb:ss.0 of a listed PF, N 1-%u for bdfs, 1-%u for vfcount_bdfs/blackwell_bdfs), got \"%s\"\n",
+		       GS_VFS_CEILING_HIDDEN, GS_VFS_MAX, pf_vfs);
+		return -EINVAL;
+	}
 }
 
-static void gs_post_unpatch(struct klp_object *obj)
-{
-	pr_info("patch removed; a hidden capability stays in use until the PF is removed and rescanned\n");
-}
+/* ----------------------------------------------------------- init / exit */
 
-static struct klp_func gs_funcs[] = {
-	{
-		.old_name = "pci_find_ext_capability",
-		.new_func = gs_pci_find_ext_capability,
-	}, {
-		.old_name = "pci_read_config_word",
-		.new_func = gs_pci_read_config_word,
-	}, {
-		.old_name = "pci_write_config_word",
-		.new_func = gs_pci_write_config_word,
-	}, { }
-};
-
-static struct klp_object gs_objs[] = {
-	{
-		/* name NULL means vmlinux */
-		.funcs = gs_funcs,
-		.callbacks = {
-			.post_patch = gs_post_patch,
-			.post_unpatch = gs_post_unpatch,
-		},
-	}, { }
-};
-
-static struct klp_patch gs_patch = {
-	.mod = THIS_MODULE,
-	.objs = gs_objs,
+struct gs_init_work {
+	struct gs_bdf sel_bdfs[GS_MAX_PFS];
+	struct gs_bdf std_bdfs[GS_MAX_PFS];
+	unsigned int sel_vfs[GS_MAX_PFS];
+	unsigned int std_vfs[GS_MAX_PFS];
+	struct pci_dev *devs[GS_MAX_PFS];
+	bool unhid[GS_MAX_PFS];
 };
 
 static int __init geforce_sriov_init(void)
 {
-	struct pci_dev *pf[GS_MAX_PFS] = { };
-	struct pci_dev *bw[GS_MAX_PFS] = { };
-	const struct gs_device *e[GS_MAX_PFS] = { };
-	bool unhid[GS_MAX_PFS] = { };
-	unsigned int i, j;
-	int n, nbw, ret = 0, ret2;
+	struct gs_init_work *w;
+	const char *std_bdfs_str;
+	unsigned int std_vfs_val;
+	unsigned int i, j, npfs = 0, nbuses = 0;
+	int n, nstd, ret = 0, ret2;
 
-	gs_init_watch_where();
 	if (vfs < 1 || vfs > GS_VFS_CEILING_HIDDEN) {
 		pr_err("vfs must be 1-%u, got %u\n", GS_VFS_CEILING_HIDDEN, vfs);
 		return -EINVAL;
 	}
-	n = gs_parse_pf_bdf_list(bdfs, gs_sel, GS_MAX_PFS);
+	if (*blackwell_bdfs && *vfcount_bdfs) {
+		pr_err("specify either blackwell_bdfs or vfcount_bdfs, not both\n");
+		return -EINVAL;
+	}
+	if (blackwell_vfs && vfcount_vfs) {
+		pr_err("specify either blackwell_vfs or vfcount_vfs, not both\n");
+		return -EINVAL;
+	}
+
+	std_bdfs_str = *vfcount_bdfs ? vfcount_bdfs : blackwell_bdfs;
+	std_vfs_val = vfcount_vfs ? vfcount_vfs : blackwell_vfs;
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+
+	n = gs_parse_pf_bdf_list(bdfs, w->sel_bdfs, GS_MAX_PFS);
 	if (n < 0) {
 		pr_err("bdfs must be 1-%u comma-separated PFs dddd:bb:ss.0 as named in /sys/bus/pci/devices (lowercase, function 0, domain up to %x, no repeats), got \"%s\"\n",
 		       GS_MAX_PFS, GS_PCI_DOMAIN_MAX, bdfs);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out_free;
 	}
-	nbw = gs_parse_pf_bdf_list(blackwell_bdfs, gs_bw_sel, GS_MAX_PFS);
-	if (nbw < 0) {
-		pr_err("blackwell_bdfs must be comma-separated PFs dddd:bb:ss.0 in the format of bdfs (at most %u, no repeats), got \"%s\"\n",
-		       GS_MAX_PFS, blackwell_bdfs);
-		return -EINVAL;
+	nstd = gs_parse_pf_bdf_list(std_bdfs_str, w->std_bdfs, GS_MAX_PFS);
+	if (nstd < 0) {
+		pr_err("vfcount_bdfs/blackwell_bdfs must be comma-separated PFs dddd:bb:ss.0 in the format of bdfs (at most %u, no repeats), got \"%s\"\n",
+		       GS_MAX_PFS, std_bdfs_str);
+		ret = -EINVAL;
+		goto out_free;
 	}
-	if (n == 0 && nbw == 0) {
-		pr_err("bdfs is empty; list the PFs to activate (no card is changed without being listed)\n");
-		return -EINVAL;
+	if (n == 0 && nstd == 0) {
+		pr_err("no PFs listed; pass bdfs and/or vfcount_bdfs (or blackwell_bdfs)\n");
+		ret = -EINVAL;
+		goto out_free;
 	}
-	if (nbw && (blackwell_vfs < 2 || blackwell_vfs > GS_VFS_MAX)) {
-		pr_err("blackwell_vfs must be 2-%u when blackwell_bdfs lists a PF, got %u\n",
-		       GS_VFS_MAX, blackwell_vfs);
-		return -EINVAL;
+	if ((unsigned int)n + (unsigned int)nstd > GS_MAX_PFS) {
+		pr_err("at most %u total PFs may be listed across bdfs and vfcount_bdfs/blackwell_bdfs\n",
+		       GS_MAX_PFS);
+		ret = -EINVAL;
+		goto out_free;
 	}
-	if (!nbw && blackwell_vfs) {
-		pr_err("blackwell_vfs=%u needs blackwell_bdfs; no Blackwell PF is listed\n",
-		       blackwell_vfs);
-		return -EINVAL;
+	if (nstd && (std_vfs_val < 1 || std_vfs_val > GS_VFS_MAX)) {
+		pr_err("vfcount_vfs/blackwell_vfs must be 1-%u when vfcount_bdfs/blackwell_bdfs lists a PF, got %u\n",
+		       GS_VFS_MAX, std_vfs_val);
+		ret = -EINVAL;
+		goto out_free;
+	}
+	if (!nstd && std_vfs_val) {
+		pr_err("vfcount_vfs/blackwell_vfs=%u needs vfcount_bdfs or blackwell_bdfs; no standard-chain PF is listed\n",
+		       std_vfs_val);
+		ret = -EINVAL;
+		goto out_free;
 	}
 	for (i = 0; i < (unsigned int)n; i++)
-		for (j = 0; j < (unsigned int)nbw; j++)
-			if (gs_sel[i].domain == gs_bw_sel[j].domain &&
-			    gs_sel[i].bus == gs_bw_sel[j].bus &&
-			    gs_sel[i].devfn == gs_bw_sel[j].devfn) {
-				pr_err("%04x:%02x:%02x.%x is in both bdfs and blackwell_bdfs; a PF is in one list\n",
-				       gs_sel[i].domain, gs_sel[i].bus,
-				       PCI_SLOT(gs_sel[i].devfn),
-				       PCI_FUNC(gs_sel[i].devfn));
-				return -EINVAL;
+		for (j = 0; j < (unsigned int)nstd; j++)
+			if (gs_pf_vfs_same(&w->sel_bdfs[i], &w->std_bdfs[j])) {
+				pr_err("%04x:%02x:%02x.%x is in both bdfs and vfcount_bdfs/blackwell_bdfs; a PF may appear in only one list\n",
+				       w->sel_bdfs[i].domain, w->sel_bdfs[i].bus,
+				       PCI_SLOT(w->sel_bdfs[i].devfn),
+				       PCI_FUNC(w->sel_bdfs[i].devfn));
+				ret = -EINVAL;
+				goto out_free;
 			}
 
-	ret = gs_init_pf_vfs(n, nbw);
+	ret = gs_init_pf_vfs(w->sel_bdfs, (unsigned int)n, w->std_bdfs,
+			     (unsigned int)nstd, w->sel_vfs, w->std_vfs,
+			     std_vfs_val);
 	if (ret)
-		return ret;
+		goto out_free;
+
+	memset(gs_pfs, 0, sizeof(gs_pfs));
+	memset(gs_buses, 0, sizeof(gs_buses));
+
+	pci_lock_rescan_remove();
 
 	for (i = 0; i < (unsigned int)n; i++) {
-		/* The parser keeps the domain <= GS_PCI_DOMAIN_MAX (INT_MAX). */
-		pf[i] = pci_get_domain_bus_and_slot((int)gs_sel[i].domain,
-						    gs_sel[i].bus,
-						    gs_sel[i].devfn);
-		ret = gs_check_pf(pf[i], &gs_sel[i], gs_sel_vfs[i], &e[i], &gs_occupied[i]);
-		if (ret)
-			goto out_put;
+		w->devs[npfs] = pci_get_domain_bus_and_slot((int)w->sel_bdfs[i].domain,
+							    w->sel_bdfs[i].bus,
+							    w->sel_bdfs[i].devfn);
+		ret = gs_check_legacy_pf(w->devs[npfs], &w->sel_bdfs[i],
+					 w->sel_vfs[i], &gs_pfs[npfs]);
+		if (ret) {
+			npfs++;
+			goto out_unlock;
+		}
+		npfs++;
 	}
-	for (j = 0; j < (unsigned int)nbw; j++) {
-		bw[j] = pci_get_domain_bus_and_slot((int)gs_bw_sel[j].domain,
-						    gs_bw_sel[j].bus,
-						    gs_bw_sel[j].devfn);
-		ret = gs_check_bw_pf(bw[j], &gs_bw_sel[j], gs_bw_vfs[j], &gs_bw_pos[j]);
-		if (ret)
-			goto out_put;
+	for (j = 0; j < (unsigned int)nstd; j++) {
+		w->devs[npfs] = pci_get_domain_bus_and_slot((int)w->std_bdfs[j].domain,
+							    w->std_bdfs[j].bus,
+							    w->std_bdfs[j].devfn);
+		ret = gs_check_std_pf(w->devs[npfs], &w->std_bdfs[j],
+				      w->std_vfs[j], &gs_pfs[npfs]);
+		if (ret) {
+			npfs++;
+			goto out_unlock;
+		}
+		npfs++;
 	}
 
+	/* Verify bus->ops on every target bus before mutating anything. */
+	for (i = 0; i < npfs; i++) {
+		struct pci_bus *bus = w->devs[i]->bus;
+		struct pci_ops *orig = bus ? bus->ops : NULL;
+		bool seen = false;
+
+		if (!orig || !orig->read || !orig->write ||
+		    orig->read == gs_ops_read) {
+			pci_err(w->devs[i], KBUILD_MODNAME ": unsupported bus->ops on bus %04x:%02x\n",
+				gs_pfs[i].bdf.domain, gs_pfs[i].bdf.bus);
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		for (j = 0; j < nbuses; j++) {
+			if (gs_buses[j].bus == bus) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen) {
+			struct gs_bus_hook *bh = &gs_buses[nbuses++];
+
+			bh->bus = bus;
+			bh->orig_ops = orig;
+			bh->ops.add_bus = orig->add_bus;
+			bh->ops.remove_bus = gs_ops_remove_bus;
+			bh->ops.map_bus = orig->map_bus;
+			bh->ops.read = gs_ops_read;
+			bh->ops.write = gs_ops_write;
+		}
+	}
+
+	/*
+	 * Relink hidden MSI-X (0x41C[29]=0) on every Ampere/Ada PF in EITHER
+	 * bdfs or vfcount_bdfs/blackwell_bdfs (generations with hidden caps).
+	 */
 	if (msix) {
-		for (i = 0; i < (unsigned int)n; i++) {
-			ret = gs_unhide_msix(pf[i], e[i], &unhid[i]);
+		for (i = 0; i < npfs; i++) {
+			const struct gs_device *e = gs_pfs[i].entry;
+
+			if (!gs_generation_hidden_caps(e->generation) ||
+			    !e->msix_hide_pos || !e->msix_pos)
+				continue;
+			ret = gs_unhide_msix(w->devs[i], e, &w->unhid[i]);
 			if (ret)
 				goto out_restore;
 		}
 	}
 
-	gs_nsel = n;
-	gs_nbw = nbw;
-	ret = klp_enable_patch(&gs_patch);
-	if (ret) {
-		gs_nsel = 0;
-		gs_nbw = 0;
-		pr_err("klp_enable_patch failed (%d); nothing is patched\n", ret);
-		goto out_restore;
-	}
-	goto out_put;
+	WRITE_ONCE(gs_npfs, npfs);
+	WRITE_ONCE(gs_nbuses, nbuses);
+	smp_wmb();
+
+	for (j = 0; j < nbuses; j++)
+		pci_bus_set_ops(gs_buses[j].bus, &gs_buses[j].ops);
+
+	pr_info("pci_ops hook active for %u legacy PF(s) and %u standard-chain PF(s) across %u bus(es): ari=%d msix=%d vfs=%u vfcount_vfs=%u; remove and rescan each PF now\n",
+		(unsigned int)n, (unsigned int)nstd, nbuses, ari, msix, vfs,
+		std_vfs_val);
+	goto out_unlock;
 
 out_restore:
-	for (i = 0; i < (unsigned int)n; i++) {
-		if (!unhid[i])
+	for (i = 0; i < npfs; i++) {
+		const struct gs_device *e = gs_pfs[i].entry;
+
+		if (!w->unhid[i])
 			continue;
-		device_lock(&pf[i]->dev);
-		ret2 = gs_set_msix_hidden(pf[i], e[i], true);
-		device_unlock(&pf[i]->dev);
+		device_lock(&w->devs[i]->dev);
+		ret2 = gs_set_msix_hidden(w->devs[i], e, true);
+		device_unlock(&w->devs[i]->dev);
 		if (ret2)
-			pci_err(pf[i], KBUILD_MODNAME ": could not set %#x bit %u again; a cold boot restores it\n",
-				e[i]->msix_hide_pos, GS_MSIX_HIDE_BIT);
+			pci_err(w->devs[i], KBUILD_MODNAME ": could not set %#x bit %u again; a cold boot restores it\n",
+				e->msix_hide_pos, GS_MSIX_HIDE_BIT);
 	}
-out_put:
-	for (i = 0; i < (unsigned int)n; i++)
-		pci_dev_put(pf[i]);
-	for (j = 0; j < (unsigned int)nbw; j++)
-		pci_dev_put(bw[j]);
+out_unlock:
+	pci_unlock_rescan_remove();
+	for (i = 0; i < npfs; i++)
+		pci_dev_put(w->devs[i]);
+	if (ret) {
+		WRITE_ONCE(gs_npfs, 0);
+		WRITE_ONCE(gs_nbuses, 0);
+	}
+out_free:
+	kfree(w);
 	return ret;
 }
 
 static void __exit geforce_sriov_exit(void)
 {
+	unsigned int i, nbuses, npfs;
+
+	pci_lock_rescan_remove();
+	nbuses = READ_ONCE(gs_nbuses);
+	npfs = READ_ONCE(gs_npfs);
+	for (i = 0; i < nbuses; i++) {
+		struct pci_bus *bus = READ_ONCE(gs_buses[i].bus);
+
+		if (bus && bus->ops == &gs_buses[i].ops)
+			pci_bus_set_ops(bus, gs_buses[i].orig_ops);
+	}
+	pci_unlock_rescan_remove();
+
+	/*
+	 * Quiesce lockless x86 config readers (RCU) and any in-flight
+	 * gs_ops_{read,write} callers. The brief sleep covers a preempted
+	 * lockless caller that loaded bus->ops->read just before restore.
+	 */
+	synchronize_rcu();
+	while (atomic_read_acquire(&gs_in_flight) != 0)
+		cpu_relax();
+	msleep(10);
+	while (atomic_read_acquire(&gs_in_flight) != 0)
+		cpu_relax();
+
+	for (i = 0; i < nbuses; i++)
+		WRITE_ONCE(gs_buses[i].bus, NULL);
+	for (i = 0; i < npfs; i++)
+		WRITE_ONCE(gs_pfs[i].bus, NULL);
+	WRITE_ONCE(gs_nbuses, 0);
+	WRITE_ONCE(gs_npfs, 0);
+
+	pr_info("pci_ops hook removed for %u bus(es); active SR-IOV state remains until the PF is removed and rescanned\n",
+		nbuses);
 }
 
 module_init(geforce_sriov_init);
 module_exit(geforce_sriov_exit);
-MODULE_DESCRIPTION("Livepatch: SR-IOV, ARI and MSI-X presentation and a VF count (default 4) for listed NVIDIA PFs, and a raised VF count for listed Blackwell PFs (geforce-sriov " GS_VERSION ")");
+MODULE_DESCRIPTION("PCI bus-ops helper: SR-IOV, ARI and MSI-X presentation and VF-count sizing for listed NVIDIA PFs without CONFIG_LIVEPATCH (geforce-sriov " GS_VERSION ")");
 MODULE_VERSION(GS_VERSION);
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_INFO(livepatch, "Y");

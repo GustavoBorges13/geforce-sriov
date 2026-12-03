@@ -1,86 +1,113 @@
-# Removing geforce-sriov
+# Upgrades, kernel updates, and uninstall
 
-Use this page to remove geforce-sriov, or to replace it with another version.
+How to handle host kernel updates, upgrade NVIDIA drivers (including R580 to R620), upgrade `geforce-sriov` in place, and uninstall.
 
 ## Contents
 
-- [Another version installed](#another-version-installed)
-- [Uninstall](#uninstall)
+- [Host kernel updates](#host-kernel-updates)
+- [Upgrading NVIDIA drivers](#upgrading-nvidia-drivers)
+- [Upgrading geforce-sriov](#upgrading-geforce-sriov)
+- [Uninstalling geforce-sriov](#uninstalling-geforce-sriov)
 
-## Another version installed
+## Host kernel updates
 
-`install` and `setup` refuse while another version of geforce-sriov is installed, and the refusal names the uninstall command to run. Remove that version with its own uninstall ([Uninstall](#uninstall)), reboot, then install this one as on a new host ([Run setup](getting-started.md#run-setup)).
+`geforce-sriov` protects you from broken kernel updates in two layers:
 
-With this version installed, run `sudo geforce-sriov setup` to change settings, or `sudo geforce-sriov rebuild` after a kernel update. Neither needs an uninstall. Run `setup` from the folder of another build of the same version, and it installs that build: its plan says `This package is another build of geforce-sriov 0.5.1 than the installed one`.
-
-## Uninstall
-
-1. Stop the VMs that use a vGPU.
-2. Run:
-
-   ```sh
-   sudo geforce-sriov uninstall
-   ```
-
-3. Run any command `uninstall` prints.
-4. Reboot the machine.
-
-`uninstall` disables the boot units, removes the DKMS modules and deletes the files it installed while they are unchanged. It restores the stock `nvidia.ko`, the vGPU plugin link and the modprobe files while the installed ones are unchanged. Changed modules, links and files, including an edited config, are left alone.
-
-What `install` adds and what `uninstall` does with it:
-
-| `install` adds or changes | `uninstall` |
-|---|---|
-| CLI, hook, units, drop-ins, DKMS modules | Removes them while they are unchanged |
-| Rebuilt `nvidia.ko`, stock modules backed up | Restores the stock modules while the installed ones are unchanged |
-| Patched plugin copy and link | Restores the link and removes the copy while it is unchanged ([Reverting](driver-patch.md#reverting)) |
-| Modprobe files, including `geforce-sriov-registry.conf` on a host with a Blackwell card or a card whose scheduler is not best effort | Removes each one while it is unchanged |
-| Kernel hook, state files | Removes them, and keeps a set activation lock |
-| `/etc/geforce-sriov/config` | Removes it, and the folder when empty |
-| The guest tools ISO, on the host storage and in `<prefix>/share/geforce-sriov/` | Ejects it, then removes both files |
-| `/var/lib/geforce-sriov/vm-seen` | Removes it |
-| `/var/lib/geforce-sriov/inputs` | Leaves it |
-| `/var/lib/geforce-sriov/vm-backups` | Leaves it |
-| Execute bit of NVIDIA's DKMS `pahole.sh` (`/usr/src/nvidia-<version>/`) | Leaves it |
-| NVIDIA's driver install and extraction | Leaves them |
-
-Three directories in `/var/lib/geforce-sriov/` stay, and `uninstall` names each with the command that deletes it:
-
-- `nvidia/` is NVIDIA's host driver package as `install` extracted it.
-- `inputs/` holds the files the host console and host CUDA took, so the next `install` needs no `--vgpu-bundle` or `--nvkms-source`.
-- `vm-backups/` holds the copies of VM definitions that `vm attach` and `vm detach` saved, each with the command that restores it.
-
-Delete them with `rm -r` when you no longer need them.
-
-NVIDIA's own module, which `uninstall` puts back, refuses GeForce cards. After the reboot a GeForce card has no NVIDIA driver on this host until you install a driver that supports it. A VM that still names a VF keeps naming it: run `sudo geforce-sriov vm detach VM` before the uninstall, or restore its definition from `vm-backups`. Host `uninstall` changes nothing inside a guest. To undo the guest tools there, run their uninstall command in the guest ([Guest tools](vms.md#guest-tools)).
-
-Other details:
-
-- `uninstall` removes only geforce-sriov's DKMS registration `geforce-sriov`. If NVIDIA's installer registered the stock driver with `--dkms`, `dkms status` still lists NVIDIA's `nvidia/<version>` registration.
-- NVIDIA's own host driver stays installed, and `uninstall` says so. Remove it with `sudo nvidia-uninstall`, only with no VM running and no VFs: after the reboot that follows `uninstall`, or right after `uninstall --unload`. NVIDIA's uninstaller unloads `nvidia_vgpu_vfio` and disables SR-IOV itself, which can crash the host while VFs exist.
-- For a libvirt domain that names the guest tools ISO, `uninstall` prints the `virsh change-media` command that ejects it.
-- `install` keeps a previous copy (`*.gs-prev`) of a file it replaces only until the run can no longer roll back. No such copy outlives a run. `uninstall` removes one that a killed run left.
-
-### Unload without a reboot
-
-The livepatch stays loaded until the next boot. `uninstall --unload` unloads it now: it stops the vGPU daemons, unloads NVIDIA's client modules, disables the VFs of the selected cards, then unloads the livepatch.
-
-- It refuses while a running VM holds a VF. Stop the VM, then run it again.
-- It refuses after an interrupted activation.
-- It refuses before it changes anything if a display manager is running, a process such as Xorg holds an NVIDIA or DRM device, and an NVIDIA client module is loaded. Stop the process that holds the GPU and run it again, or add `--stop-display-manager` if the display manager holds it.
-
-### Stock module backups
-
-Backups live in `/var/lib/geforce-sriov/stock/`. The running kernel's backup is removed after it is restored. Backups for other kernels stay, and `uninstall` prints a restore command for each, of this form:
-
-```sh
-cp /var/lib/geforce-sriov/stock/<kernel release>/nvidia.ko <path to nvidia.ko> && depmod -a <kernel release>
+```mermaid
+flowchart LR
+    U["apt / dnf / pacman<br/>kernel upgrade"] --> H["Distro kernel hook<br/>rebuilds nvidia.ko"]
+    H -->|"OK"| B["Reboot into new kernel"]
+    H -->|"Headers arrived late or<br/>DKMS overwrote module"| G["Boot self-heal guard<br/>(activate --before-daemons)"]
+    G -->|"Rebuilds before modprobe nvidia"| B
 ```
 
-The target is the path from `modinfo -k <kernel release> -n nvidia`, or `/lib/modules/<kernel release>/updates/dkms/nvidia.ko` if none is found. A later install takes a fresh backup.
+### Layer 1: Distro upgrade hooks
 
-If the restore fails, `uninstall` exits 1 but removes its other files. It keeps `geforce-sriov-driver` and all stock backups. Fix the reported cause, then run the printed `geforce-sriov-driver --restore` command or the backup-copy command above as root.
+`setup` automatically installs the hook for your distribution:
 
-If `geforce-sriov-driver` changed since install, `uninstall` refuses to run it and exits 1. Check the file, or put the installed copy back with `sudo ./geforce-sriov install` in the source folder, and run `uninstall` again. The refusal also lists the backup-copy commands.
+| Distribution | Installed hook(s) |
+|---|---|
+| Debian / Ubuntu / Proxmox VE | `/etc/kernel/postinst.d/geforce-sriov`, `/etc/kernel/header_postinst.d/geforce-sriov`, `/etc/apt/apt.conf.d/99geforce-sriov` |
+| Fedora / RHEL (`kernel-install`) | `/etc/kernel/install.d/90-geforce-sriov.install` |
+| Arch Linux (`pacman`) | `/etc/pacman.d/hooks/90-geforce-sriov.hook` |
 
-If you installed with `--skip-driver`, restore your own backup of NVIDIA's files ([Reverting](driver-patch.md#reverting)). See [Recovery](recovery.md) for the activation lock and every switch.
+The hooks call `/usr/local/bin/geforce-sriov-kernel-hook` and log to `/var/lib/geforce-sriov/kernel-hook-logs/<kernel>.log`. They always exit `0` so package managers never break.
+
+### Layer 2: Boot-time self-heal guard
+
+At every boot, `geforce-sriov activate --before-daemons` (and `livepatch --load-driver`) checks whether `nvidia.ko` for the running kernel is missing or differs from the recorded SHA-256 (for example, if `dkms autoinstall` overwrote it with stock). When kernel headers and `/usr/src/nvidia-<ver>` are present, it automatically rebuilds the patched module before `modprobe nvidia` runs (extending the systemd timeout to 300 seconds). If headers are missing, it logs the exact header package to install without blocking boot.
+
+### Manual rebuild
+
+To rebuild for a specific kernel or every installed kernel with headers manually:
+
+```sh
+sudo geforce-sriov rebuild --kernel <kernel-release>
+# Rebuild/verify every installed kernel that has headers (skips up-to-date kernels unless --force):
+sudo geforce-sriov rebuild --all
+# Or for the running kernel:
+sudo geforce-sriov rebuild
+```
+
+## Upgrading NVIDIA drivers
+
+To move from R580 (19.x) to R620 (21.x), or to a newer minor release:
+
+1. Stop all VMs using vGPU VFs.
+2. Run `setup` pointing at the new NVIDIA vGPU `.zip`:
+   ```sh
+   sudo geforce-sriov setup --bundle ~/Downloads/NVIDIA-GRID-Linux-KVM-620.70.04-620.73.04-621.40.zip
+   ```
+3. `setup` installs the new host driver, applies the matching patches (adding `config-accept` on R620 and updating the patched `libnvidia-vgpu.so` plugin copy), fetches the matching `open-gpu-kernel-modules` tag if host display is enabled, and rebuilds the combined guest-tools ISO.
+4. Reboot the host and verify with `geforce-sriov status` and `geforce-sriov check`.
+5. Start each VM and re-run the updated guest tools (`install.cmd` or `sudo sh /mnt/linux/install.sh`) to install the matching guest driver.
+
+## Upgrading geforce-sriov
+
+- **Within 0.6.x (in-place upgrade):** build, install, and re-run `setup`:
+  ```sh
+  tar xzf geforce-sriov-0.6.x.tar.gz && cd geforce-sriov-0.6.x
+  make && sudo make install
+  sudo geforce-sriov setup
+  ```
+- **From 0.5.x to 0.6.0:** 0.6.0 replaces the 0.5.x C binaries and shell scripts (`geforce-sriov-driver`, `geforce-sriov-patch`) with a single Go binary. Uninstall 0.5.x first:
+  ```sh
+  # Stop all vGPU VMs, then:
+  sudo geforce-sriov uninstall
+  sudo reboot
+  # Then build, install, and run 0.6.0 setup
+  ```
+
+## Uninstalling geforce-sriov
+
+1. Stop all VMs using vGPU VFs.
+2. Optionally detach VFs from VMs (`sudo geforce-sriov vm detach <VM> --all`).
+3. Run uninstall and reboot:
+   ```sh
+   sudo geforce-sriov uninstall
+   sudo reboot
+   ```
+
+To unload `geforce_sriov.ko` and `geforce_sriov_plm.ko` cleanly with `modprobe -r` without waiting for a reboot when zero VFs are active (refuses if any VM holds a VF; if VFs are active on any selected GPU, warns and skips live `geforce_sriov` unload so a reboot finishes unloading safely without lowering `sriov_numvfs` while `nvidia` is bound):
+
+```sh
+sudo geforce-sriov uninstall --unload
+# If a host display manager holds the GPU:
+sudo geforce-sriov uninstall --unload --stop-display-manager
+```
+
+### What uninstall removes and keeps
+
+| Item | Action on `uninstall` |
+|---|---|
+| `geforce-sriov` CLI, `gsriov`/`gs` aliases (only symlinks pointing to `geforce-sriov`), `libgeforce_sriov.so`, `/usr/local/share/geforce-sriov/`, systemd units, drop-ins, kernel hooks, DKMS `geforce-sriov` and `geforce-sriov-plm` modules | Removed (`make uninstall` removes the installed binary, hook library, and share tree after running `geforce-sriov uninstall`) |
+| Patched `nvidia.ko` and `.geforce-sriov` plugin copy | Replaced with versioned stock backups from `/var/lib/geforce-sriov/stock/<kernel>/<driverVersion>/` |
+| `geforce-sriov`-installed host-only modules (`nvidia-uvm`, `nvidia-modeset`, `nvidia-drm`, `nvidia-peermem`) | Removed if unchanged since install (pre-existing stock modules are never deleted) |
+| Modprobe rules (`/etc/modprobe.d/geforce-sriov-*.conf`) and initramfs copies | Removed, then initramfs is refreshed |
+| Host desktop / CUDA libraries & diverted files | Removed; diverted distro files restored |
+| Guest-tools ISO | Ejected from VMs and deleted (including the Proxmox ISO path recorded in `/var/lib/geforce-sriov/guest-tools.rec`) |
+| `/etc/geforce-sriov/config` | Removed if unchanged |
+| `/var/lib/geforce-sriov/{inputs,vm-backups,nvidia}` | Kept so a later reinstall is faster; delete with `rm -rf` if no longer needed |
+| NVIDIA's stock vGPU host driver | Kept. To remove it completely, run `sudo nvidia-uninstall` **only after** rebooting (or after `uninstall --unload`) when zero VFs exist. |
+
+Host `uninstall` does not touch guest VMs. Inside guests, run `uninstall.cmd` (Windows) or `sudo sh /mnt/linux/uninstall.sh` (Linux) from the guest-tools ISO.

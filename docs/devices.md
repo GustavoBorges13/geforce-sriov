@@ -1,272 +1,289 @@
 # Supported cards
 
-This page lists the supported cards and how the generations combine on one host. Use it to check your card or to plan a mixed host.
-
-The device table in `include/gs_devices.h` lists the cards geforce-sriov acts on and how it handles each generation.
-The kernel module, the CLI and the identity hook all use this table. `geforce-sriov status` shows whether each GPU of this host is in it.
-This page is a readable copy. If it disagrees with the header, the header is correct.
-
-- A listed ID means the tools act on that card when you select it.
-- Every entry is one exact PCI device ID with vendor `10de`. There are no ranges.
-- A card whose ID is not listed is not presented or activated, and `install --dry-run`, `install --device` and `setup` refuse it as missing from the device table. The rebuilt `nvidia.ko` still applies to it whenever it is bound to `nvidia` ([Combining generations](#combining-generations)).
+All Ampere, Ada, and Blackwell GPUs are supported across desktop, workstation, and laptop models. Run `geforce-sriov devices` to inspect GPUs installed on your host, or `geforce-sriov devices --supported` for the built-in 217-GPU table and generation ranges.
 
 ## Contents
 
-- [Generations](#generations)
+- [Generations and targets](#generations-and-targets)
 - [Status of every row](#status-of-every-row)
-- [Combining generations](#combining-generations)
-- [Rows](#rows)
-- [Capability positions per generation](#capability-positions-per-generation)
-- [Excluded](#excluded)
+- [Unlisted cards (D193)](#unlisted-cards-d193)
+- [Mixing generations on one host](#mixing-generations-on-one-host)
+- [Full device table (217 GPUs)](#full-device-table-217-gpus)
 
-## Generations
+## Generations and targets
 
 ```mermaid
 flowchart LR
-    GPU["GPU"] --> AMPERE["Ampere"]
-    GPU --> ADA["Ada"]
-    GPU --> BLACKWELL["Blackwell"]
-    AMPERE --> A6000["RTX A6000"]
-    ADA --> RTX6000["RTX 6000 Ada"]
-    BLACKWELL --> PRO6000["RTX PRO 6000 Blackwell Server Edition"]
+    A["Ampere (RTX 30 / A-series)"] --> AT["RTX A6000 (10de:2230) · up to 16 native (32 helper; 4 legacy)"]
+    D["Ada (RTX 40 / Ada RTX)"] --> DT["RTX 6000 Ada (10de:26b1) · up to 32 ARI (4 legacy)"]
+    B["Blackwell (RTX 50 / RTX PRO)"] --> BT["RTX PRO 6000 Blackwell (10de:2bb5) · up to 32 VFs"]
 ```
 
-| Generation | Presented as | Status | Page |
-|---|---|---|---|
-| Ampere | RTX A6000, `10de:2230` | supported | [Ampere](ampere.md) |
-| Ada | RTX 6000 Ada, `10de:26b1` | supported | [Ada](ada.md) |
-| Blackwell | RTX PRO 6000 Blackwell Server Edition, `10de:2bb5` | supported | [Blackwell](blackwell.md) |
+| Generation | Listed GPUs | PCI ID range | Presented to NVIDIA vGPU as | Max VFs | Guide |
+|---|---:|---|---|---|----|
+| **Ampere** | 114 (64 desktop, 50 laptop) | `10de:2200` to `10de:25ff` | RTX A6000 (`10de:2230`) | 16 native (32 helper; 4 legacy) | [Ampere](ampere.md) |
+| **Ada** | 62 (36 desktop, 26 laptop) | `10de:2600` to `10de:28ff` | RTX 6000 Ada (`10de:26b1`) | 32 via ARI (4 legacy) | [Ada](ada.md) |
+| **Blackwell** | 41 (19 desktop, 22 laptop) | `10de:2b00` to `10de:2fff` | RTX PRO 6000 Blackwell (`10de:2bb5`) | 32 | [Blackwell](blackwell.md) |
 
-NVIDIA's vGPU software sees each card as the professional card named in the *Presented as* column.
-It also sees the card with a subsystem ID that names the card's memory, so that it picks the card's own section of the vGPU type table. See [Identity per generation](technical-reference.md#identity-per-generation) for the details.
+- **Excluded:** Turing and earlier (GTX 16xx, RTX 20xx, Pascal, Maxwell) do not support NVIDIA SR-IOV. Use [polloloco/vgpu-proxmox](https://gitlab.com/polloloco/vgpu-proxmox) (mdev) for those cards.
+- **Laptop GPUs:** All listed laptop and embedded GPUs work through the same path with automatic D3cold power protection ([Laptop support](laptops.md)).
 
 ## Status of every row
 
-Every listed card is supported, the laptop rows included ([Laptop support](laptops.md)). Every R580 driver build is supported too: 580.x host drivers, with the guest drivers of the same NVIDIA vGPU software release. [Supported versions](getting-started.md#supported-versions) lists the versions this release supports.
-`install` finds each place it patches by its code. It stops with the reason, before it changes anything, when it does not find a place exactly once.
-If you use the manual path with `--skip-driver`, `activate` still refuses until the module, the plugin copy and the module option are in place.
-See [Ampere](ampere.md), [Ada](ada.md) and [Blackwell](blackwell.md) for hardware details.
+Every listed card is supported on any R580 (`580.x`) or R620 (`620.x`) host driver build with matching guest drivers ([Supported versions](getting-started.md#supported-versions)).
 
-- `geforce-sriov status` lists the GPUs of this host and says when one is not in the device table. [Rows](#rows) lists every row with its
-  device ID, die, name and generation.
-- Each row carries the positions of the hidden capabilities that its card has. Laptop and embedded rows use the positions of their generation ([Laptop support](laptops.md#ampere-and-ada-laptop-gpus)).
-  The kernel module re-reads and validates each header on the running card. It does nothing if the header does not match.
+- The PCI bus-ops helper (`geforce_sriov.ko`) re-validates every PCI capability header (`0xBCC` SR-IOV, `0xC14` ARI, `0xC8` MSI-X on legacy Ampere/Ada) on the live card before touching config space.
+- Per-card mechanisms (hidden-cap reveal, identity rewrite, VF-count raise) are skipped automatically when the hardware already exposes them natively ([Mechanisms per GPU](configuration.md#mechanisms-per-gpu)).
+- Always choose vGPU profiles whose combined VRAM fits within your card's physical VRAM.
 
-> [!IMPORTANT]
-> Choose vGPU types that fit your card's physical VRAM. A [vGPU type](glossary.md#vgpu-type), also called a profile, has a fixed memory size, and the vGPUs you run at once must fit in the card's memory together. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) for the rule and the type list.
+Have one of these cards? Run `sudo geforce-sriov report` and file a [compatibility report](compatibility.md) whether it works or not.
 
-If you have a card from this table, please submit a
-[compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml),
-whether it works or not.
+## Unlisted cards (D193)
 
-## Combining generations
+The device table is not a hard allowlist. Any NVIDIA GPU not in the 217-row table is inferred from its PCI device ID range:
 
-Ampere, Ada and Blackwell cards can share one host. All of them use the same host driver path.
-Select up to 32 cards, with one `--device` per card.
-Each card uses its generation's target, and `activate` and `check` process every selected card.
-Select every card you use.
-
-Rules that apply to every combination:
-
-- One host module serves all cards, so it includes every revision that any selected generation needs ([Which revisions to make](driver-patch.md#which-revisions-to-make)). Loading `nvidia` binds
-  every NVIDIA card on the host that no other driver holds, so select every card you will use.
-- The rebuilt `nvidia.ko` applies to every card bound to it, selected or not.
-- Its VF-count revision forces 4 virtual functions on every Turing, Ampere and Ada card bound to it, whatever its row. Each virtual function ([VF](glossary.md#vf)) serves one vGPU.
-- The default VF count is 4 on every generation, or fewer when the card's memory holds fewer vGPUs of the card's type.
-- Ampere and Ada cards present at most 4 VFs, because the GPU decodes function numbers 0 to 7 only. A global `vfs` above 4 is refused when an Ampere or Ada card is selected, and the message names ARI. A Blackwell card decodes ARI function numbers and presents up to 16 VFs.
-- Every card takes one vGPU size for all its VFs, unless you give each VF its own type with `vf_types.ADDRESS`. A card the host uses (the host display on it, or host CUDA) takes one size only ([Mixed sizes](configuration.md#mixed-sizes)).
-- The selection, `bdfs`, limits what the kernel module presents for SR-IOV. It also limits the identity hook
-  and `activate`. NVIDIA's driver still binds a card outside the selection, but nothing activates it. The exception is a card outside the device table that NVIDIA's driver cannot start. See [A GPU that NVIDIA's driver cannot start](host.md#a-gpu-that-nvidias-driver-cannot-start).
-- `status` and `install --dry-run` print one note (INFO) when a selection holds two generations. Nothing refuses the selection itself.
-- `setup --type N` is refused when the selection holds two generations, because type IDs differ per generation. It is also refused with exit 3 when a selected card does not offer that type. Omit it to give each card its default type, the largest type that lets all of its VFs run at the same time ([The default type](configuration.md#the-default-type)). To choose a type for one card, use `setup --type ADDRESS=N`, which sets `type.ADDRESS`.
-- `activate` restarts NVIDIA's daemons for the whole host, so it refuses while a GPU outside `bdfs`
-  has VFs.
-
-See [Ampere](ampere.md#with-the-other-generation), [Ada](ada.md#with-the-other-generation) and [Blackwell](blackwell.md#with-other-cards) for how startup works on a mixed host. [Performance](performance.md#the-host-and-the-vms-share-one-card) has a screenshot of a Proxmox VE host with vGPU processes.
-
-See [the technical reference](technical-reference.md#multiple-gpus-and-pci-topology) for host layouts such as switches, shared buses, IOMMU groups and BAR space.
-
-## Rows
-
-| Device | Die | Product | Generation |
+| PCI device ID range | Inferred generation | Max VFs | Target |
 |---|---|---|---|
-| `2203` | GA102 | GeForce RTX 3090 Ti | Ampere |
-| `2204` | GA102 | GeForce RTX 3090 | Ampere |
-| `2206` | GA102 | GeForce RTX 3080 | Ampere |
-| `2208` | GA102 | GeForce RTX 3080 Ti | Ampere |
-| `220a` | GA102 | GeForce RTX 3080 12GB | Ampere |
-| `2216` | GA102 | GeForce RTX 3080 LHR | Ampere |
-| `2482` | GA104 | GeForce RTX 3070 Ti | Ampere |
-| `2484` | GA104 | GeForce RTX 3070 | Ampere |
-| `2486` | GA104 | GeForce RTX 3060 Ti | Ampere |
-| `2487` | GA104 | GeForce RTX 3060 | Ampere |
-| `2488` | GA104 | GeForce RTX 3070 LHR | Ampere |
-| `2489` | GA104 | GeForce RTX 3060 Ti LHR | Ampere |
-| `249c` | GA104 | GeForce RTX 3080 Laptop GPU | Ampere |
-| `249d` | GA104 | GeForce RTX 3070 Laptop GPU | Ampere |
-| `24a0` | GA104 | GeForce RTX 3070 Ti Laptop GPU | Ampere |
-| `24b0` | GA104 | RTX A4000 | Ampere |
-| `24b6` | GA104 | RTX A5000 Laptop GPU | Ampere |
-| `24b7` | GA104 | RTX A4000 Mobile | Ampere |
-| `24b8` | GA104 | RTX A3000 Mobile | Ampere |
-| `24b9` | GA104 | RTX A3000 12GB Laptop GPU | Ampere |
-| `24ba` | GA104 | RTX A4500 Laptop GPU | Ampere |
-| `24bb` | GA104 | RTX A3000 Laptop GPU | Ampere |
-| `24dc` | GA104 | GeForce RTX 3080 Laptop GPU | Ampere |
-| `24dd` | GA104 | GeForce RTX 3070 Laptop GPU | Ampere |
-| `24e0` | GA104 | GeForce RTX 3070 Ti Laptop GPU | Ampere |
-| `2503` | GA106 | GeForce RTX 3060 | Ampere |
-| `2504` | GA106 | GeForce RTX 3060 LHR | Ampere |
-| `2507` | GA106 | GeForce RTX 3050 | Ampere |
-| `2520` | GA106 | GeForce RTX 3060 Laptop GPU | Ampere |
-| `2523` | GA106 | GeForce RTX 3050 Ti Laptop GPU | Ampere |
-| `2544` | GA106 | GeForce RTX 3060 | Ampere |
-| `2560` | GA106 | GeForce RTX 3060 Laptop GPU | Ampere |
-| `2563` | GA106 | GeForce RTX 3050 Ti Mobile / Max-Q | Ampere |
-| `2571` | GA106 | RTX A2000 12GB | Ampere |
-| `2582` | GA107 | GeForce RTX 3050 8GB | Ampere |
-| `2584` | GA107 | GeForce RTX 3050 6GB | Ampere |
-| `25a0` | GA107 | GeForce RTX 3050 Ti Laptop GPU | Ampere |
-| `25a2` | GA107 | GeForce RTX 3050 Laptop GPU | Ampere |
-| `25a5` | GA107 | GeForce RTX 3050 Mobile | Ampere |
-| `25a6` | GA107 | GeForce MX570 | Ampere |
-| `25a7` | GA107 | GeForce MX570 | Ampere |
-| `25a9` | GA107 | GeForce RTX 2050 | Ampere |
-| `25ab` | GA107 | GeForce RTX 3050 4GB Laptop GPU | Ampere |
-| `25ac` | GA107 | GeForce RTX 3050 6GB Laptop GPU | Ampere |
-| `25ad` | GA107 | GeForce RTX 2050 | Ampere |
-| `25b8` | GA107 | RTX A2000 Mobile | Ampere |
-| `25b9` | GA107 | RTX A1000 Laptop GPU | Ampere |
-| `25ba` | GA107 | RTX A2000 8GB Laptop GPU | Ampere |
-| `25bb` | GA107 | RTX A500 Laptop GPU | Ampere |
-| `25bc` | GA107 | RTX A1000 6GB Laptop GPU | Ampere |
-| `25bd` | GA107 | RTX A500 Laptop GPU | Ampere |
-| `25e0` | GA107 | GeForce RTX 3050 Ti Mobile | Ampere |
-| `25e2` | GA107 | GeForce RTX 3050 Mobile | Ampere |
-| `25e5` | GA107 | GeForce RTX 3050 Mobile | Ampere |
-| `25ec` | GA107 | GeForce RTX 3050 6GB Laptop GPU | Ampere |
-| `25ed` | GA107 | GeForce RTX 2050 | Ampere |
-| `25f9` | GA107 | RTX A1000 Embedded GPU | Ampere |
-| `25fa` | GA107 | RTX A2000 Embedded GPU | Ampere |
-| `25fb` | GA107 | RTX A500 Embedded GPU | Ampere |
-| `2684` | AD102 | GeForce RTX 4090 | Ada |
-| `2685` | AD102 | GeForce RTX 4090 D | Ada |
-| `2689` | AD102 | GeForce RTX 4070 Ti SUPER | Ada |
-| `2702` | AD103 | GeForce RTX 4080 SUPER | Ada |
-| `2704` | AD103 | GeForce RTX 4080 | Ada |
-| `2705` | AD103 | GeForce RTX 4070 Ti SUPER | Ada |
-| `2709` | AD103 | GeForce RTX 4070 | Ada |
-| `2717` | AD103 | GeForce RTX 4090 Laptop GPU | Ada |
-| `2730` | AD103 | RTX 5000 Ada Generation Laptop GPU | Ada |
-| `2757` | AD103 | GeForce RTX 4090 Laptop GPU | Ada |
-| `2770` | AD103 | RTX 5000 Ada Generation Embedded GPU | Ada |
-| `2782` | AD104 | GeForce RTX 4070 Ti | Ada |
-| `2783` | AD104 | GeForce RTX 4070 SUPER | Ada |
-| `2786` | AD104 | GeForce RTX 4070 | Ada |
-| `2788` | AD104 | GeForce RTX 4060 Ti | Ada |
-| `27a0` | AD104 | GeForce RTX 4080 Max-Q / Mobile | Ada |
-| `27b1` | AD104 | RTX 4500 Ada Generation | Ada |
-| `27b2` | AD104 | RTX 4000 Ada Generation | Ada |
-| `27ba` | AD104 | RTX 4000 Ada Generation Laptop GPU | Ada |
-| `27bb` | AD104 | RTX 3500 Ada Generation Laptop GPU | Ada |
-| `27e0` | AD104 | GeForce RTX 4080 Laptop GPU | Ada |
-| `27fb` | AD104 | RTX 3500 Ada Generation Embedded GPU | Ada |
-| `2803` | AD106 | GeForce RTX 4060 Ti | Ada |
-| `2805` | AD106 | GeForce RTX 4060 Ti 16GB | Ada |
-| `2820` | AD106 | GeForce RTX 4070 Laptop GPU | Ada |
-| `2838` | AD106 | RTX 3000 Ada Generation Laptop GPU | Ada |
-| `2860` | AD106 | GeForce RTX 4070 Laptop GPU | Ada |
-| `2882` | AD107 | GeForce RTX 4060 | Ada |
-| `28a0` | AD107 | GeForce RTX 4060 Laptop GPU | Ada |
-| `28a1` | AD107 | GeForce RTX 4050 Laptop GPU | Ada |
-| `28b0` | AD107 | RTX 2000 / 2000E Ada Generation | Ada |
-| `28b8` | AD107 | RTX 2000 Ada Laptop GPU | Ada |
-| `28b9` | AD107 | RTX 1000 Ada Generation Laptop GPU | Ada |
-| `28ba` | AD107 | RTX 500 Ada Generation Laptop GPU | Ada |
-| `28bb` | AD107 | RTX 500 Ada Generation Laptop GPU | Ada |
-| `28e0` | AD107 | GeForce RTX 4060 Laptop GPU | Ada |
-| `28e1` | AD107 | GeForce RTX 4050 Laptop GPU | Ada |
-| `28e3` | AD107 | GeForce RTX 3050 A Laptop GPU | Ada |
-| `2b85` | GB202 | GeForce RTX 5090 | Blackwell |
-| `2b87` | GB202 | GeForce RTX 5090 D | Blackwell |
-| `2b8c` | GB202 | GeForce RTX 5090 D v2 | Blackwell |
-| `2bb1` | GB202GL | RTX PRO 6000 Blackwell Workstation Edition | Blackwell |
-| `2bb4` | GB202GL | RTX PRO 6000 Blackwell Max-Q Workstation Edition | Blackwell |
-| `2c02` | GB203 | GeForce RTX 5080 | Blackwell |
-| `2c05` | GB203 | GeForce RTX 5070 Ti | Blackwell |
-| `2c18` | GB203M | GeForce RTX 5090 Laptop GPU | Blackwell |
-| `2c19` | GB203M | GeForce RTX 5080 Laptop GPU | Blackwell |
-| `2c31` | GB203GL | RTX PRO 4500 Blackwell | Blackwell |
-| `2c33` | GB203GL | RTX PRO 4000 Blackwell SFF Edition | Blackwell |
-| `2c34` | GB203GL | RTX PRO 4000 Blackwell | Blackwell |
-| `2c38` | GB203GLM | RTX PRO 5000 Blackwell Generation Laptop GPU | Blackwell |
-| `2c39` | GB203GLM | RTX PRO 4000 Blackwell Generation Laptop GPU | Blackwell |
-| `2c58` | GB203M | GeForce RTX 5090 Laptop GPU | Blackwell |
-| `2c59` | GB203M | GeForce RTX 5080 Laptop GPU | Blackwell |
-| `2c77` | GB203GLM | RTX PRO 5000 Blackwell Embedded GPU | Blackwell |
-| `2c79` | GB203GLM | RTX PRO 4000 Blackwell Embedded GPU | Blackwell |
-| `2d04` | GB206 | GeForce RTX 5060 Ti | Blackwell |
-| `2d05` | GB206 | GeForce RTX 5060 | Blackwell |
-| `2d18` | GB206M | GeForce RTX 5070 Laptop GPU | Blackwell |
-| `2d19` | GB206M | GeForce RTX 5060 Laptop GPU | Blackwell |
-| `2d30` | GB206GL | RTX PRO 2000 Blackwell | Blackwell |
-| `2d39` | GB206GLM | RTX PRO 2000 Blackwell Generation Laptop GPU | Blackwell |
-| `2d58` | GB206M | GeForce RTX 5070 Laptop GPU | Blackwell |
-| `2d59` | GB206M | GeForce RTX 5060 Laptop GPU | Blackwell |
-| `2d79` | GB206GLM | RTX PRO 2000 Blackwell Embedded GPU | Blackwell |
-| `2d83` | GB207 | GeForce RTX 5050 | Blackwell |
-| `2d98` | GB207M | GeForce RTX 5050 Laptop GPU | Blackwell |
-| `2db8` | GB207GLM | RTX PRO 1000 Blackwell Generation Laptop GPU | Blackwell |
-| `2db9` | GB207GLM | RTX PRO 500 Blackwell Generation Laptop GPU | Blackwell |
-| `2dd8` | GB207M | GeForce RTX 5050 Laptop GPU | Blackwell |
-| `2df9` | GB207GLM | RTX PRO 500 Blackwell Embedded GPU | Blackwell |
-| `2f04` | GB205 | GeForce RTX 5070 | Blackwell |
-| `2f18` | GB205M | GeForce RTX 5070 Ti Laptop GPU | Blackwell |
-| `2f38` | GB205GLM | RTX PRO 3000 Blackwell Generation Laptop GPU | Blackwell |
-| `2f58` | GB205M | GeForce RTX 5070 Ti Laptop GPU | Blackwell |
+| `10de:2200` to `10de:25ff` | Ampere | 16 native (32 helper; 4 legacy) | RTX A6000 (`10de:2230`) |
+| `10de:2600` to `10de:28ff` | Ada | 32 via ARI (4 legacy) | RTX 6000 Ada (`10de:26b1`) |
+| `10de:2b00` to `10de:2fff` | Blackwell | 32 | RTX PRO 6000 Blackwell (`10de:2bb5`) |
 
-The Ampere and Ada desktop workstation rows are `24b0`, `2571`, `27b1`, `27b2` and `28b0`. They carry the same hidden SR-IOV block as the GeForce cards of their generation and are handled the same way.
-The laptop and embedded rows, including workstation parts, take the same path with added power guards. See [Laptop support](laptops.md).
-See [Ada](ada.md) for the Ada rows and [Blackwell](blackwell.md) for the Blackwell rows.
-The Blackwell rows that name a laptop, mobile or embedded part take the laptop path with its power guards. If a card from any Blackwell row shows no SR-IOV capability, the tools refuse it when you select it.
+IDs between ranges fall into the next generation above (and above `2fff` into Blackwell). `geforce_sriov.ko`, the identity hook, `activate`, `status`, and `check` log a warning (`10de:XXXX is not in the tested list; it is treated as GENERATION`) and still validate all hardware headers safely.
 
-## Capability positions per generation
+## Mixing generations on one host
 
-The kernel module exposes capabilities that the card hides in its PCI config space.
-The table lists their positions and the register bit that hides MSI-X.
+Ampere, Ada, and Blackwell GPUs can run together in the same server (up to 32 selected GPUs):
 
-| Generation | SR-IOV | ARI | MSI-X | MSI-X hide bit |
+- One patched `nvidia.ko` serves all selected generations at once.
+- Pass `--gpu <BDF>` for each card if you only want a subset of GPUs selected.
+- Use per-GPU flags for profiles and VF counts (`--type <BDF>=<ID>`, `--vfs <BDF>=N`) because vGPU type IDs differ per generation and per-card VRAM limits vary.
+- Leave unselected GPUs for full PCIe passthrough via `vfio-pci` (`driver_override` udev rule). See [Unselected NVIDIA GPUs](host.md#unselected-nvidia-gpus).
+
+## Full device table (217 GPUs)
+
+Synced directly with `include/gs_devices.h` and `geforce-sriov devices --supported`:
+
+<details>
+<summary>Click to expand all 217 listed NVIDIA GPUs</summary>
+
+| PCI ID | Generation | Die | Form | Model |
 |---|---|---|---|---|
-| Ampere | hidden at `0xBCC` (TotalVFs 16, first VF offset 4, stride 1) | hidden at `0xC14` | `0xC8` | `0x41C` bit 29 |
-| Ada | hidden at `0xBCC` (first VF offset 4, stride 1) | hidden at `0xC14` | `0xC8` | `0x41C` bit 29 |
-| Blackwell | in the standard capability list | in the standard capability list | in the standard capability list | none |
+| `10de:2200` | Ampere | GA102 | desktop | GA102 |
+| `10de:2203` | Ampere | GA102 | desktop | GeForce RTX 3090 Ti |
+| `10de:2204` | Ampere | GA102 | desktop | GeForce RTX 3090 |
+| `10de:2205` | Ampere | GA102 | desktop | GeForce RTX 3080 Ti 20GB |
+| `10de:2206` | Ampere | GA102 | desktop | GeForce RTX 3080 |
+| `10de:2207` | Ampere | GA102 | desktop | GeForce RTX 3070 Ti |
+| `10de:2208` | Ampere | GA102 | desktop | GeForce RTX 3080 Ti |
+| `10de:220a` | Ampere | GA102 | desktop | GeForce RTX 3080 12GB |
+| `10de:220d` | Ampere | GA102 | desktop | CMP 90HX |
+| `10de:2216` | Ampere | GA102 | desktop | GeForce RTX 3080 LHR |
+| `10de:222b` | Ampere | GA102 | desktop | GeForce RTX 3090 Engineering Sample |
+| `10de:222f` | Ampere | GA102 | desktop | GeForce RTX 3080 11GB / 12GB Engineering Sample |
+| `10de:2230` | Ampere | GA102GL | desktop | RTX A6000 |
+| `10de:2231` | Ampere | GA102GL | desktop | RTX A5000 |
+| `10de:2232` | Ampere | GA102GL | desktop | RTX A4500 |
+| `10de:2233` | Ampere | GA102GL | desktop | RTX A5500 |
+| `10de:2235` | Ampere | GA102GL | desktop | A40 |
+| `10de:2236` | Ampere | GA102GL | desktop | A10 |
+| `10de:2237` | Ampere | GA102GL | desktop | A10G |
+| `10de:2238` | Ampere | GA102GL | desktop | A10M |
+| `10de:223f` | Ampere | GA102GL | desktop | GA102GL |
+| `10de:2414` | Ampere | GA103 | desktop | GeForce RTX 3060 Ti |
+| `10de:2480` | Ampere | GA104 | desktop | Reserved Dev ID A |
+| `10de:2482` | Ampere | GA104 | desktop | GeForce RTX 3070 Ti |
+| `10de:2483` | Ampere | GA104 | desktop | GA104 |
+| `10de:2484` | Ampere | GA104 | desktop | GeForce RTX 3070 |
+| `10de:2486` | Ampere | GA104 | desktop | GeForce RTX 3060 Ti |
+| `10de:2487` | Ampere | GA104 | desktop | GeForce RTX 3060 |
+| `10de:2488` | Ampere | GA104 | desktop | GeForce RTX 3070 LHR |
+| `10de:2489` | Ampere | GA104 | desktop | GeForce RTX 3060 Ti LHR |
+| `10de:248a` | Ampere | GA104 | desktop | CMP 70HX |
+| `10de:248c` | Ampere | GA104 | desktop | GeForce RTX 3070 Ti |
+| `10de:248d` | Ampere | GA104 | desktop | GeForce RTX 3070 |
+| `10de:248e` | Ampere | GA104 | desktop | GeForce RTX 3060 Ti |
+| `10de:249c` | Ampere | GA104 | laptop | GeForce RTX 3080 Laptop GPU |
+| `10de:249d` | Ampere | GA104 | laptop | GeForce RTX 3070 Laptop GPU |
+| `10de:24a0` | Ampere | GA104 | laptop | GeForce RTX 3070 Ti Laptop GPU |
+| `10de:24ac` | Ampere | GA104 | desktop | GeForce RTX 30x0 Engineering Sample |
+| `10de:24ad` | Ampere | GA104 | desktop | GeForce RTX 3060 Engineering Sample |
+| `10de:24af` | Ampere | GA104 | desktop | GeForce RTX 3070 Engineering Sample |
+| `10de:24b0` | Ampere | GA104 | desktop | RTX A4000 |
+| `10de:24b1` | Ampere | GA104GL | desktop | RTX A4000H |
+| `10de:24b6` | Ampere | GA104 | laptop | RTX A5000 Laptop GPU |
+| `10de:24bf` | Ampere | GA104 | desktop | GeForce RTX 3070 Engineering Sample |
+| `10de:24c0` | Ampere | GA104 | desktop | Initial Dev ID B |
+| `10de:24c7` | Ampere | GA104 | desktop | GeForce RTX 3060 8GB |
+| `10de:24c8` | Ampere | GA104 | desktop | GeForce RTX 3070 GDDR6X |
+| `10de:24c9` | Ampere | GA104 | desktop | GeForce RTX 3060 Ti GDDR6X |
+| `10de:24dc` | Ampere | GA104 | laptop | GeForce RTX 3080 Laptop GPU |
+| `10de:24dd` | Ampere | GA104 | laptop | GeForce RTX 3070 Laptop GPU |
+| `10de:24e0` | Ampere | GA104 | laptop | GeForce RTX 3070 Ti Laptop GPU |
+| `10de:2501` | Ampere | GA106 | desktop | GeForce RTX 3060 |
+| `10de:2503` | Ampere | GA106 | desktop | GeForce RTX 3060 |
+| `10de:2504` | Ampere | GA106 | desktop | GeForce RTX 3060 LHR |
+| `10de:2505` | Ampere | GA106 | desktop | GA106 |
+| `10de:2507` | Ampere | GA106 | desktop | GeForce RTX 3050 |
+| `10de:2508` | Ampere | GA106 | desktop | GeForce RTX 3050 OEM |
+| `10de:2509` | Ampere | GA106 | desktop | GeForce RTX 3060 12GB Rev. 2 |
+| `10de:2520` | Ampere | GA106 | laptop | GeForce RTX 3060 Laptop GPU |
+| `10de:2523` | Ampere | GA106 | laptop | GeForce RTX 3050 Ti Laptop GPU |
+| `10de:252f` | Ampere | GA106 | desktop | GeForce RTX 3060 Engineering Sample |
+| `10de:2531` | Ampere | GA106 | desktop | RTX A2000 |
+| `10de:2544` | Ampere | GA106 | desktop | GeForce RTX 3060 |
+| `10de:2560` | Ampere | GA106 | laptop | GeForce RTX 3060 Laptop GPU |
+| `10de:2571` | Ampere | GA106 | desktop | RTX A2000 12GB |
+| `10de:2582` | Ampere | GA107 | desktop | GeForce RTX 3050 8GB |
+| `10de:2583` | Ampere | GA107 | desktop | GeForce RTX 3050 4GB |
+| `10de:2584` | Ampere | GA107 | desktop | GeForce RTX 3050 6GB |
+| `10de:25a0` | Ampere | GA107 | laptop | GeForce RTX 3050 Ti Laptop GPU |
+| `10de:25a2` | Ampere | GA107 | laptop | GeForce RTX 3050 Laptop GPU |
+| `10de:25a3` | Ampere | GA107 | desktop | GA107 |
+| `10de:25a4` | Ampere | GA107 | desktop | GA107 |
+| `10de:25af` | Ampere | GA107 | desktop | GeForce RTX 3050 Engineering Sample |
+| `10de:25b0` | Ampere | GA107GL | desktop | RTX A1000 |
+| `10de:25b2` | Ampere | GA107GL | desktop | RTX A400 |
+| `10de:25b6` | Ampere | GA107GL | desktop | A2 / A16 |
+| `10de:25b9` | Ampere | GA107 | laptop | RTX A1000 Laptop GPU |
+| `10de:25ba` | Ampere | GA107 | laptop | RTX A2000 8GB Laptop GPU |
+| `10de:25ec` | Ampere | GA107 | laptop | GeForce RTX 3050 6GB Laptop GPU |
+| `10de:2681` | Ada | AD102 | desktop | RTX TITAN Ada |
+| `10de:2684` | Ada | AD102 | desktop | GeForce RTX 4090 |
+| `10de:2685` | Ada | AD102 | desktop | GeForce RTX 4090 D |
+| `10de:2689` | Ada | AD102 | desktop | GeForce RTX 4070 Ti SUPER |
+| `10de:26af` | Ada | AD102 | desktop | PG137 |
+| `10de:26b1` | Ada | AD102GL | desktop | RTX 6000 Ada Generation |
+| `10de:26b2` | Ada | AD102GL | desktop | RTX 5000 Ada Generation |
+| `10de:26b3` | Ada | AD102GL | desktop | RTX 5880 Ada Generation |
+| `10de:26b5` | Ada | AD102GL | desktop | L40 |
+| `10de:26b7` | Ada | AD102GL | desktop | L20 |
+| `10de:26b8` | Ada | AD102GL | desktop | L40G |
+| `10de:26b9` | Ada | AD102GL | desktop | L40S |
+| `10de:26ba` | Ada | AD102GL | desktop | L20 |
+| `10de:26bb` | Ada | AD102GL | desktop | L30 |
+| `10de:26f5` | Ada | AD102GL | desktop | L40 CNX |
+| `10de:2702` | Ada | AD103 | desktop | GeForce RTX 4080 SUPER |
+| `10de:2703` | Ada | AD103 | desktop | GeForce RTX 4080 SUPER |
+| `10de:2704` | Ada | AD103 | desktop | GeForce RTX 4080 |
+| `10de:2705` | Ada | AD103 | desktop | GeForce RTX 4070 Ti SUPER |
+| `10de:2709` | Ada | AD103 | desktop | GeForce RTX 4070 |
+| `10de:2717` | Ada | AD103 | laptop | GeForce RTX 4090 Laptop GPU |
+| `10de:2757` | Ada | AD103 | laptop | GeForce RTX 4090 Laptop GPU |
+| `10de:2782` | Ada | AD104 | desktop | GeForce RTX 4070 Ti |
+| `10de:2783` | Ada | AD104 | desktop | GeForce RTX 4070 SUPER |
+| `10de:2785` | Ada | AD104 | desktop | AC AD104 20GB |
+| `10de:2786` | Ada | AD104 | desktop | GeForce RTX 4070 |
+| `10de:2788` | Ada | AD104 | desktop | GeForce RTX 4060 Ti |
+| `10de:27b0` | Ada | AD104GL | desktop | RTX 4000 SFF Ada Generation |
+| `10de:27b1` | Ada | AD104 | desktop | RTX 4500 Ada Generation |
+| `10de:27b2` | Ada | AD104 | desktop | RTX 4000 Ada Generation |
+| `10de:27b6` | Ada | AD104GL | desktop | L2 |
+| `10de:27b7` | Ada | AD104GL | desktop | L16 |
+| `10de:27b8` | Ada | AD104GL | desktop | L4 |
+| `10de:27e0` | Ada | AD104 | laptop | GeForce RTX 4080 Laptop GPU |
+| `10de:2803` | Ada | AD106 | desktop | GeForce RTX 4060 Ti |
+| `10de:2805` | Ada | AD106 | desktop | GeForce RTX 4060 Ti 16GB |
+| `10de:2808` | Ada | AD106 | desktop | GeForce RTX 4060 |
+| `10de:2820` | Ada | AD106 | laptop | GeForce RTX 4070 Laptop GPU |
+| `10de:2860` | Ada | AD106 | laptop | GeForce RTX 4070 Laptop GPU |
+| `10de:2882` | Ada | AD107 | desktop | GeForce RTX 4060 |
+| `10de:28a0` | Ada | AD107 | laptop | GeForce RTX 4060 Laptop GPU |
+| `10de:28a1` | Ada | AD107 | laptop | GeForce RTX 4050 Laptop GPU |
+| `10de:28b0` | Ada | AD107 | desktop | RTX 2000 / 2000E Ada Generation |
+| `10de:28b8` | Ada | AD107 | laptop | RTX 2000 Ada Laptop GPU |
+| `10de:28e0` | Ada | AD107 | laptop | GeForce RTX 4060 Laptop GPU |
+| `10de:28e1` | Ada | AD107 | laptop | GeForce RTX 4050 Laptop GPU |
+| `10de:2420` | Ampere | GA103M | laptop | GeForce RTX 3080 Ti Mobile |
+| `10de:2438` | Ampere | GA103GLM | laptop | RTX A5500 Laptop GPU |
+| `10de:2460` | Ampere | GA103M | laptop | GeForce RTX 3080 Ti Laptop GPU |
+| `10de:249f` | Ampere | GA104M | laptop | GA104M |
+| `10de:24a4` | Ampere | GA104M | laptop | GA104M |
+| `10de:24b7` | Ampere | GA104 | laptop | RTX A4000 Mobile |
+| `10de:24b8` | Ampere | GA104 | laptop | RTX A3000 Mobile |
+| `10de:24b9` | Ampere | GA104 | laptop | RTX A3000 12GB Laptop GPU |
+| `10de:24ba` | Ampere | GA104 | laptop | RTX A4500 Laptop GPU |
+| `10de:24bb` | Ampere | GA104 | laptop | RTX A3000 Laptop GPU |
+| `10de:24df` | Ampere | GA104M | laptop | GA104M |
+| `10de:24fa` | Ampere | GA104 | laptop | RTX A4500 Embedded GPU |
+| `10de:2521` | Ampere | GA106M | laptop | GeForce RTX 3060 Laptop GPU |
+| `10de:2561` | Ampere | GA106M | laptop | GeForce RTX 3060 Laptop GPU |
+| `10de:2563` | Ampere | GA106 | laptop | GeForce RTX 3050 Ti Mobile / Max-Q |
+| `10de:25a5` | Ampere | GA107 | laptop | GeForce RTX 3050 Mobile |
+| `10de:25a6` | Ampere | GA107 | laptop | GeForce MX570 |
+| `10de:25a7` | Ampere | GA107 | laptop | GeForce MX570 |
+| `10de:25a9` | Ampere | GA107 | laptop | GeForce RTX 2050 |
+| `10de:25aa` | Ampere | GA107M | laptop | GeForce MX570 A |
+| `10de:25ab` | Ampere | GA107 | laptop | GeForce RTX 3050 4GB Laptop GPU |
+| `10de:25ac` | Ampere | GA107 | laptop | GeForce RTX 3050 6GB Laptop GPU |
+| `10de:25ad` | Ampere | GA107 | laptop | GeForce RTX 2050 |
+| `10de:25b5` | Ampere | GA107GLM | laptop | RTX A4 Mobile |
+| `10de:25b8` | Ampere | GA107 | laptop | RTX A2000 Mobile |
+| `10de:25bb` | Ampere | GA107 | laptop | RTX A500 Laptop GPU |
+| `10de:25bc` | Ampere | GA107 | laptop | RTX A1000 6GB Laptop GPU |
+| `10de:25bd` | Ampere | GA107 | laptop | RTX A500 Laptop GPU |
+| `10de:25e0` | Ampere | GA107 | laptop | GeForce RTX 3050 Ti Mobile |
+| `10de:25e2` | Ampere | GA107 | laptop | GeForce RTX 3050 Mobile |
+| `10de:25e5` | Ampere | GA107 | laptop | GeForce RTX 3050 Mobile |
+| `10de:25ed` | Ampere | GA107 | laptop | GeForce RTX 2050 |
+| `10de:25f9` | Ampere | GA107 | laptop | RTX A1000 Embedded GPU |
+| `10de:25fa` | Ampere | GA107 | laptop | RTX A2000 Embedded GPU |
+| `10de:25fb` | Ampere | GA107 | laptop | RTX A500 Embedded GPU |
+| `10de:2730` | Ada | AD103 | laptop | RTX 5000 Ada Generation Laptop GPU |
+| `10de:2770` | Ada | AD103 | laptop | RTX 5000 Ada Generation Embedded GPU |
+| `10de:27a0` | Ada | AD104 | laptop | GeForce RTX 4080 Max-Q / Mobile |
+| `10de:27ba` | Ada | AD104 | laptop | RTX 4000 Ada Generation Laptop GPU |
+| `10de:27bb` | Ada | AD104 | laptop | RTX 3500 Ada Generation Laptop GPU |
+| `10de:27fa` | Ada | AD104GLM | laptop | RTX 4000 Ada Generation Embedded GPU |
+| `10de:27fb` | Ada | AD104 | laptop | RTX 3500 Ada Generation Embedded GPU |
+| `10de:2822` | Ada | AD106M | laptop | GeForce RTX 3050 A Laptop GPU |
+| `10de:2838` | Ada | AD106 | laptop | RTX 3000 Ada Generation Laptop GPU |
+| `10de:2878` | Ada | AD106GLM | laptop | RTX 3000 Ada Generation Embedded GPU |
+| `10de:28a3` | Ada | AD107M | laptop | GeForce RTX 3050 A Laptop GPU |
+| `10de:28b9` | Ada | AD107 | laptop | RTX 1000 Ada Generation Laptop GPU |
+| `10de:28ba` | Ada | AD107 | laptop | RTX 500 Ada Generation Laptop GPU |
+| `10de:28bb` | Ada | AD107 | laptop | RTX 500 Ada Generation Laptop GPU |
+| `10de:28e3` | Ada | AD107 | laptop | GeForce RTX 3050 A Laptop GPU |
+| `10de:28f8` | Ada | AD107GLM | laptop | RTX 2000 Ada Generation Embedded GPU |
+| `10de:2b85` | Blackwell | GB202 | desktop | GeForce RTX 5090 |
+| `10de:2b87` | Blackwell | GB202 | desktop | GeForce RTX 5090 D |
+| `10de:2b8c` | Blackwell | GB202 | desktop | GeForce RTX 5090 D v2 |
+| `10de:2bb1` | Blackwell | GB202GL | desktop | RTX PRO 6000 Blackwell Workstation Edition |
+| `10de:2bb3` | Blackwell | GB202GL | desktop | RTX PRO 5000 Blackwell |
+| `10de:2bb4` | Blackwell | GB202GL | desktop | RTX PRO 6000 Blackwell Max-Q Workstation Edition |
+| `10de:2bb5` | Blackwell | GB202GL | desktop | RTX PRO 6000 Blackwell Server Edition |
+| `10de:2c02` | Blackwell | GB203 | desktop | GeForce RTX 5080 |
+| `10de:2c05` | Blackwell | GB203 | desktop | GeForce RTX 5070 Ti |
+| `10de:2c18` | Blackwell | GB203M | laptop | GeForce RTX 5090 Laptop GPU |
+| `10de:2c19` | Blackwell | GB203M | laptop | GeForce RTX 5080 Laptop GPU |
+| `10de:2c2c` | Blackwell | GB203 | desktop | GB6-256(N22W-ES-A1) |
+| `10de:2c31` | Blackwell | GB203GL | desktop | RTX PRO 4500 Blackwell |
+| `10de:2c33` | Blackwell | GB203GL | desktop | RTX PRO 4000 Blackwell SFF Edition |
+| `10de:2c34` | Blackwell | GB203GL | desktop | RTX PRO 4000 Blackwell |
+| `10de:2c38` | Blackwell | GB203GLM | laptop | RTX PRO 5000 Blackwell Generation Laptop GPU |
+| `10de:2c39` | Blackwell | GB203GLM | laptop | RTX PRO 4000 Blackwell Generation Laptop GPU |
+| `10de:2c58` | Blackwell | GB203M | laptop | GeForce RTX 5090 Laptop GPU |
+| `10de:2c59` | Blackwell | GB203M | laptop | GeForce RTX 5080 Laptop GPU |
+| `10de:2c77` | Blackwell | GB203GLM | laptop | RTX PRO 5000 Blackwell Embedded GPU |
+| `10de:2c79` | Blackwell | GB203GLM | laptop | RTX PRO 4000 Blackwell Embedded GPU |
+| `10de:2d04` | Blackwell | GB206 | desktop | GeForce RTX 5060 Ti |
+| `10de:2d05` | Blackwell | GB206 | desktop | GeForce RTX 5060 |
+| `10de:2d18` | Blackwell | GB206M | laptop | GeForce RTX 5070 Laptop GPU |
+| `10de:2d19` | Blackwell | GB206M | laptop | GeForce RTX 5060 Laptop GPU |
+| `10de:2d2c` | Blackwell | GB206 | desktop | GB6-128 (N22Y-ES-A1) |
+| `10de:2d30` | Blackwell | GB206GL | desktop | RTX PRO 2000 Blackwell |
+| `10de:2d39` | Blackwell | GB206GLM | laptop | RTX PRO 2000 Blackwell Generation Laptop GPU |
+| `10de:2d58` | Blackwell | GB206M | laptop | GeForce RTX 5070 Laptop GPU |
+| `10de:2d59` | Blackwell | GB206M | laptop | GeForce RTX 5060 Laptop GPU |
+| `10de:2d79` | Blackwell | GB206GLM | laptop | RTX PRO 2000 Blackwell Embedded GPU |
+| `10de:2d83` | Blackwell | GB207 | desktop | GeForce RTX 5050 |
+| `10de:2d98` | Blackwell | GB207M | laptop | GeForce RTX 5050 Laptop GPU |
+| `10de:2db8` | Blackwell | GB207GLM | laptop | RTX PRO 1000 Blackwell Generation Laptop GPU |
+| `10de:2db9` | Blackwell | GB207GLM | laptop | RTX PRO 500 Blackwell Generation Laptop GPU |
+| `10de:2dd8` | Blackwell | GB207M | laptop | GeForce RTX 5050 Laptop GPU |
+| `10de:2df9` | Blackwell | GB207GLM | laptop | RTX PRO 500 Blackwell Embedded GPU |
+| `10de:2f04` | Blackwell | GB205 | desktop | GeForce RTX 5070 |
+| `10de:2f18` | Blackwell | GB205M | laptop | GeForce RTX 5070 Ti Laptop GPU |
+| `10de:2f38` | Blackwell | GB205GLM | laptop | RTX PRO 3000 Blackwell Generation Laptop GPU |
+| `10de:2f58` | Blackwell | GB205M | laptop | GeForce RTX 5070 Ti Laptop GPU |
 
-TotalVFs is 1 on most Ada cards and 16 on the RTX 2000 / 2000E Ada Generation (`28b0`).
-On Ada, the VF-count revision of the host module makes NVIDIA's driver report 4.
-
-A Blackwell card shows its own TotalVFs in the standard capability list. The livepatch module `geforce_sriov` raises it for the kernel when the card can present more VFs ([More than one VF per card](blackwell.md#more-than-one-vf-per-card)).
-
-The VF count is a standard SR-IOV setting.
-Set it with `sudo geforce-sriov setup` or with `vfs.ADDRESS=N` in the config: 1 to 4 on Ampere and Ada, 1 to 16 on Blackwell. The default is 4, or fewer when the card's memory holds fewer vGPUs of the card's type.
-If the card has no enabled VFs, `activate` enables every presented VF.
-
-- ARI and MSI-X are on by default (`setup --ari=on|off`, `--msix=on|off`). The switches apply to Ampere and Ada cards, which hide ARI and MSI-X on their VFs. A Blackwell card shows both itself, so they do not change it.
-- On Ampere and Ada, ARI is enabled in software: the module presents the card's ARI capability and turns on ARI forwarding in the bridge above it. The card does not answer functions above 7.
-- A Blackwell card decodes ARI function numbers behind a port that forwards ARI. The livepatch module raises its VF count when it loads, so a new Blackwell count needs a reboot. A higher count set in the config file by hand also needs `sudo geforce-sriov rebuild` before the reboot; `setup` does it itself.
-- On an Ada card that reports 1, `status` and `install --dry-run` report the hardware default of 1 and the count that geforce-sriov presents, 4 by default.
-
-The module also checks each card's reported first VF offset and stride.
-The module refuses to load, or the kernel sets up no SR-IOV on that card, when:
-
-- a VF would land on the card's own function, or two VFs would share a function
-- a VF would land beyond function 7 or on a function another device already uses
-- the card's NumVFs register does not read back the value the kernel wrote during setup
-
-## Excluded
-
-- Turing and earlier: NVIDIA does not support SR-IOV on Turing or earlier generations
-  ([NVIDIA's list of supported platforms](https://docs.nvidia.com/vgpu/19.0/grid-vgpu-release-notes-red-hat-el-kvm/validated-platforms.html)).
-  For these cards, use [polloloco/vgpu-proxmox](https://gitlab.com/polloloco/vgpu-proxmox).
-- Other professional cards: they have NVIDIA's own vGPU support and are not in the device table, so
-  no component presents or activates them. The rebuilt `nvidia.ko` still applies to them
-  when they are bound to `nvidia`.
+</details>

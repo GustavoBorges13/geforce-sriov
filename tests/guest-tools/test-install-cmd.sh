@@ -42,7 +42,7 @@ run=$(sed -n '/^:run/,$p' "$cmd")
 if grep -q '^set "GS_HERE=%~dp0"' "$cmd" && printf '%s\n' "$run" | grep -q '"%GS_HERE%windows\\install.ps1"'; then ok "install.cmd runs install.ps1 from the folder it read before parsing its arguments"
 else bad "install.cmd runs install.ps1 from the folder it read before parsing its arguments"; fi
 
-for pair in '/keepdriver -KeepDriver' '/allowdriverupdates -AllowDriverUpdates' '/existing:patch -Existing patch' '/existing:replace -Existing replace' '/uninstall -Uninstall'; do
+for pair in '/keepdriver -KeepDriver' '/allowdriverupdates -AllowDriverUpdates' '/forcepatch -ForcePatch' '/existing:patch -Existing patch' '/existing:replace -Existing replace' '/uninstall -Uninstall'; do
 	flag=${pair%% *} arg=${pair#* }
 	if grep -qF "if /i \"%~1\"==\"$flag\" set \"GS_ARGS=%GS_ARGS% $arg\"" "$cmd"; then ok "install.cmd passes $flag to install.ps1 as $arg"
 	else bad "install.cmd passes $flag to install.ps1 as $arg"; fi
@@ -54,7 +54,7 @@ known=$(grep -m1 'for %%O in (' "$cmd" | sed 's/.*for %%O in (\([^)]*\)).*/\1/')
 check=$(line 'if not defined GS_OK goto usage' "$cmd")
 pass=$(line 'if /i "%~1"=="/yes" (set' "$cmd")
 usage=$(sed -n '/^:usage$/,/^:run$/p' "$cmd")
-if [ "$known" = "/yes /uninstall /keepdriver /allowdriverupdates /existing:patch /existing:replace" ] && [ -n "$check" ] && [ -n "$pass" ] &&
+if [ "$known" = "/yes /uninstall /keepdriver /allowdriverupdates /forcepatch /existing:patch /existing:replace" ] && [ -n "$check" ] && [ -n "$pass" ] &&
 	[ "$check" -lt "$pass" ] && printf '%s\n' "$usage" | grep -q '^echo usage: install.cmd' &&
 	printf '%s\n' "$usage" | grep -q '^exit /b 2$'; then ok "install.cmd refuses an unknown option with the usage line and exit 2"
 else bad "install.cmd refuses an unknown option with the usage line and exit 2"; fi
@@ -64,10 +64,12 @@ checks=$(sed -n '/^:check$/,/^:usage$/p' "$cmd")
 if grep -q '^if "%~1"=="" goto check$' "$cmd" &&
 	grep -qF 'if /i "%~1"=="/uninstall" set GS_UN=1' "$cmd" && grep -qF 'if /i "%~1"=="/keepdriver" set GS_KEEP=1' "$cmd" &&
 	grep -qF 'if /i "%~1"=="/existing:patch" set GS_EXISTING=1' "$cmd" && grep -qF 'if /i "%~1"=="/existing:replace" set GS_EXISTING=1' "$cmd" &&
+	grep -qF 'if /i "%~1"=="/forcepatch" set GS_FORCE=1' "$cmd" &&
 	printf '%s\n' "$checks" | grep -qxF 'if defined GS_UN if defined GS_EXISTING goto usage' &&
+	printf '%s\n' "$checks" | grep -qxF 'if defined GS_UN if defined GS_FORCE goto usage' &&
 	printf '%s\n' "$checks" | grep -qxF 'if defined GS_KEEP if not defined GS_UN goto usage' &&
-	printf '%s\n' "$checks" | grep -qx 'goto run'; then ok "install.cmd refuses /existing with /uninstall and /keepdriver without /uninstall (usage, exit 2)"
-else bad "install.cmd refuses /existing with /uninstall and /keepdriver without /uninstall (usage, exit 2)"; fi
+	printf '%s\n' "$checks" | grep -qx 'goto run'; then ok "install.cmd refuses /existing or /forcepatch with /uninstall and /keepdriver without /uninstall (usage, exit 2)"
+else bad "install.cmd refuses /existing or /forcepatch with /uninstall and /keepdriver without /uninstall (usage, exit 2)"; fi
 
 [ "$fail" = 0 ] || { echo "install cmd: FAILED"; exit 1; }
 echo "install cmd: all passed"

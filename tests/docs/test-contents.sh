@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Docs contents check: a long page (docs/*.md and hook/README.md with more than 4 second-level
+# Docs contents check: a long page (docs/*.md with more than 4 second-level
 # sections or more than 150 lines) must have a "## Contents" section as its first second-level
 # section, and the entries of its list must be the page's other "##" headings, in order, each
 # linked to that heading's anchor (GitHub's slug rules). A short page needs none, and one that
@@ -15,7 +15,7 @@ command -v python3 >/dev/null 2>&1 || { echo "docs contents: python3 not found" 
 exec python3 - <<'PY'
 import glob, os, re, sys
 
-pages = sorted(glob.glob("docs/*.md")) + ["hook/README.md"]
+pages = sorted(glob.glob("docs/*.md"))
 pages = [p for p in pages if os.path.isfile(p)]
 MAX_SECTIONS, MAX_LINES = 4, 150
 

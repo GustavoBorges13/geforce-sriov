@@ -1,142 +1,85 @@
 # Ada support
 
-Use this page for what is specific to an Ada card: how it is presented, how its VMs get video memory, how it comes up, and what its guests need.
+Details, VRAM placement modes, vGPU profiles, and screenshots for NVIDIA Ada Lovelace GPUs (GeForce RTX 40 series, RTX 2000-4500 Ada, and Ada laptops).
 
 ## Contents
 
 - [At a glance](#at-a-glance)
-- [How it works](#how-it-works)
+- [vGPU types](#vgpu-types)
 - [VM video memory](#vm-video-memory)
-- [Bring-up differences](#bring-up-differences)
-- [Guests and VMs](#guests-and-vms)
+- [Host and guest notes](#host-and-guest-notes)
 - [Screenshots](#screenshots)
-- [Known limits](#known-limits)
 
 ## At a glance
 
 | Item | Value |
 |---|---|
-| Device IDs | Every Ada row in [devices.md](devices.md#rows). Example card: `10de:2783` (RTX 4070 SUPER, AD104) |
-| Laptop GPUs | Supported through the same path as the desktop cards ([Laptop support](laptops.md)) |
-| Presented as | RTX 6000 Ada, `10de:26b1` |
-| VFs per card | 1 to 4, default 4, or fewer when the card's memory holds fewer vGPUs of its type ([VF](glossary.md#vf)) |
-| Host driver | Any 580.x vGPU host driver (NVIDIA vGPU software 19.x), run on the host CPU (`NVreg_EnableGpuFirmware=0`) |
-| vGPU plugin | The patched plugin copy that `install` makes from the stock plugin |
-| Host module | `nvidia.ko` built from the host driver's object with the scheduler, probe gate, VF count, type table acceptance and VM video memory revisions, and the display change when the host display is on an Ada boot GPU |
-| Guest setting | `RMSetVgpuGspPluginOffloadMode=0` |
-
-Every R580 build is supported: 580.x host drivers, with the guest drivers of the same NVIDIA vGPU software release. See [Supported versions](getting-started.md#supported-versions) for the recommended versions.
-
-## How it works
-
-NVIDIA's vGPU software does not list the GeForce cards and some workstation cards. geforce-sriov reveals the card's hidden SR-IOV virtual functions (VFs) and presents the card to NVIDIA's software as an RTX 6000 Ada, whatever its model. Most Ada cards report 1 VF. `install` makes NVIDIA's driver accept 4.
-
-- The identity hook presents the card as an RTX 6000 Ada.
-- NVIDIA's stock host module refuses Ada cards on a vGPU host. `install` removes that check, and the driver runs on the host CPU.
-- The scheduler change keeps guest GPU work from stalling. Ampere uses the same change.
-- The VM video memory changes size each VM's fixed slot as on NVIDIA's datacenter boards, or let a VM take free memory when the host uses the card. See [VM video memory](#vm-video-memory).
-
-See [Revisions](driver-patch.md#revisions) for the symbols, codes and byte details.
-
-With the default type on a 12 GB card (943, 3Q: the largest type that lets all four VFs run at the same time):
+| **Presented as** | RTX 6000 Ada (`10de:26b1`) |
+| **PCI ID range** | `10de:2600` to `10de:28ff` ([Supported cards](devices.md)) |
+| **VFs per card** | Up to 32 RM VFs with ARI active (`vf-count-cfg` + `geforce_sriov.ko`), bounded by VRAM and BAR space. Falls back to 1 to 4 VFs in legacy non-ARI mode (`--ari off` or without booter firmware) |
+| **PCI capabilities** | SR-IOV (`0xBCC`), ARI (`0xC14`), and VF BAR1 sizing are unlocked via local booter firmware in `/lib/firmware/geforce-sriov/booter/` (default `--ari on`). MSI-X (`0xC8`, hide bit `0x41C` bit 29) is relinked before rescan |
+| **VF Resizable BAR** | `64 MiB` to `32 GiB` per VF (`--vf-bar1 auto` default) |
+| **Tensor FP32 unlock** | Default ON (`--tensor-fp32 on`, `tensor_fp32=on`): pre-driver 2x FP32-accumulate Tensor Core rate via `0x0082381c`/`0x00823820`, surviving PF FLR across host and all vGPU VMs with zero RM edits |
+| **Host driver** | Any R580 (`580.x`) or R620 (`620.x`) proprietary vGPU host driver in CPU-RM mode (`NVreg_EnableGpuFirmware=0`) |
+| **Guest setting** | `RMSetVgpuGspPluginOffloadMode=0` (Ada-only Linux guests omit the Blackwell-only `Rm4598628` dword; applied automatically by guest tools) |
 
 ```mermaid
-flowchart TD
-    card["Ada card"] -->|Presented as| identity["RTX 6000 Ada · 10de:26b1"]
-    identity --> host["Patched host module and plugin"]
-    host --> vfs["Four VFs · type 943"]
-    vfs --> guests["VFIO guests · 3 GiB each"]
+flowchart LR
+    C["Ada GPU"] -->|"ARI booter unlock<br/>+ geforce_sriov.ko"| SR["Standard SR-IOV + ARI + MSI-X"]
+    SR -->|"libgeforce_sriov.so"| ID["RTX 6000 Ada (10de:26b1)"]
+    ID --> VF["Up to 32 VFs via ARI<br/>(4 in legacy mode)"] --> VM["Linux / Windows VMs"]
 ```
 
-### With the other generation
+## vGPU types
 
-An Ada card can share the host with Ampere and Blackwell cards. Select each card with its own `--device`. See [Combining generations](devices.md#combining-generations) for the rules.
+Ada cards expose RTX 6000 Ada profiles scaled to your card's physical VRAM (run `geforce-sriov vm types` to see the exact list). Q-series profiles:
 
-- One module and one plugin serve every generation.
-- `activate` refuses any plugin other than the patched copy that the build record names, NVIDIA's stock plugin included.
-- Each generation has its own type IDs. `type.ADDRESS` in the config sets the type of one card. Without it, each card gets its default type.
-- `setup --type N` is refused when the selection holds two generations, or when a selected card does not offer that type. Give each card its own type with `setup --type ADDRESS=N` instead.
-- The recovery rule is host-wide. If any card disappears from `lspci` or the host cannot be reached, power the whole machine off and on. See [The one rule](recovery.md#the-one-rule).
-
-<a id="choosing-a-profile"></a>
-### Choosing a vGPU type
-
-A vGPU type, also called a profile, sets how much of the card's memory each vGPU gets. The card offers the RTX 6000 Ada types. Its Q types are:
-
-| Type | Profile | Size |
-|---|---|---|
-| 941 | 1Q | 1 GiB |
-| 942 | 2Q | 2 GiB |
-| 943 | 3Q | 3 GiB |
-| 944 | 4Q | 4 GiB |
-| 945 | 6Q | 6 GiB |
-| 946 | 8Q | 8 GiB |
-| 947 | 12Q | 12 GiB |
-| 948 | 16Q | 16 GiB |
-| 949 | 24Q | 24 GiB |
-| 950 | 48Q | 48 GiB |
-
-The card also offers NVS-class types. NVIDIA's daemon offers only the types that fit the card's memory. Set the type with `sudo geforce-sriov setup --type ADDRESS=ID`, or with `type.ADDRESS` in the config. Every VF of the card gets it, unless you give each VF its own type with `vf_types.ADDRESS` ([Mixed sizes](configuration.md#mixed-sizes)).
-
-The vGPUs you run at once must fit in the card's memory together. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) for the rule and the counts.
+| Type ID | Profile | VRAM | Example fit on 12 GB / 16 GB card |
+|---:|---|---:|---|
+| `941` | `RTX6000-Ada-1Q` | 1 GiB | up to 12 / up to 16 (capped by configured `--vfs`) |
+| `942` | `RTX6000-Ada-2Q` | 2 GiB | up to 6 / up to 8 |
+| `943` | `RTX6000-Ada-3Q` | 3 GiB | up to 4 (12 GB default) / up to 5 |
+| `944` | `RTX6000-Ada-4Q` | 4 GiB | up to 3 / up to 4 (16 GB default) |
+| `945` | `RTX6000-Ada-6Q` | 6 GiB | up to 2 / up to 2 |
+| `946` | `RTX6000-Ada-8Q` | 8 GiB | 1 / up to 2 |
+| `947` | `RTX6000-Ada-12Q` | 12 GiB | 1 / 1 |
+| `948` | `RTX6000-Ada-16Q` | 16 GiB | - / 1 |
+| `949` | `RTX6000-Ada-24Q` | 24 GiB | 24 GB cards (RTX 4090 / 4090 D) |
 
 ## VM video memory
 
-Where an Ada VM's video memory comes from depends on whether the host uses the card. Host use means the host display on the card (the boot GPU with `display=boot-gpu`) or host CUDA (`host_cuda=on`).
-
-Without host use, the card keeps NVIDIA's fixed placement. Each VF has one fixed slot of the card's memory, which holds its VM's frame buffer. NVIDIA's driver sizes the slots with the formula it uses on NVIDIA's datacenter boards: the card's memory divided by the type's count, less a small driver heap and the type's reservation, never more than the type's frame buffer. The type's count of VMs then fits the card together, at any VF count, as on NVIDIA's 48 GB board. On its own, the driver uses another formula on a GeForce card, and the slots come out larger than the scaled counts allow. `install` builds the change that makes the driver use the datacenter formula, `ada-slot`, whenever a selected card is Ada ([Revisions](driver-patch.md#revisions)).
-
-With host use, host programs take video memory too, and a host allocation can land in the fixed slot of a stopped VM. `install` then also builds `ada-placement`: an Ada VM has no fixed slot and takes one contiguous free piece of its size when it starts, as an Ampere VM does. On such a module:
-
-- `nvidia-smi -q` reports that homogeneous placements are not supported for the Ada card.
-- `placement_id` of each Ada VF (`/sys/bus/pci/devices/<vf>/nvidia/placement_id`) reads as not applicable.
-
-A VM then needs one contiguous free piece of its size, so a full or fragmented card can refuse a VM. The VM is refused, not the host program. To start it, close host programs on that card.
+Every patched `nvidia.ko` applies both `ada-slot` and `ada-placement` by default, so Ada and Blackwell VMs allocate dynamic contiguous free VRAM when each VM starts (like Ampere). This allows host display or host CUDA to share the GPU without colliding with fixed VM slots, and adding cards of another generation never requires rebuilding `nvidia.ko`.
 
 ```text
-starts:   [####........####]   one free piece, large enough
-refused:  [##....####....##]   same free memory, in two pieces
+Dynamic placement:
+  starts:  [####........####]   one contiguous free block large enough
+  refused: [##....####....##]   same total free VRAM, split into two blocks
 ```
 
-Both changes are part of NVIDIA's driver build. Turning host use on or off for an Ada card builds the driver again and needs a reboot. When the change is the host console on the boot display GPU, it needs a power cycle instead. `setup`'s plan says which. There is no other setting for them.
+- If a VM fails to start with `Failed to alloc guest FB memory` on a shared Ada card, close host GPU apps (or temporarily stop `display-manager`), start the VM, then resume host apps.
 
-`status` and `check` print one line per Ada card:
+## Host and guest notes
 
-- `VM video memory: NVIDIA's fixed slot for each VM (0, 2, ...)`: no host use, fixed slots.
-- `VM video memory: taken from free memory when each VM starts`: host use, free placement.
-- When the running driver does not match the card's host use, the line says so and names `sudo geforce-sriov rebuild`, then a reboot.
-
-The host desktop and host CUDA put video memory on the card they use. See [Host desktop](host.md#host-desktop) and [Host CUDA](host.md#host-cuda).
-
-With another host driver version and an Ada card, `install` stops when it cannot make these changes. See [Ada VM placement](technical-reference.md#ada-vm-placement) for the mechanism and the refusal.
-
-## Bring-up differences
-
-Ada follows [First boot](getting-started.md#first-boot): the boot units activate the card, and `check` gates every VM start. Activation works the same on every generation. See [activate and the VF power gate](technical-reference.md#activate-and-the-vf-power-gate) for its steps and [Run activate by hand](technical-reference.md#activate) to run it yourself.
-
-Until you reboot the machine after `install`, the module that was loaded before stays in use. `status` and `check` say which module is loaded.
-
-## Guests and VMs
-
-Install NVIDIA's vGPU guest driver from the same vGPU software release as the host driver, then run the guest tools, which set `RMSetVgpuGspPluginOffloadMode=0`. Without the setting, a Linux guest driver fails to initialize the adapter in a loop with resource manager error `0x22:0x65:897`, and a Windows guest shows Code 43. See [Guests](vms.md#guests) for the steps.
-
-Attach the VF with `sudo geforce-sriov vm attach VM`. Use the q35 machine type, and turn the VM display off (`vga: none` on Proxmox VE) when the VF is the guest's only GPU. `geforce-sriov vm check VM` reports an attachment that does not follow these rules. See [Create a VM](vms.md#create-a-vm) for details.
+- **ARI >4 VFs and booter firmware:** With `--ari on` (default), `/lib/firmware/geforce-sriov/booter/` is populated when official MIT/GPL `open-gpu-kernel-modules` source is provided via `--nvkms-source` or staged locally, verified against pinned SHA-256 digests, and never bundled in the repository. Once active, `vf-count-cfg` reads each PF's own PCI config space instead of clamping to 4 VFs, allowing up to 32 RM VFs on Ada. If booter firmware is absent or `--ari off` is set, Ada falls back cleanly to legacy 4-VF mode.
+- **VF Resizable BAR, two-tier PF BAR1 resize, live migration, and mixed sizes:** VF ReBAR (`64 MiB` to `32 GiB`, `--vf-bar1 auto`), live migration (`--live-migration on`), and mixed-size vGPUs (`--vf-types`) all work on Ada. For host PF BAR1, `activate` runs a runtime-derived two-tier resize before `nvidia.ko` binds: a strict no-op when PF BAR1 already covers live VRAM, Tier 1 native `resource1_resize` for ReBAR-capable cards left at 256 MiB, and Tier 2 `S1`-`S6`-gated `0x610` override for early 256 MiB vBIOS or VRAM-modded Ada cards (such as 48 GB RTX 4090) after verifying multi-hop 64-bit prefetchable bridge-window headroom.
+- **2x FP32-accumulate Tensor Core unlock:** Enabled by default (`--tensor-fp32 on`, `tensor_fp32=on`). When the 4-slot booter PLM unlock opens `0x00823804`, `activate` writes SM Speed-Select registers `0x0082381c` and `0x00823820` before `nvidia.ko` loads; the setting survives PF FLR and applies to both the host and all vGPU VMs with zero RM edits. Opt out with `--tensor-fp32 off`.
+- **Compute partitioning (no MIG):** Ada is a single-GR architecture and does not use `--mig`. Use CUDA MPS or CUDA Green Contexts for bare-metal compute partitioning.
+- **Host display:** Enabling `--host-display=console` or `desktop` always includes the `display-idx39` patch; without it, an Ada display never initializes under the vGPU host driver.
+- **32-bit guest CUDA/OpenCL:** Works on Ada Linux and Windows guests once guest tools have run.
+- **Known Xorg exit quirk:** Host Xorg can occasionally segfault in `libGLX_nvidia.so.0` when shutting down the X server; active desktop sessions are unaffected.
+- **Legacy fallback limit:** With `--ari off` (or if booter firmware is absent), `--vfs` above 4 is refused because the card decodes PCI functions `0..7` only.
 
 ## Screenshots
 
-<a href="images/ada/proxmox-host.png"><img src="images/ada/proxmox-host.png" width="100%" alt="nvidia-smi on a Proxmox VE host showing two vGPU processes on the Ada card"></a>
-
-The Proxmox VE host runs driver 580.159.01. `nvidia-smi` shows two vGPU processes on the Ada card, each using 2016 MiB.
-
-<a href="images/ada/debian-guest.png"><img src="images/ada/debian-guest.png" width="100%" alt="Debian 12 guest with fastfetch and nvidia-smi showing an RTX6000-Ada-2Q vGPU"></a>
-
-A Debian 12 guest shows `NVIDIA RTX6000-Ada-2Q` with 2048 MiB.
-
-<a href="images/ada/windows11-guest.jpeg"><img src="images/ada/windows11-guest.jpeg" width="100%" alt="Windows 11 guest with Settings, NVIDIA Control Panel and GPU-Z showing an RTX 6000 Ada-2Q vGPU"></a>
-
-A Windows 11 guest shows `NVIDIA RTX 6000 Ada-2Q` with 2 GB in Settings, NVIDIA Control Panel and GPU-Z.
-
-## Known limits
-
-- `vfs` accepts values from 1 to 4, and a global `vfs` above 4 is refused naming ARI. The VFs take functions 4 to 7 of the card's slot, because the GPU decodes function numbers 0 to 7 only.
-- Xorg can segfault in `libGLX_nvidia.so.0` as the X server exits. The desktop session before that is not affected. See [The host desktop](technical-reference.md#the-host-desktop).
+<table>
+  <tr>
+    <td width="33%"><a href="images/ada/proxmox-host.png"><img src="images/ada/proxmox-host.png" width="100%" alt="Proxmox VE host showing two active vGPU processes on an Ada card"></a></td>
+    <td width="33%"><a href="images/ada/debian-guest.png"><img src="images/ada/debian-guest.png" width="100%" alt="Debian 12 guest showing RTX6000-Ada-2Q in nvidia-smi"></a></td>
+    <td width="33%"><a href="images/ada/windows11-guest.jpeg"><img src="images/ada/windows11-guest.jpeg" width="100%" alt="Windows 11 guest showing RTX 6000 Ada-2Q in GPU-Z and NVIDIA Control Panel"></a></td>
+  </tr>
+  <tr>
+    <td>Proxmox VE host: two active vGPU VMs on an Ada card</td>
+    <td>Debian 12 guest: `RTX6000-Ada-2Q` (2 GiB)</td>
+    <td>Windows 11 guest: `RTX 6000 Ada-2Q` in Settings, Control Panel, and GPU-Z</td>
+  </tr>
+</table>

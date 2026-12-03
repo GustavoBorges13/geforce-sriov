@@ -4,8 +4,9 @@
 # files, a stub systemctl): a supported version applies and status shows replaced, an unsupported version stops and
 # changes nothing, an already patched file is left alone, revert restores the originals; the libraries are every file
 # the loader resolves (64-bit and 32-bit), OpenCL and the X driver may be absent, the X driver is patched also when
-# libraries it loads are missing (a note names them), a file whose rows do not match stops every change (plan lists
-# each such file), and a failed replace puts back every file the run replaced.
+# libraries it loads are missing (a note names them), a file whose code is there but not as its rows expect stops every
+# change (plan lists each such file), a file without the code of its rows is skipped with a warning while the others
+# are patched, and a failed replace puts back every file the run replaced.
 set -u
 here=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)
 src=$here/../../guest-tools/linux
@@ -84,13 +85,13 @@ run revert >/dev/null 2>&1
 if [ "$(sum "$t/gridd")" = "$og" ] && [ "$(sum "$t/lib64/libcuda.so.999.1")" = "$oc" ] && [ "$(wc -l <"$t/restarts")" = 2 ]; then ok "revert restores the originals"
 else bad "revert restores the originals"; fi
 
-# unsupported version: the message, exit 3, nothing changed, nothing saved
+# unrecognized version: a warning, exit 0, nothing changed, nothing saved
 rm -rf "$t/state"
 msg=$(GS_DRIVER_VERSION=999.2 run apply 2>&1)
 rc=$?
-case $msg in *"not supported by this guest-tools release"*) m=1 ;; *) m=0 ;; esac
-if [ "$rc" = 3 ] && [ "$m" = 1 ] && [ "$(sum "$t/gridd")" = "$og" ] && [ ! -e "$t/state" ] && [ "$(wc -l <"$t/restarts")" = 2 ]; then ok "unsupported version stops with the message and changes nothing"
-else bad "unsupported version stops with the message and changes nothing (rc=$rc)"; fi
+case $msg in *"warning:"*"this driver version is not recognized; the guest tools have nothing to apply"*) m=1 ;; *) m=0 ;; esac
+if [ "$rc" = 0 ] && [ "$m" = 1 ] && [ "$(sum "$t/gridd")" = "$og" ] && [ ! -e "$t/state" ] && [ "$(wc -l <"$t/restarts")" = 2 ]; then ok "an unrecognized version warns, exits 0 and changes nothing"
+else bad "an unrecognized version warns, exits 0 and changes nothing (rc=$rc)"; fi
 
 # the 32-bit folder: libcuda and libnvidia-opencl of both ABIs are patched, each keeps its own original; a stale
 # ldconfig entry whose file is gone is not a file the loader resolves
@@ -173,8 +174,8 @@ if [ "$rc" = 0 ] && [ "$m" = 1 ] && [ "$(tail -n1 "$t/x2/nvidia_drv.so")" = PATC
 else bad "missing X driver libraries: the X driver is patched and the note names them (rc=$rc)"; fi
 run revert >/dev/null 2>&1
 
-# a file whose rows do not match (the stand-in refuses a file holding MISMATCH): plan lists it with the reason and exits 1,
-# apply changes no file at all, also not the files that match
+# a file whose code is there but not as its rows expect (the stand-in refuses a file holding MISMATCH): plan lists it
+# with the reason and exits 1, apply changes no file at all, also not the files that match
 fresh
 printf 'MISMATCH\n' >>"$t/x2/nvidia_drv.so"
 cp "$t/tools/linux/pattern_apply.py" "$t/pattern_apply.keep"
@@ -183,7 +184,7 @@ import shutil, sys
 _, rows, ver, *files = sys.argv
 for src, dst in zip(files[::2], files[1::2]):
     if b"MISMATCH" in open(src, "rb").read():
-        print("refused: line 4: 0 matches, expected 1", file=sys.stderr)
+        print("refused: line 4: bytes at +16 are neither old nor new in every match", file=sys.stderr)
         sys.exit(2)
 for src, dst in zip(files[::2], files[1::2]):
     shutil.copyfile(src, dst)
@@ -194,11 +195,39 @@ prc=$?
 msg=$(run apply 2>&1)
 rc=$?
 cp "$t/pattern_apply.keep" "$t/tools/linux/pattern_apply.py"
-case $msg in *"$t/x2/nvidia_drv.so: line 4: 0 matches, expected 1"*"nothing was changed"*) m=1 ;; *) m=0 ;; esac
+case $msg in *"$t/x2/nvidia_drv.so: line 4: bytes at +16 are neither old nor new in every match"*"nothing was changed"*) m=1 ;; *) m=0 ;; esac
 if [ "$prc" = 1 ] && [ "$rc" = 1 ] && [ "$m" = 1 ] && [ "$(sum "$t/gridd")" = "$og" ] && [ ! -e "$t/state" ] &&
-	printf '%s\n' "$plan" | grep -q "^mismatch	$t/x2/nvidia_drv.so	line 4: 0 matches, expected 1$" &&
+	printf '%s\n' "$plan" | grep -q "^mismatch	$t/x2/nvidia_drv.so	line 4: bytes at +16 are neither old nor new in every match$" &&
 	printf '%s\n' "$plan" | grep -q "^patch	$t/gridd$"; then ok "a file that does not match: plan lists it, apply changes nothing"
 else bad "a file that does not match: plan lists it, apply changes nothing (plan rc=$prc, apply rc=$rc)"; fi
+printf 'xdrv\n' >"$t/x2/nvidia_drv.so"
+
+# a file without the code of its rows (the stand-in skips a file holding NOCODE, as pattern_apply.py does: a warning,
+# no output file, exit 0): plan lists it as skipped with the reason, apply patches the other files and leaves it as it is
+fresh
+printf 'NOCODE\n' >>"$t/x2/nvidia_drv.so"
+cat >"$t/tools/linux/pattern_apply.py" <<'PY'
+import shutil, sys
+_, rows, ver, *files = sys.argv
+for src, dst in zip(files[::2], files[1::2]):
+    if b"NOCODE" in open(src, "rb").read():
+        print(f"warning: {src}: line 4: 0 matches, expected 1; skipping this file, it is left unchanged", file=sys.stderr)
+        continue
+    shutil.copyfile(src, dst)
+    open(dst, "ab").write(b"PATCHED\n")
+PY
+plan=$(run plan 2>/dev/null)
+prc=$?
+msg=$(run apply 2>&1)
+rc=$?
+cp "$t/pattern_apply.keep" "$t/tools/linux/pattern_apply.py"
+case $msg in *"warning: $t/x2/nvidia_drv.so does not match the expected binary pattern for driver 999.1 (line 4: 0 matches, expected 1); left unchanged"*) m=1 ;; *) m=0 ;; esac
+if [ "$prc" = 0 ] && [ "$rc" = 0 ] && [ "$m" = 1 ] && [ "$(tail -n1 "$t/gridd")" = PATCHED ] &&
+	[ "$(cat "$t/x2/nvidia_drv.so")" = "$(printf 'xdrv\nNOCODE')" ] &&
+	printf '%s\n' "$plan" | grep -q "^skipped	$t/x2/nvidia_drv.so	line 4: 0 matches, expected 1$" &&
+	printf '%s\n' "$plan" | grep -q "^patch	$t/gridd$"; then ok "a file without the code of its rows: plan lists it as skipped, apply warns and patches the others"
+else bad "a file without the code of its rows: plan lists it as skipped, apply warns and patches the others (plan rc=$prc, apply rc=$rc: $plan / $msg)"; fi
+run revert >/dev/null 2>&1
 printf 'xdrv\n' >"$t/x2/nvidia_drv.so"
 
 fresh
@@ -209,6 +238,23 @@ rc=$?
 case $msg in *"nvidia_drv.so is not installed"*) m=1 ;; *) m=0 ;; esac
 if [ "$rc" = 0 ] && [ "$m" = 1 ] && [ "$(tail -n1 "$t/gridd")" = PATCHED ] && [ "$(cat "$t/x2/nvidia_drv.so")" = xdrv ]; then ok "an absent X module is skipped with a note and the other files are patched"
 else bad "an absent X module is skipped with a note and the other files are patched (rc=$rc)"; fi
+
+# a supported version whose files need no change (rows with the pattern -): plan lists them as unchanged, apply exits 0
+# with a note and changes and saves nothing; it is not the unrecognized version
+fresh
+printf '%s\t998\t-\t-\t-\t-\t-\n' nvidia-gridd 'libcuda.so.*' >>"$t/tools/driver-rows.tsv"
+plan=$(GS_DRIVER_VERSION=998.1 run plan 2>/dev/null)
+prc=$?
+msg=$(GS_DRIVER_VERSION=998.1 run apply 2>&1)
+rc=$?
+if [ "$prc" = 0 ] && [ "$rc" = 0 ] && [ "$plan" = "$(printf 'unchanged\tnvidia-gridd\nunchanged\tlibcuda.so.*')" ] &&
+	case $msg in *"no change needed: nvidia-gridd (driver 998.1)"*"nothing to do"*) true ;; *) false ;; esac &&
+	[ "$(cat "$t/gridd")" = gridd ] && [ ! -e "$t/state" ]; then ok "a version whose files need no change: unchanged, exit 0, nothing changed"
+else bad "a version whose files need no change: unchanged, exit 0, nothing changed (plan rc=$prc, apply rc=$rc: $plan / $msg)"; fi
+plan=$(GS_DRIVER_VERSION=997.1 run plan 2>/dev/null)
+msg=$(GS_DRIVER_VERSION=997.1 run apply 2>&1)
+[ $? = 0 ] && [ "$plan" = "$(printf 'unrecognized\t997.1')" ] && case $msg in *"not recognized"*"nothing to do"*) true ;; *) false ;; esac &&
+	ok "an unknown version warns and exits 0" || bad "an unknown version warns and exits 0 ($plan / $msg)"
 
 [ "$fail" = 0 ] || { echo "linux driver-files: FAILED"; exit 1; }
 echo "linux driver-files: all passed"

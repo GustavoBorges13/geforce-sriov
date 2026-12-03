@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * VBIOS PROM parser for production FWSEC-FRTS (v3) on GA10x/AD10x.
+ * Adapted from Zagitta/gpu-unlock (GPL-2.0-only).
+ */
+#ifndef GS_PLM_VBIOS_H
+#define GS_PLM_VBIOS_H
+
+#include <linux/types.h>
+
+struct plm_fwsec {
+	u32 version;
+	u32 image_off;
+	u32 image_size;
+	u32 imem_pa;
+	u32 imem_size;
+	u32 imem_va;
+	u32 dmem_pa;
+	u32 data_off;
+	u32 dmem_size;
+	u32 pkc_off;
+	u32 interface_off;
+	u32 ucode_id;
+	u32 engine_mask;
+	u32 sig_count;
+	u32 sig_versions;
+	u32 sig_off;
+	u32 sig_bytes;
+};
+
+int plm_vbios_fwsec(const u8 *rom, size_t length, struct plm_fwsec *out);
+int plm_fwsec_patch_frts(u8 *image, const struct plm_fwsec *fw, u64 frts_offset);
+int plm_fwsec_sig_offset(u32 versions, u32 fuse_version, u32 sig_size, u32 *offset);
+
+#endif

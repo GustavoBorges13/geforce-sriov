@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+# geforce-sriov: defense-in-depth vmalloc guard in nvidia/os-interface.c (os_free_mem).
+#
+# Valid vmalloc blocks allocated by os_alloc_mem() carry VMALLOC_ALLOCATION_SIZE_FLAG
+# in their leading 8-byte size header and take the nv_vfree() branch. Passing an
+# interior vmalloc pointer (for example an embedded struct inside a vmalloc'd RM
+# object) into NV_KFREE() triggers an immediate vmemmap page fault inside kfree()
+# while RM locks are held. Guard the NV_KFREE() branch with is_vmalloc_addr().
+--- a/nvidia/os-interface.c
++++ b/nvidia/os-interface.c
+@@ -634,7 +634,14 @@
+         nv_vfree(address, size);
+     }
+     else
++    {
++        if (unlikely(is_vmalloc_addr(address)))
++        {
++            WARN_ON_ONCE(1);
++            return;
++        }
+         NV_KFREE(address, size);
++    }
+ }
+ 
+ 

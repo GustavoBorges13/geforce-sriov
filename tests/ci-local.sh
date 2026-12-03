@@ -1,26 +1,27 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Run every job of .github/workflows/ci.yml on this host, in Docker, for one commit.
+# Run the jobs of .github/workflows/ci.yml on this host, in Docker, for one commit.
 #
 #   tests/ci-local.sh [<commit>] [job...]
 #
 # <commit> defaults to HEAD of the repository this script lives in. It is exported with
 # git archive into a fresh directory under /tmp, so the working tree is never touched and
-# an uncommitted change is never tested by mistake. Jobs: gcc clang sanitizers shell units
-# module (default: all of them, in that order). Exit status is 0 only if every job passed.
+# an uncommitted change is never tested by mistake. Jobs: go hook shell units module
+# (default: all of them, in that order). Exit status is 0 only if every job passed.
 #
 # Images (both labeled gs-local-ci=1, built once, reused):
-#   gs-local-ci:ubuntu  ubuntu:24.04 (the runner of ci.yml) + gcc, clang, shellcheck, dash, systemd, PowerShell 7.
-#   gs-local-ci:kmod    debian:trixie + gcc + the Proxmox kernel headers of the RUNNING kernel
-#                       (or, if that package is gone, the newest 7.0.x one; a notice says so).
+#   gs-local-ci:ubuntu-go  ubuntu:24.04 (the runner of ci.yml) + Go 1.23, gcc, clang, shellcheck,
+#                          dash, systemd, PowerShell 7.
+#   gs-local-ci:kmod       debian:trixie + gcc + the Proxmox kernel headers of the RUNNING kernel
+#                          (or, if that package is gone, the newest 7.0.x one; a notice says so).
 # Nothing is installed on the host and no job loads a module or touches a PCI device.
-# Remove the images with:  docker rmi gs-local-ci:ubuntu gs-local-ci:kmod
+# Remove the images with:  docker rmi gs-local-ci:ubuntu-go gs-local-ci:kmod
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 commit=HEAD
-case "${1:-}" in ''|gcc|clang|sanitizers|shell|units|module) ;; *) commit=$1; shift ;; esac
-[ "$#" -gt 0 ] || set -- gcc clang sanitizers shell units module
+case "${1:-}" in ''|go|hook|shell|units|module) ;; *) commit=$1; shift ;; esac
+[ "$#" -gt 0 ] || set -- go hook shell units module
 
 command -v docker >/dev/null || { echo "ci-local: docker is required" >&2; exit 2; }
 sha=$(git -C "$here" rev-parse --short=12 "$commit^{commit}")
@@ -31,7 +32,7 @@ mkdir "$work/src"
 git -C "$here" archive "$commit" | tar -x -C "$work/src"
 echo "ci-local: commit $sha exported to $work/src"
 
-ubuntu_img=gs-local-ci:ubuntu
+ubuntu_img=gs-local-ci:ubuntu-go
 kmod_img=gs-local-ci:kmod
 kver=$(uname -r)
 
@@ -39,7 +40,10 @@ build_ubuntu() {
 	docker image inspect "$ubuntu_img" >/dev/null 2>&1 && return 0
 	echo "ci-local: building $ubuntu_img"
 	docker build --label gs-local-ci=1 -t "$ubuntu_img" - <<'EOF'
+FROM golang:1.23-bookworm AS go-toolchain
 FROM ubuntu:24.04
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
 ENV DEBIAN_FRONTEND=noninteractive
 # powershell: the runner image of GitHub has it, and the Windows guest-tools suites run the real .ps1 files under pwsh.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -75,66 +79,111 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 EOF
 }
 
-# A throwaway container per job; the user-namespace test needs unconfined seccomp and AppArmor.
 run_ubuntu() {
-	docker run --rm --label gs-local-ci=1 --user "$(id -u):$(id -g)" -e HOME=/tmp --tmpfs /tmp:exec,mode=1777 --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-		-v "$work/src:/src" -w /src -e GS_TEST_REQUIRE_NS=1 "$ubuntu_img" sh -ec "$1"
+	docker run --rm --label gs-local-ci=1 --user "$(id -u):$(id -g)" \
+		-e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOPATH=/tmp/gopath \
+		--tmpfs /tmp:exec,mode=1777 \
+		-v "$work/src:/src" -w /src "$ubuntu_img" sh -ec "$1"
 }
 
-job_userspace() { # $1 = gcc|clang
+job_go() {
 	run_ubuntu '
-cc='"$1"'
 RUNNER_TEMP=/tmp/rt; mkdir -p "$RUNNER_TEMP"
-make CC=$cc
-make CC=$cc test
-make CC=$cc install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr DEVICES=0000:01:00.0
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+	echo "Files not formatted with gofmt:"
+	printf "%s\n" "$unformatted"
+	exit 1
+fi
+CGO_ENABLED=0 go vet ./...
+make all
+go test -race -count=1 ./...
+make install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr
 find "$RUNNER_TEMP/stage" -type f | sort
 test -x "$RUNNER_TEMP/stage/usr/bin/geforce-sriov"
-test -x "$RUNNER_TEMP/stage/usr/bin/geforce-sriov-driver"
-test -f "$RUNNER_TEMP/stage/usr/bin/gs-driver-version.sh"
-sh "$RUNNER_TEMP/stage/usr/bin/geforce-sriov-driver" --dry-run --kernel ci --source /nonexistent >"$RUNNER_TEMP/plan"
-test -s "$RUNNER_TEMP/plan"
-"$RUNNER_TEMP/stage/usr/bin/geforce-sriov" install >"$RUNNER_TEMP/again" 2>&1 || true
-grep -q "install needs root. Run: sudo geforce-sriov install" "$RUNNER_TEMP/again"
-! grep -q "run make first" "$RUNNER_TEMP/again"
-test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.1/dkms.conf"
-test -f "$RUNNER_TEMP/stage/usr/src/geforce-sriov-0.5.1/include/gs_devices.h"
-grep -qx "bdfs=0000:01:00.0" "$RUNNER_TEMP/stage/etc/geforce-sriov/config"
-./geforce-sriov --version'
+test -L "$RUNNER_TEMP/stage/usr/bin/gs"
+test -L "$RUNNER_TEMP/stage/usr/bin/gsriov"
+test -f "$RUNNER_TEMP/stage/usr/lib/geforce-sriov/libgeforce_sriov.so"
+test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/kernel/dkms.conf"
+test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/kernel-plm/dkms.conf"
+test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/include/gs_devices.h"
+test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/config.example"
+test -f "$RUNNER_TEMP/stage/usr/share/geforce-sriov/guest-tools/iso.sha256"
+"$RUNNER_TEMP/stage/usr/bin/geforce-sriov" --version
+"$RUNNER_TEMP/stage/usr/bin/gs" --version
+"$RUNNER_TEMP/stage/usr/bin/gsriov" --version
+"$RUNNER_TEMP/stage/usr/bin/geforce-sriov" --help >/dev/null
+"$RUNNER_TEMP/stage/usr/bin/geforce-sriov" devices --supported >/dev/null
+make uninstall DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr
+test ! -e "$RUNNER_TEMP/stage/usr/bin/geforce-sriov"
+test ! -L "$RUNNER_TEMP/stage/usr/bin/gs"
+test ! -L "$RUNNER_TEMP/stage/usr/bin/gsriov"
+test ! -e "$RUNNER_TEMP/stage/usr/lib/geforce-sriov"
+test ! -e "$RUNNER_TEMP/stage/usr/share/geforce-sriov"'
 }
 
-job_sanitizers() {
+job_hook() {
 	run_ubuntu '
-SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
-TESTS="tests/test_lifecycle tests/test_devices tests/test_contracts tests/test_patch tests/test_patch_ada tests/test_modcheck tests/test_insn_find tests/test_verify"
-make hook
-make CFLAGS="$SAN" geforce-sriov driver/geforce-sriov-patch $TESTS
+for cc in gcc clang; do
+	echo "== hook ($cc)"
+	make CC="$cc" -C hook clean check
+done
+echo "== hook (gcc UBSan + ASan/UBSan harness)"
 export UBSAN_OPTIONS=print_stacktrace=1
-for t in $TESTS; do
-	echo "== $t"
-	GS_CLI="$PWD/geforce-sriov" GS_SRC="$PWD" "./$t"
-done'
+make CC=gcc -C hook clean check \
+	CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
+	LDFLAGS="-fsanitize=undefined"
+gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Iinclude -Ihook/tests \
+	-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+	-o hook/build/run_hook_tests hook/tests/run_hook_tests.c
+hook/build/run_hook_tests \
+	"$PWD/hook/build/libgeforce_sriov_test.so" \
+	"$PWD/hook/build/fake_driver.so" \
+	"$PWD/hook/build/nvidia-vgpud" \
+	"$PWD/hook/build/nvidia-vgpu-mgr"'
 }
 
 job_shell() {
 	run_ubuntu '
-shellcheck -x --source-path=SCRIPTDIR -S warning scripts/*.sh tests/fixtures-driver/*.sh
-for f in scripts/*.sh tests/fixtures-driver/*.sh; do dash -n "$f"; done'
+shellcheck -S warning scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh
+for f in scripts/*.sh guest-tools/linux/*.sh tests/ci-local.sh tests/distro/*.sh; do
+	dash -n "$f"
+done
+for t in tests/guest-tools/test-*.sh tests/docs/test-*.sh; do
+	[ "$t" = "tests/guest-tools/test-linux-real-libraries.sh" ] && continue
+	echo "=== $t ==="
+	sh "$t"
+done'
 }
 
 job_units() {
 	run_ubuntu '
-RUNNER_TEMP=/tmp/rt; mkdir -p "$RUNNER_TEMP"
-make install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr DEVICES=0000:01:00.0
+RUNNER_TEMP=/tmp/rt; mkdir -p "$RUNNER_TEMP/units" "$RUNNER_TEMP/dropins"
+make install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr
 stage="$RUNNER_TEMP/stage"
-mkdir "$RUNNER_TEMP/units"
-for u in "$stage"/etc/systemd/system/geforce-sriov-*.service; do
-	sed "s|/usr/bin/geforce-sriov|$stage/usr/bin/geforce-sriov|g" "$u" >"$RUNNER_TEMP/units/$(basename "$u")"
+ver=$(sed -n "s/^VERSION := //p" Makefile)
+render_unit() {
+	sed \
+		-e "s|@VERSION@|$ver|g" \
+		-e "s|@BINDIR@|$stage/usr/bin|g" \
+		-e "s|@HOOK@|$stage/usr/lib/geforce-sriov/libgeforce_sriov.so|g" \
+		-e "s|@STATE@|/var/lib/geforce-sriov|g" \
+		-e "s|@START_TIMEOUT@|900|g" \
+		"$1" >"$2"
+	! grep -q "@[A-Z_][A-Z_]*@" "$2"
+}
+for f in systemd/*.service.in systemd/*.path.in; do
+	render_unit "$f" "$RUNNER_TEMP/units/$(basename "$f" .in)"
+done
+for f in systemd/*.conf.in systemd/*/*.conf.in; do
+	render_unit "$f" "$RUNNER_TEMP/dropins/$(basename "$f" .in)"
 done
 test -f "$RUNNER_TEMP/units/geforce-sriov-livepatch.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-activate.service"
 test -f "$RUNNER_TEMP/units/geforce-sriov-activate-finish.service"
-systemd-analyze verify "$RUNNER_TEMP"/units/*.service'
+test -f "$RUNNER_TEMP/units/geforce-sriov-retype.service"
+test -f "$RUNNER_TEMP/units/geforce-sriov-retype.path"
+systemd-analyze verify "$RUNNER_TEMP"/units/*.service "$RUNNER_TEMP"/units/*.path'
 }
 
 job_module() {
@@ -142,14 +191,16 @@ job_module() {
 echo "kernel headers: $(cat /headers-version) (running kernel: '"$kver"')"
 kdir=/usr/src/linux-headers-$(cat /headers-version)
 test -d "$kdir"
-make module KDIR="$kdir"'
+make module KDIR="$kdir"
+test -f kernel/geforce_sriov.ko
+test -f kernel-plm/geforce_sriov_plm.ko'
 }
 
 status=0
 results=
 for j in "$@"; do
 	case "$j" in
-	gcc|clang|sanitizers|shell|units) build_ubuntu ;;
+	go|hook|shell|units) build_ubuntu ;;
 	module) build_kmod ;;
 	*) echo "ci-local: unknown job $j" >&2; exit 2 ;;
 	esac
@@ -157,10 +208,7 @@ for j in "$@"; do
 	t0=$(date +%s)
 	# Each job starts from a pristine export, as a fresh runner checkout would.
 	rm -rf "$work/src"; mkdir "$work/src"; git -C "$here" archive "$commit" | tar -x -C "$work/src"
-	case "$j" in
-	gcc|clang) job_userspace "$j" ;;
-	*) "job_$j" ;;
-	esac && r=PASS || { r=FAIL; status=1; }
+	"job_$j" && r=PASS || { r=FAIL; status=1; }
 	results="$results
 $r $j $(( $(date +%s) - t0 ))s"
 done

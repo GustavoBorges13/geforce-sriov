@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov @VERSION@: load the SR-IOV livepatch before udev and before any
+# geforce-sriov @VERSION@: load the SR-IOV PCI helper before udev and before any
 # NVIDIA module, so the hidden SR-IOV, ARI and MSI-X capabilities are visible to
 # the kernel's first enumeration of each selected physical function.
-# It loads only the livepatch. NVIDIA's nvidia.ko is loaded later, at the start of
+# It loads only the PCI helper. NVIDIA's nvidia.ko is loaded later, at the start of
 # geforce-sriov-activate.service, after udev has processed the devices present at boot,
 # so a driver you gave another GPU (vfio-pci, a driver_override rule) is already in place.
 # Removing and rescanning cards, loading NVIDIA's modules and enabling VFs belong to
@@ -21,7 +21,7 @@
 # The unit is enabled when setup (or install) selects a GPU; installing
 # never starts it.
 [Unit]
-Description=geforce-sriov: load the SR-IOV livepatch before udev
+Description=geforce-sriov: load the SR-IOV PCI helper before udev
 DefaultDependencies=no
 After=systemd-remount-fs.service systemd-journald.socket
 Before=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service sysinit.target shutdown.target
@@ -38,7 +38,7 @@ ConditionKernelCommandLine=!geforce_sriov.skip
 Type=oneshot
 ExecStart=@BINDIR@/geforce-sriov livepatch
 RemainAfterExit=yes
-# 300 s covers one bounded module load (60 s) and the 10 s livepatch wait, with room for a
+# 300 s covers one bounded module load (60 s) and the 10 s PCI helper wait, with room for a
 # delayed root filesystem;
 # nothing here removes or rescans a card.
 TimeoutStartSec=300

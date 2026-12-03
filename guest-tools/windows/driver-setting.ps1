@@ -1,20 +1,33 @@
-# driver-setting.ps1: the guest settings of the NVIDIA vGPU display adapter(s) of a Windows guest: RMSetVgpuGspPluginOffloadMode=0, and on
-# a Blackwell vGPU also Rm4598628=0xbf5ae9c6 (the same value the host needs; linux/install.sh sets it the same way).
-#   powershell -ExecutionPolicy Bypass -File driver-setting.ps1 apply    (run as administrator; install.cmd does this)
+# driver-setting.ps1: the guest setting of the NVIDIA vGPU display adapter(s) of a Windows guest: RMSetVgpuGspPluginOffloadMode=0.
+#   powershell -ExecutionPolicy Bypass -File driver-setting.ps1 apply [-ForcePatch]    (run as administrator; install.cmd does this)
 #   powershell -ExecutionPolicy Bypass -File driver-setting.ps1 status
-# Without the first DWORD the adapter shows Code 43. Each DWORD must be in the adapter's display-class key AND in the nvlddmkm service key.
-# Windows gives every device instance (a new VF, another PCI slot) its own class key. apply writes the values into the class key of
+# On an Ampere-only guest (unless -ForcePatch is set), NVIDIA's stock guest driver needs no guest patches or this DWORD, so apply skips it.
+# Without this DWORD on Ada or Blackwell the adapter shows Code 43. It must be in the adapter's display-class key AND in the nvlddmkm service key.
+# Windows gives every device instance (a new VF, another PCI slot) its own class key. apply writes the value into the class key of
 # every NVIDIA display device Windows knows, present or not (MatchingDeviceId pci\ven_10de*), so going back to an earlier slot
-# finds them; a device instance that Windows creates later has no value until the tools run again. Only present devices are
-# restarted. apply works while the device shows Code 43. uninstall.cmd offers to remove the values (Invoke-GspRemove); without
-# them the adapter shows Code 43 again.
-param([ValidateSet('apply', 'status')][string]$Action)
+# finds it; a device instance that Windows creates later has no value until the tools run again. Only present devices are
+# restarted. apply works while the device shows Code 43. uninstall.cmd offers to remove the value (Invoke-GspRemove); without
+# it the adapter shows Code 43 again.
+# On a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver, install.ps1 also disables hardware-accelerated GPU scheduling
+# and sets the CPU-serviced scheduling flag in $HAGS_VALUES (Invoke-HagsApply), saving what it found once; uninstall puts those back (Invoke-HagsRestore).
+param(
+	[ValidateSet('apply', 'status')][string]$Action,
+	[switch]$ForcePatch
+)
 $ErrorActionPreference = 'Stop'
 $NAME = 'RMSetVgpuGspPluginOffloadMode'
-$BW_NAME = 'Rm4598628'
-$BW_VALUE = [Convert]::ToUInt32('bf5ae9c6', 16)   # 0xbf5ae9c6; read back as Int32 by the registry cmdlets
 $SVC = 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm'
 $CLASS = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'   # the display adapter class
+# GPU scheduling on a Blackwell vGPU with a 21.x driver (both standard time-sliced and MIG-backed profiles):
+# HwSchMode=1 keeps hardware-accelerated GPU scheduling (HAGS) off for the whole guest (one GraphicsDrivers value for every
+# adapter), preventing WDDM 3D/WGL GPU faults on CPU-RM hosts, and RmDisableVgpuHwsBypass=1 routes compute scheduling through
+# the host's CPU vGPU plugin instead of the VF doorbell so CUDA works reliably. Windows and the driver read both at boot, so
+# a change needs a restart.
+$HAGS_VALUES = @(
+	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 1 }
+	[pscustomobject]@{ Key = "$SVC\Parameters"; Name = 'RmDisableVgpuHwsBypass'; Value = 1 }
+)
+$HAGS_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
 function Get-RegVal($path, $name) { (Get-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue).$name }
 function Set-RegVal($path, $name, $value, $type) {
 	if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }   # only for a missing key: -Force on an existing key clears its subkeys
@@ -42,14 +55,167 @@ function Get-GuestKeys($devs) {   # the service key, the present devices' class 
 	}
 }
 function Restart-NvDevice($id) { $o = & pnputil.exe /restart-device "$id" 2>&1; if ($LASTEXITCODE -ne 0) { throw "pnputil /restart-device failed ($LASTEXITCODE): $o" } }
-function Test-BlackwellDevice($d) {   # a Blackwell vGPU shows the ID the host presents for every Blackwell card (10de:2bb5)
-	"$($d.InstanceId)" -like 'PCI\VEN_10DE&DEV_2BB5*'
+function Test-BlackwellDevice($d) {   # the Blackwell PCI ID range of the host device table (2b00 to 2fff): the vGPU ID 2BB5 and native IDs alike
+	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_2[B-F][0-9A-F]{2}(?:&|\\|$)'
+}
+function Test-AmpereDevice($d) {   # Ampere PCI IDs: GA10x (2200 to 25ff) and GA100 (20b0 to 20ff)
+	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_(?:2[2-5][0-9A-F]{2}|20[B-F][0-9A-F])(?:&|\\|$)'
+}
+function Test-AmpereOnlyDevices {   # at least one detected NVIDIA display device, and every one is Ampere
+	param($Devs)
+	$raw = if ($PSBoundParameters.ContainsKey('Devs')) { $Devs } else { Get-NvDisplayDevices }
+	$list = @($raw | Where-Object { $null -ne $_ })
+	if (-not $list.Count) { return $false }
+	foreach ($d in $list) {
+		if (-not (Test-AmpereDevice $d)) { return $false }
+	}
+	$true
 }
 function Test-DwordIs($cur, [uint32]$want) { $null -ne $cur -and ([uint32]([int64]$cur -band 0xFFFFFFFFL)) -eq $want }
-function Get-GuestDwords($devs) {   # the DWORDs to hold: the GSP setting always, Rm4598628 when a device is a Blackwell vGPU
-	$w = @([pscustomobject]@{ Name = $NAME; Value = [uint32]0 })
-	if (@($devs | Where-Object { Test-BlackwellDevice $_ }).Count) { $w += [pscustomobject]@{ Name = $BW_NAME; Value = $BW_VALUE } }
-	$w
+function Get-GuestDwords($devs) {   # the DWORDs to hold: the GSP offload setting (Rm4598628 is Linux-only)
+	@([pscustomobject]@{ Name = $NAME; Value = [uint32]0 })
+}
+
+function Get-ObjProp($obj, $prop) {
+	if ($null -eq $obj) { return $null }
+	$p = $obj.PSObject.Properties[$prop]
+	if ($p) { $p.Value }
+}
+
+function Get-HagsQualifyingDevices($devs) {   # present Blackwell adapters (also with Code 43) bound to NVIDIA's 21.x vGPU driver package
+	$gridInfs = $null
+	foreach ($d in @($devs)) {
+		if (-not (Test-BlackwellDevice $d)) { continue }
+		# This adapter's own driver, not another NVIDIA package on the guest. 32.0.16.2140 means 621.40 (21.x), 32.0.15.8253 582.53 (19.x).
+		if ((Get-RegVal $d.ClassKey 'DriverVersion') -notmatch '^\d+\.\d+\.\d*6\.2\d{3}$') { continue }
+		# The bound INF decides, not the ID: a consumer or passthrough driver of the same version is not NVIDIA's vGPU driver.
+		$inf = Get-RegVal $d.ClassKey 'InfPath'
+		if (-not $inf) { Write-Warning "Cannot identify the NVIDIA driver package for $($d.InstanceId)."; continue }
+		if ($null -eq $gridInfs) {
+			try {
+				$gridInfs = @(Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -match '(?:^|[\\/])nvgridsw\.inf$' } | ForEach-Object Driver)
+			} catch {
+				Write-Warning "Cannot query installed driver packages (Get-WindowsDriver failed: $_); skipping hardware-accelerated GPU scheduling check."
+				$gridInfs = @()
+			}
+		}
+		if ($gridInfs -contains $inf) { $d }
+	}
+}
+function Test-HagsNeeded($devs) {   # a present Blackwell adapter (also with Code 43) bound to NVIDIA's 21.x vGPU driver package
+	[bool]@(Get-HagsQualifyingDevices $devs).Count
+}
+function Get-HagsRecord {   # the values as the tools found them, saved once before the first write
+	Join-Path (Join-Path $env:ProgramData 'geforce-sriov') 'hags.xml'
+}
+function Get-RegTyped($path, $name) {   # Kind and raw Value, or nothing when the value is absent
+	if (-not (Test-Path -LiteralPath $path)) { return }
+	$key = Get-Item -LiteralPath $path
+	try {
+		if ($key.GetValueNames() -contains $name) {
+			[pscustomobject]@{
+				Kind = "$($key.GetValueKind($name))"
+				Value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+			}
+		}
+	} finally { $key.Dispose() }
+}
+function Get-HagsCurrent { $c = @{}; foreach ($v in $HAGS_VALUES) { $c[$v.Name] = Get-RegTyped $v.Key $v.Name }; $c }
+function Test-HagsValue($v, $cur) { $null -ne $cur -and $cur.Kind -eq 'DWord' -and $cur.Value -eq $v.Value }
+function Test-HagsSet($current, $values = $HAGS_VALUES) { -not @($values | Where-Object { -not (Test-HagsValue $_ $current[$_.Name]) }).Count }
+function Get-HagsAction($needed, $undo, $recorded, $current, $values = $HAGS_VALUES) {
+	if ($undo) {
+		if ($recorded) { return 'restore' }
+	} elseif ($needed -and -not (Test-HagsSet $current $values)) { return 'apply' }
+}
+function Get-HagsExpectedValue($v, $savedEntry) {
+	$target = Get-ObjProp $savedEntry 'Target'
+	if ($null -ne $target) {
+		[pscustomobject]@{ Key = $v.Key; Name = $v.Name; Value = $target }
+	} else { $v }
+}
+function Save-HagsRecord($record, $current, $values = $HAGS_VALUES) {
+	$found = foreach ($v in $values) {
+		$c = $current[$v.Name]
+		if (-not $c) { [pscustomobject]@{ Name = $v.Name; Kind = 'Absent'; Target = $v.Value }; continue }
+		if ($c.Kind -eq 'Unknown' -or $null -eq $c.Value) { throw "Cannot save the current $($v.Name) value." }
+		[pscustomobject]@{ Name = $v.Name; Kind = $c.Kind; Value = $c.Value; Target = $v.Value }
+	}
+	New-Item -ItemType Directory -Force -Path (Split-Path -Parent $record) | Out-Null
+	$part = "$record.$PID.part"
+	try {
+		$found | Export-Clixml -LiteralPath $part   # one object per value (-InputObject would store one list)
+		Move-Item -LiteralPath $part -Destination $record -Force
+	} finally { Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue }
+}
+function Update-HagsRecordTargets($record, $values) {   # preserve saved originals while updating Target when upgrading an older hags.xml record
+	$entries = @(Import-Clixml -LiteralPath $record)
+	$changed = $false
+	$updated = foreach ($p in $entries) {
+		$v = $values | Where-Object Name -eq $p.Name
+		if (-not $v) { $p; continue }
+		$base = $HAGS_VALUES | Where-Object Name -eq $p.Name
+		$oldTarget = (Get-HagsExpectedValue $base $p).Value
+		if ($oldTarget -ne $v.Value) {
+			$changed = $true
+			if ($p.Kind -eq 'Absent') { [pscustomobject]@{ Name = $p.Name; Kind = 'Absent'; Target = $v.Value } }
+			else { [pscustomobject]@{ Name = $p.Name; Kind = $p.Kind; Value = $p.Value; Target = $v.Value } }
+		} else { $p }
+	}
+	if (-not $changed) { return }
+	$part = "$record.$PID.part"
+	try {
+		$updated | Export-Clixml -LiteralPath $part
+		Move-Item -LiteralPath $part -Destination $record -Force
+	} finally { Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue }
+}
+function Invoke-HagsApply($record, $recorded, $current, $values = $HAGS_VALUES) {   # the names of the values that do not read back as set
+	# Save before writing, and only once: a second install must not save the tools' own values as the originals.
+	if (-not $recorded) { Save-HagsRecord $record $current $values }
+	else { Update-HagsRecordTargets $record $values }
+	foreach ($v in $values) { if (-not (Test-HagsValue $v $current[$v.Name])) { Set-RegVal $v.Key $v.Name $v.Value DWord } }
+	foreach ($v in $values) { if (-not (Test-HagsValue $v (Get-RegTyped $v.Key $v.Name))) { $v.Name } }
+}
+function Test-HagsPrevious($p, $cur) {   # the value reads as the saved one (Absent: no value)
+	if ($p.Kind -eq 'Absent') { return $null -eq $cur }
+	$null -ne $cur -and $cur.Kind -eq $p.Kind -and (@($cur.Value) -join "`n") -ceq (@($p.Value) -join "`n")
+}
+function Invoke-HagsRestore($record) {   # Restored, Kept (changed since the tools set it) and Failed (did not read back) value names
+	$r = [pscustomobject]@{ Restored = @(); Kept = @(); Failed = @() }
+	foreach ($p in @(Import-Clixml -LiteralPath $record)) {
+		$v = $HAGS_VALUES | Where-Object Name -eq $p.Name
+		if (-not $v) { $r.Kept += $p.Name; continue }
+		$expected = Get-HagsExpectedValue $v $p
+		$cur = Get-RegTyped $v.Key $v.Name
+		# Already equal to the saved previous value: skip writing and do not report as restored.
+		if (Test-HagsPrevious $p $cur) { continue }
+		# Read again: a value the user changed after the tools set it is the user's.
+		if (-not (Test-HagsValue $expected $cur)) { $r.Kept += $p.Name; continue }
+		switch ($p.Kind) {
+			'Absent' { Remove-RegVal $v.Key $v.Name }
+			'Binary' { Set-RegVal $v.Key $v.Name ([byte[]]$p.Value) Binary }
+			'MultiString' { Set-RegVal $v.Key $v.Name ([string[]]$p.Value) MultiString }
+			default { Set-RegVal $v.Key $v.Name $p.Value $p.Kind }
+		}
+		if (Test-HagsPrevious $p (Get-RegTyped $v.Key $v.Name)) { $r.Restored += $p.Name } else { $r.Failed += $p.Name }
+	}
+	if (-not $r.Failed.Count) { Remove-Item -LiteralPath $record }   # kept on a failure, so another uninstall can try again
+	$r
+}
+function Format-HagsValue($cur) {
+	if (-not $cur) { 'absent (default)' } elseif ($cur.Kind -eq 'DWord') { "DWORD $($cur.Value)" } else { "not a DWORD ($($cur.Kind))" }
+}
+function Get-HagsStatus {
+	$current = Get-HagsCurrent
+	$record = Get-HagsRecord
+	$saved = Test-Path -LiteralPath $record
+	foreach ($v in $HAGS_VALUES) {
+		$owner = if (-not $saved) { 'not managed by the tools' }
+			elseif (Test-HagsValue $v $current[$v.Name]) { 'set by the tools, previous value saved' }
+			else { 'changed since install, previous value saved' }
+		"$($v.Name)`: $(Format-HagsValue $current[$v.Name]); $owner"
+	}
+	if ($saved -and (Test-HagsSet $current $HAGS_VALUES)) { $HAGS_SENTENCE }
 }
 function Test-GuestDwordsNeeded($devs) {   # any key that does not hold every DWORD it should
 	foreach ($t in @(Get-GuestKeys $devs)) {
@@ -57,9 +223,13 @@ function Test-GuestDwordsNeeded($devs) {   # any key that does not hold every DW
 	}
 	$false
 }
-function Invoke-GspApply {
+function Invoke-GspApply([switch]$ForcePatch) {
 	$devs = @(Get-NvDisplayDevices)
 	if (-not $devs.Count) { Write-Host 'No NVIDIA display adapter with an installed driver was found. Install the NVIDIA vGPU guest driver first, then run this again.'; return 1 }
+	if (-not $ForcePatch -and (Test-AmpereOnlyDevices $devs)) {
+		Write-Host "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no guest patches on Ampere. Skipping $NAME (pass -ForcePatch to apply it anyway)."
+		return 0
+	}
 	$changed = @{}
 	foreach ($t in @(Get-GuestKeys $devs)) {
 		foreach ($w in @(Get-GuestDwords $devs)) {
@@ -78,18 +248,18 @@ function Invoke-GspApply {
 	foreach ($d in @(Get-NvDisplayDevices)) { Write-Host "$($d.Name): status $($d.Status)" }
 	0
 }
-function Test-GspPresent {   # any key that holds one of the values
-	foreach ($t in @(Get-GuestKeys @(Get-NvDisplayDevices))) { foreach ($n in $NAME, $BW_NAME) { if ($null -ne (Get-RegVal $t $n)) { return $true } } }
+function Test-GspPresent {   # any key that holds the value
+	foreach ($t in @(Get-GuestKeys @(Get-NvDisplayDevices))) { if ($null -ne (Get-RegVal $t $NAME)) { return $true } }
 	$false
 }
-function Invoke-GspRemove {   # removes both values from every key apply writes
+function Invoke-GspRemove {   # removes the setting from every key apply writes (plus any legacy Rm4598628 from older installs)
 	foreach ($t in @(Get-GuestKeys @(Get-NvDisplayDevices))) {
-		foreach ($n in $NAME, $BW_NAME) { if ($null -ne (Get-RegVal $t $n)) { Remove-RegVal $t $n; Write-Host "Removed $n from $t" } }
+		foreach ($n in $NAME, 'Rm4598628') { if ($null -ne (Get-RegVal $t $n)) { Remove-RegVal $t $n; Write-Host "Removed $n from $t" } }
 	}
 	0
 }
-function Get-GspStatus { Get-NvDisplayDevices | ForEach-Object { "$($_.Name) status=$($_.Status) class=$(Get-RegVal $_.ClassKey $NAME) $BW_NAME=$(Get-RegVal $_.ClassKey $BW_NAME)" }; "nvlddmkm=$(Get-RegVal $SVC $NAME) $BW_NAME=$(Get-RegVal $SVC $BW_NAME)" }
+function Get-GspStatus { Get-NvDisplayDevices | ForEach-Object { "$($_.Name) status=$($_.Status) class=$(Get-RegVal $_.ClassKey $NAME)" }; "nvlddmkm=$(Get-RegVal $SVC $NAME)" }
 switch ($Action) {
-	'apply' { exit (Invoke-GspApply) }
-	'status' { Get-GspStatus }
+	'apply' { exit (Invoke-GspApply -ForcePatch:$ForcePatch) }
+	'status' { Get-GspStatus; Get-HagsStatus }
 }

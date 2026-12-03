@@ -3,23 +3,27 @@
 # One step for the installed NVIDIA guest driver (the Linux twin of windows/driver-files.ps1).
 #   driver-files.sh plan | apply [file...] | saved | revert [file...] | status
 # plan:   prints "patch<TAB>file" for each file that apply would change, "already<TAB>file" for each file that has
-#         the patch already, "mismatch<TAB>file<TAB>reason" for each file whose rows do not match exactly (the
-#         code was not found the expected number of times, or other bytes are there) and "needs<TAB>file<TAB>libraries"
-#         for the X driver when libraries it loads are not installed (messages on stderr). Exit 3 when the version has
-#         no row, 1 when a file is missing or any file is a mismatch.
+#         the patch already, "unchanged<TAB>glob" for each file whose row for the version has the pattern - (the version
+#         is supported and the file needs no change), "skipped<TAB>file<TAB>reason" for each file that does not hold the
+#         code of its rows (not found the expected number of times, as in a newer build: a warning, the file stays as it
+#         is), "mismatch<TAB>file<TAB>reason" for each file whose code is found but not as the rows expect (other bytes at
+#         a site, or the code of two builds), "needs<TAB>file<TAB>libraries" for the X driver when libraries it loads are
+#         not installed (messages on stderr), and "unrecognized<TAB>version" when the version has no row (a warning;
+#         nothing to apply). Exit 1 when a file is missing or any file is a mismatch.
 # apply:  for nvidia-gridd, the libraries libcuda and libnvidia-opencl and the X driver nvidia_drv.so, runs
 #         pattern_apply.py with the rows of ../driver-rows.tsv for the installed driver version and, when a file
 #         changes, installs the result with driver-file.sh (the original is saved there); only the named files when
 #         any are given. A library is every file the loader resolves for its .so.1 name: the 64-bit one and, when
 #         installed, the 32-bit one. libcuda must be installed; libnvidia-opencl and the X driver are skipped with a
 #         note when absent (no OpenCL, no desktop). The X driver is patched like the others; when libraries it loads
-#         are missing (ldd shows them as not found), a note names them. All or nothing: a mismatch in any file changes
+#         are missing (ldd shows them as not found), a note names them. A skipped file is named in a warning and left
+#         unchanged; the other files are applied. All or nothing otherwise: a mismatch in any file changes
 #         no file; when a replace fails, every file this run replaced is put back, then the exit code is 1. Then
 #         restarts nvidia-gridd, if it is installed.
 # saved:  prints the installed path of every saved original of this driver version.
 # revert: puts every saved original (or the named files) of this driver version back and restarts nvidia-gridd.
 # status: driver-file.sh status.
-# Exit codes: 0 done (or nothing to do), 1 failed, 2 usage, 3 driver version not supported by this release.
+# Exit codes: 0 done (or nothing to do, also for a driver version this release does not recognize), 1 failed, 2 usage.
 # Test overrides: GS_DRIVER_VERSION, GS_STATE_DIR, GS_ROWS, GS_GRIDD, GS_XMODDIRS (X module dirs, colon-separated);
 # the libraries come from "ldconfig -p", which a test replaces with a stand-in ldconfig earlier in PATH.
 set -u
@@ -48,10 +52,11 @@ missing_libs() {
 	ldd -- "$1" 2>/dev/null | awk '/not found/ { printf "%s%s", s, $1; s = " " }'
 }
 
-# row_globs: the file globs of ../driver-rows.tsv that have a row for $ver (a row's version is the version or its major, x = any digit).
+# row_globs [-]: the file globs of ../driver-rows.tsv that have a row to apply for $ver (a row's version is the version or its
+# major, x = any digit); with -, the globs whose row for $ver has the pattern - (supported, no change).
 row_globs() {
 	major=${ver%%.*}
-	awk -F'\t' '!/^[ \t]*(#|$)/ { print $2 "\t" $1 }' "$rows" | while IFS='	' read -r v g; do
+	awk -F'\t' -v want="${1:-}" '!/^[ \t]*(#|$)/ && (($3 == "-") == (want == "-")) { print $2 "\t" $1 }' "$rows" | while IFS='	' read -r v g; do
 		linux_glob "$g" || continue
 		vp=$(printf '%s' "$v" | tr x '?')
 		# shellcheck disable=SC2254
@@ -89,19 +94,30 @@ restart_gridd() {
 	echo "nvidia-gridd restarted"
 }
 
+# unrecognized <tmp>: the driver version has no row; a warning, and nothing to do.
+unrecognized() {
+	unknown=1
+	for _u in list already mismatch skipped needs unchanged; do : >"$1/$_u"; done
+	echo "warning: NVIDIA driver $ver: this driver version is not recognized; the guest tools have nothing to apply" >&2
+}
+
 # plan_files <tmp>: runs pattern_apply.py on the installed files of every row glob of this driver version (the files of
 # one glob in one run); fills <tmp>/list with "file<TAB>patched copy" for the files that change, <tmp>/already with
-# the files that have the patch, <tmp>/mismatch with "file<TAB>reason" and <tmp>/needs with "file<TAB>libraries".
-# Exit 3 when the driver version has no row; exit 1 when a row's file is not found (or not the file the glob names);
+# the files that have the patch, <tmp>/skipped and <tmp>/mismatch with "file<TAB>reason" and <tmp>/needs with "file<TAB>libraries".
+# A driver version with no row is warned about on stderr (unknown=1, nothing to do); exit 1 when a row's file is not found (or not the file the glob names);
 # nothing is installed.
 plan_files() {
 	tmpd=$1
 	: >"$tmpd/list"
 	: >"$tmpd/already"
 	: >"$tmpd/mismatch"
+	: >"$tmpd/skipped"
 	: >"$tmpd/needs"
 	globs=$(row_globs) || die "cannot read $rows"
-	[ -n "$globs" ] || die "NVIDIA driver $ver is not supported by this guest-tools release; nothing was changed" 3
+	row_globs - >"$tmpd/unchanged" || die "cannot read $rows"
+	unknown=0
+	[ -n "$globs" ] || [ -s "$tmpd/unchanged" ] || unrecognized "$tmpd"
+	[ -n "$globs" ] || return 0
 	command -v python3 >/dev/null 2>&1 || die "python3 is needed: install it with your package manager, then run this again; nothing was changed"
 	n=0
 	oldifs=$IFS
@@ -139,11 +155,15 @@ plan_files() {
 			why=$(sed -n 's/^refused: //p' "$tmpd/log" | head -n 1)
 			while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "${why:-the rows do not match}" >>"$tmpd/mismatch"; shift 2; done
 			continue ;;
-		3) die "NVIDIA driver $ver is not supported by this guest-tools release; nothing was changed" 3 ;;
+		3) unrecognized "$tmpd"; break ;;   # pattern_apply.py has no row for the version either
 		*) cat "$tmpd/log" >&2; die "pattern_apply.py failed for $files (exit $rc); nothing was changed" ;;
 		esac
 		while [ $# -gt 0 ]; do
-			if cmp -s -- "$1" "$2"; then printf '%s\n' "$1" >>"$tmpd/already"; else printf '%s\t%s\n' "$1" "$2" >>"$tmpd/list"; fi
+			if [ ! -e "$2" ]; then   # pattern_apply.py skipped it: its rows did not match (its warning names the row)
+				why=$(grep -F -- "warning: $1: " "$tmpd/log" | head -n 1)
+				why=${why#"warning: $1: "}
+				printf '%s\t%s\n' "$1" "${why%"; skipping this file, it is left unchanged"}" >>"$tmpd/skipped"
+			elif cmp -s -- "$1" "$2"; then printf '%s\n' "$1" >>"$tmpd/already"; else printf '%s\t%s\n' "$1" "$2" >>"$tmpd/list"; fi
 			shift 2
 		done
 	done
@@ -167,15 +187,25 @@ needs_notes() {
 	done <"$1/needs"
 }
 
+# skipped_notes <tmp>: one warning per file whose rows did not match.
+skipped_notes() {
+	while IFS='	' read -r f why; do
+		echo "warning: $f does not match the expected binary pattern for driver $ver ($why); left unchanged"
+	done <"$1/skipped"
+}
+
 do_plan() {
 	ver=$(version) || exit $?
 	tmp=$(mktemp -d) || die "no temp folder"
 	trap 'rm -rf "$tmp"' EXIT INT TERM
 	plan_files "$tmp"
 	sed 's/^/already	/' "$tmp/already"
+	sed 's/^/unchanged	/' "$tmp/unchanged"
 	cut -f1 "$tmp/list" | sed 's/^/patch	/'
 	sed 's/^/needs	/' "$tmp/needs"
+	sed 's/^/skipped	/' "$tmp/skipped"
 	sed 's/^/mismatch	/' "$tmp/mismatch"
+	[ "$unknown" = 0 ] || printf 'unrecognized\t%s\n' "$ver"
 	[ ! -s "$tmp/mismatch" ]
 }
 
@@ -199,6 +229,7 @@ do_apply() {
 		die "the files above do not match the rows of driver $ver; nothing was changed"
 	fi
 	needs_notes "$tmp" >&2
+	skipped_notes "$tmp" >&2
 	: >"$tmp/done"
 	while IFS='	' read -r f out; do
 		wanted "$f" || continue
@@ -206,7 +237,7 @@ do_apply() {
 		rollback "$tmp/done" || die "replacing $f failed, and not every file this run replaced could be put back (see above)"
 		die "replacing $f failed; the $(wc -l <"$tmp/done") file(s) this run had replaced were put back, so nothing was changed"
 	done <"$tmp/list"
-	[ -s "$tmp/done" ] || { sed 's/^/already patched: /' "$tmp/already"; echo "nothing to do"; exit 0; }
+	[ -s "$tmp/done" ] || { sed 's/^/already patched: /' "$tmp/already"; sed "s/^/no change needed: /; s/\$/ (driver $ver)/" "$tmp/unchanged"; echo "nothing to do"; exit 0; }
 	echo "The driver files are patched."
 	restart_gridd
 }

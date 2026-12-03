@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: MIT
+# geforce-sriov: per-PF default vgpu_params injection in nvidia-vgpu-vfio.ko.
+#
+# Adds a writable default_vgpu_params module parameter
+# ("<pf_bdf>=k1=v1,k2=v2;..." or "*=k1=v1") applied inside nv_vgpu_vfio_create()
+# whenever a VF vGPU instance is created by any hypervisor (Proxmox, libvirt,
+# or direct QEMU), eliminating stopped-VM pre-typing and userspace write races.
+--- a/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c
++++ b/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c
+@@ -54,6 +54,111 @@
+ #if defined(NV_VGPU_KVM_BUILD)
+ NvBool is_driver_vm;
+ 
++static DEFINE_MUTEX(gs_default_vgpu_params_lock);
++static char gs_default_vgpu_params[1024];
++
++static int gs_default_vgpu_params_set(const char *val,
++                                      const struct kernel_param *kp)
++{
++    size_t len;
++
++    (void)kp;
++    if (!val)
++        return -EINVAL;
++
++    len = strlen(val);
++    while (len > 0 && (val[len - 1] == '\n' || val[len - 1] == '\r'))
++        len--;
++    if (len >= sizeof(gs_default_vgpu_params))
++        return -EINVAL;
++
++    mutex_lock(&gs_default_vgpu_params_lock);
++    memcpy(gs_default_vgpu_params, val, len);
++    gs_default_vgpu_params[len] = '\0';
++    mutex_unlock(&gs_default_vgpu_params_lock);
++    return 0;
++}
++
++static int gs_default_vgpu_params_get(char *buf, const struct kernel_param *kp)
++{
++    int ret;
++
++    (void)kp;
++    mutex_lock(&gs_default_vgpu_params_lock);
++    ret = scnprintf(buf, PAGE_SIZE, "%s\n", gs_default_vgpu_params);
++    mutex_unlock(&gs_default_vgpu_params_lock);
++    return ret;
++}
++
++static const struct kernel_param_ops gs_default_vgpu_params_ops = {
++    .set = gs_default_vgpu_params_set,
++    .get = gs_default_vgpu_params_get,
++};
++
++module_param_cb(default_vgpu_params, &gs_default_vgpu_params_ops, NULL, 0644);
++MODULE_PARM_DESC(default_vgpu_params,
++                 "Per-PF default vgpu_params applied at VF creation (bdf=k=v,...;...)");
++
++static void gs_apply_default_vgpu_params(vgpu_dev_t *vgpu_dev,
++                                         struct pci_dev *parent_dev)
++{
++    char pf_bdf[32];
++    const char *p;
++    const char *best = NULL;
++    size_t best_len = 0;
++    size_t pf_len;
++
++    if (!vgpu_dev || !parent_dev)
++        return;
++
++    pf_len = scnprintf(pf_bdf, sizeof(pf_bdf), "%04x:%02x:%02x.%x",
++                       NV_PCI_DOMAIN_NUMBER(parent_dev),
++                       NV_PCI_BUS_NUMBER(parent_dev),
++                       NV_PCI_SLOT_NUMBER(parent_dev),
++                       PCI_FUNC(parent_dev->devfn));
++
++    mutex_lock(&gs_default_vgpu_params_lock);
++    p = gs_default_vgpu_params;
++    while (*p != '\0')
++    {
++        const char *semi = strchr(p, ';');
++        const char *end = semi ? semi : p + strlen(p);
++        const char *eq = memchr(p, '=', end - p);
++
++        if (eq && eq > p && eq + 1 < end)
++        {
++            size_t key_len = eq - p;
++            const char *val = eq + 1;
++            size_t val_len = end - val;
++
++            if (key_len == pf_len && strncasecmp(p, pf_bdf, pf_len) == 0)
++            {
++                best = val;
++                best_len = val_len;
++                break;
++            }
++            if (key_len == 1 && p[0] == '*' && best == NULL)
++            {
++                best = val;
++                best_len = val_len;
++            }
++        }
++
++        if (!semi)
++            break;
++        p = semi + 1;
++    }
++
++    if (best != NULL && best_len > 0)
++    {
++        if (best_len >= sizeof(vgpu_dev->config_params))
++            best_len = sizeof(vgpu_dev->config_params) - 1;
++        memcpy(vgpu_dev->config_params, best, best_len);
++        vgpu_dev->config_params[best_len] = '\0';
++    }
++    mutex_unlock(&gs_default_vgpu_params_lock);
++}
++
+ #define IS_NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY(state)                  \
+             ((state == NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY_ACTIVE) ||  \
+              (state == NV_VFIO_DEVICE_STATE_MIGRATION_STOPNCOPY_WARM))
+@@ -1503,7 +1608,8 @@
+     vgpu_dev->phys_mappings.bar1_vma = NULL;
+     vgpu_dev->gpu_instance_id = gpu_instance_id;
+     vgpu_dev->placement_id = placement_id;
++    gs_apply_default_vgpu_params(vgpu_dev, parent_device);
+ 
+     INIT_LIST_HEAD(&vgpu_dev->next);
+     INIT_LIST_HEAD(&vgpu_dev->file_private_list);
+     init_waitqueue_head(&vgpu_dev->wait_queue);

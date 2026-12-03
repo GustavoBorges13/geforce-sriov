@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 # guest-tools/windows/driver-files.ps1 under PowerShell 7 on Linux, with a stand-in for pattern-apply.ps1 and for
 # Win32_VideoController (the real driver-file.ps1 writes real temp files): apply, status and revert find the adapter
-# through the one lookup, a supported version applies and status shows replaced, an unsupported version stops with the
-# message and changes nothing, an already patched file is left alone, revert restores the original, a file whose rows do
-# not match is named with the reason and no file changes, and the real pattern-apply.ps1's refusal reaches the plan.
+# through the one lookup, a supported version applies and status shows replaced, an unrecognized version warns and
+# changes nothing, an already patched file is left alone, revert restores the original, and with the real
+# pattern-apply.ps1 a file without the code of its rows is skipped with a warning, while a file whose code is there but
+# not as its row expects is named with the reason and no file changes.
 # GS_PWSH names another pwsh binary.
 set -u
 here=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)
@@ -27,7 +28,7 @@ function Start-NvService {}
 function Grant-FileAccess($p) {}
 $rows = Join-Path $root 'rows.tsv'
 $script:ROWS = $rows
-Set-Content -LiteralPath $rows -Value "# example`nexample.dll`t599.91`t00`t0`t00`t01`t1`nmajor.dll`t997`t00`t0`t00`t01`t1"
+Set-Content -LiteralPath $rows -Value "# example`nexample.dll`t599.91`t6e 6f ??`t2`t20`t21`t1`nmajor.dll`t997`t00`t0`t00`t01`t1`nnochange.dll`t599.93`t-`t-`t-`t-`t-"
 # The one adapter lookup, as on a guest whose driver was staged outside a normal install: Win32_VideoController is all
 # there is (no PnP cmdlets, no DriverDatabase registry key, no pnputil); InstalledDisplayDrivers names the package folder.
 $pkgDir = Join-Path $STORE 'nvgridsw.inf_amd64_bbbb'; New-Item -ItemType Directory -Path $pkgDir | Out-Null
@@ -68,9 +69,20 @@ Check ((Quiet { Invoke-DriversRevert }) -eq 0 -and (Get-Sha256 $dll) -eq $h0) 'r
 
 $global:nv.DriverVersion = '32.0.15.9992'
 $rc = Quiet { Invoke-DriversApply }
-Check ($rc -eq 3 -and (Get-Sha256 $dll) -eq $h0) 'an unsupported version did not stop with 3 and leave the file alone'
+Check ($rc -eq 0 -and (Get-Sha256 $dll) -eq $h0) 'an unrecognized version did not exit 0 and leave the file alone'
 $msg = (& { Invoke-DriversApply } 6>&1 | Out-String)
-Check ($msg -like '*not supported by this guest-tools release*') 'the unsupported message is missing'
+Check ($msg -like '*warning:*this driver version is not recognized; the guest tools have nothing to apply*') 'the unrecognized warning is missing'
+$global:nv.DriverVersion = '32.0.15.9991'
+
+# a supported version whose files need no change (row with the pattern -): exit 0 with a note, no file is planned or touched;
+# it is not the unrecognized version
+Check (@(Get-RowFiles '599.93').Count -eq 0 -and (Get-UnchangedFiles '599.93') -contains 'nochange.dll') 'a no-change row was taken as a row to apply'
+$global:nv.DriverVersion = '32.0.15.9993'
+$tmpd = New-TempDir
+$plan = Get-DriversPlan $tmpd
+Check ($plan.Rc -eq 0 -and $plan.Items.Count -eq 0 -and $plan.Unchanged -contains 'nochange.dll') "a no-change version did not plan as supported: Rc $($plan.Rc)"
+$msg = (& { Invoke-DriversApply } 6>&1 | Out-String)
+Check ((Quiet { Invoke-DriversApply }) -eq 0 -and $msg -like '*no change needed: nochange.dll (driver 599.93)*' -and (Get-Sha256 $dll) -eq $h0) 'a no-change version did not exit 0 with its note and nothing changed'
 $global:nv.DriverVersion = '32.0.15.9991'
 
 # a damaged saved original stops the replace (the other hash checks of driver-file.ps1 are in test-windows-tools.sh)
@@ -83,18 +95,26 @@ $rc = Quiet { Invoke-Replace 'example.dll' $s1 }
 $msg = (& { Invoke-Replace 'example.dll' $s1 } 6>&1 | Out-String)
 Check ($rc -eq 1 -and (Get-Sha256 $dll) -eq $h0 -and $msg -like '*Nothing was changed*') 'a damaged saved original did not stop the replace with nothing changed'
 
-# the real pattern-apply.ps1: a file without the row's pattern is refused (exit 2) and its message is the plan's reason
+# the real pattern-apply.ps1: a file without the row's code is skipped (a warning, no output file, exit 0); the plan
+# lists it with the reason, and apply warns, leaves it as it is and exits 0
 . (Join-Path $env:GS_DIR 'driver-files.ps1')
 function Get-CimInstance { [pscustomobject]@{ Name = 'Basic'; PNPDeviceID = 'ROOT\BASICDISPLAY\0000'; DriverVersion = '10.0.26100.1'; InstalledDisplayDrivers = $null }; $global:nv }
 $script:ROWS = Join-Path $root 'rows.tsv'   # dot-sourcing set $ROWS (and $rows, the same variable) to the disc's rows file
-[IO.File]::WriteAllText($dll, 'no pattern here')
+[IO.File]::WriteAllText($dll, 'xyz')
 $tmpd = New-TempDir
 $plan = Get-DriversPlan $tmpd
-Check ($plan.Rc -eq 1 -and $plan.Mismatch.Count -eq 1 -and $plan.Mismatch[0].Name -eq 'example.dll' -and $plan.Mismatch[0].Reason -like 'row 0: *') "the real refusal did not reach the plan: $($plan.Mismatch | Out-String)"
-# a mismatch: apply names the file with the reason and changes nothing
-function Invoke-PatternApply($v, $in, $out) { $script:patternError = 'row 0: 0 matches, expected 1; refused'; 2 }
+Check ($plan.Rc -eq 0 -and $plan.Mismatch.Count -eq 0 -and $plan.Skipped.Count -eq 1 -and $plan.Skipped[0].Name -eq 'example.dll' -and $plan.Skipped[0].Reason -eq 'row 0: 0 matches, expected 1') "a file without the code was not planned as skipped: $($plan.Skipped | Out-String)"
 $msg = (& { Invoke-DriversApply } 6>&1 | Out-String)
-Check ((Get-Content -LiteralPath $dll -Raw) -eq 'no pattern here' -and $msg -like '*example.dll: row 0: 0 matches, expected 1; refused*' -and $msg -like '*nothing was changed*') 'a mismatch was not named, or a file changed'
+Check ((Get-Content -LiteralPath $dll -Raw) -eq 'xyz' -and $msg -like '*warning: example.dll does not match the expected binary pattern for driver 599.91 (row 0: 0 matches, expected 1); left unchanged*') "a skipped file was not named in a warning, or it changed: $msg"
+Check ((Quiet { Invoke-DriversApply }) -eq 0) 'a skipped file did not exit 0'
+# the real pattern-apply.ps1: the code is there but the bytes at the site are neither old nor new: refused (exit 2), the
+# reason is in the plan, and apply names the file with the reason, changes nothing and exits 1
+[IO.File]::WriteAllText($dll, 'nothing')
+$tmpd = New-TempDir
+$plan = Get-DriversPlan $tmpd
+Check ($plan.Rc -eq 1 -and $plan.Mismatch.Count -eq 1 -and $plan.Mismatch[0].Name -eq 'example.dll' -and $plan.Mismatch[0].Reason -eq 'row 0: bytes at 0x2 are neither old nor new; refused') "the real refusal did not reach the plan: $($plan.Mismatch | Out-String)"
+$msg = (& { Invoke-DriversApply } 6>&1 | Out-String)
+Check ((Get-Content -LiteralPath $dll -Raw) -eq 'nothing' -and $msg -like '*example.dll: row 0: bytes at 0x2 are neither old nor new; refused*' -and $msg -like '*nothing was changed*') 'a mismatch was not named, or a file changed'
 Check ((Quiet { Invoke-DriversApply }) -eq 1) 'a mismatch did not exit 1'
 # a supported version whose file is not in the package: exit 1, nothing changed
 Remove-Item -LiteralPath $dll -Force

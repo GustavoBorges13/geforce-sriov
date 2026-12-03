@@ -8,20 +8,18 @@
 # - keys match [a-z0-9_.:]+ (lowercase letters, digits, _ . and :)
 # - a line whose first byte is '#' is a comment
 # - empty lines are ignored
-# - no spaces, tabs or '\r' anywhere in a line
+# - no spaces, tabs or '\r' anywhere in a line (required by the hook; the CLI normalizes on write)
 # - values cannot be empty
 # - a duplicate key makes the whole file invalid
-# The CLI refuses an unknown key. The hook ignores keys it does not use.
+# The CLI warns and ignores unknown keys. The hook ignores keys it does not use.
 #
 # `geforce-sriov setup` writes this file with bdfs= set. This example lists
 # every key. It selects no GPU, so nothing would be activated with it as is.
 #
-# d3cold: `off` records your consent that `geforce-sriov activate` keeps the
-# selected laptop GPUs powered. This turns off D3cold, the state in which a
-# laptop cuts power to an idle GPU. `off` is the only value. Only
-# `sudo geforce-sriov setup --disable-d3cold` writes it, and only for laptop GPUs.
-# Without it, `activate` refuses the run when a laptop GPU is selected. Absent:
-# no consent.
+# d3cold: optional override (`off` is the only value). `geforce-sriov activate`
+# disables D3cold automatically on listed laptop GPUs without this key. Set
+# d3cold=off by hand only to force the same protection on an unlisted laptop GPU.
+# Absent: automatic detection for listed laptops.
 #d3cold=off
 #
 # bdfs: the GPUs (physical function, canonical lowercase dddd:bb:ss.0, comma
@@ -29,77 +27,109 @@
 # The hook in nvidia-vgpud reports each listed GPU under the device ID of a
 # professional card: the RTX A6000 for Ampere, the RTX 6000 Ada for Ada and the
 # RTX PRO 6000 Blackwell for Blackwell. It asks the driver which GPU each answer
-# belongs to, using read-only queries, and acts on any host driver of the major
-# this package admits (580.x); on another major every query passes through
+# belongs to, using read-only queries, and acts on any host driver of a major
+# this package admits (580.x, 620.x); on another major every query passes through
 # unchanged. If the queries fail, the hook changes the device ID only when every
 # NVIDIA GPU with that ID is listed. Every other reply stays unchanged.
 # Absent: no GPU is selected, the boot services activate nothing and the hook
 # passes everything through.
 #bdfs=0000:01:00.0
 #
-# ari: enable ARI in software (on|off). ARI is a PCIe feature that lets a
-# device have more than 8 functions. It applies to Ampere and Ada cards, which
-# hide ARI on their VFs: on presents the card's hidden ARI capability and turns
-# on ARI forwarding in the bridge above. An Ampere or Ada card does not answer
-# functions above 7, so it presents at most 4 VFs. A Blackwell card shows ARI
-# itself and decodes it, so it may present up to 16, and this switch does not
-# change it. Set off if VF enable or VM start does not complete. pci=noari on
-# the kernel command line also forces it off.
+# ari: enable PCIe ARI 8-bit function routing (on|off). ARI lets a PCIe device
+# address more than 8 functions. It applies to Ampere and Ada cards, which hide
+# ARI by default: with ari=on and verified booter firmware staged in
+# /lib/firmware/geforce-sriov/booter/, Ampere presents up to 16 native VFs (up
+# to 32 with the PCI helper) and Ada presents up to 32 RM VFs. With ari=off or
+# without booter firmware, Ampere and Ada fall back cleanly to legacy 4-VF mode
+# (functions 0..7 only). A Blackwell card exposes ARI natively and presents up
+# to 32 VFs, so this switch does not change it. Set off if VF enable or VM start
+# does not complete. pci=noari on the kernel command line also forces it off.
 ari=on
 #
-# display: NVIDIA's display modules and KMS, which drive the host console
-# (boot-gpu|off). off builds none, as on NVIDIA's vGPU host: a monitor on the
-# boot display GPU goes dark or stays on the startup text once geforce-sriov
-# takes the GPU, and the host is reached over SSH or the Proxmox VE web
-# interface. off is what an absent key means. boot-gpu builds the display
-# modules for the boot display GPU when it is selected, and any other selected
-# GPU serves VMs only: the console and desktop run on the boot GPU only, because
-# NVIDIA's display module hangs the host GPU setup when it takes another GPU.
-# NVIDIA does not officially support a host display on a vGPU card. A host
-# display uses video memory, so the largest vGPU types can fail to start while
-# it runs. Turning it on or off builds NVIDIA's modules again on every
-# generation; on an Ada or Ampere boot display GPU the build also changes the
-# display setting (the display change; on Ada also the change that lets VMs
-# take free video memory instead of NVIDIA's fixed slots). With the boot
-# display GPU selected, power the machine off and on afterwards (not a
-# reboot); otherwise the next boot applies it.
-display=off
+# host_display: host display mode on the boot display GPU (off|console|desktop).
+# - off (default): build no display modules, matching NVIDIA's vGPU host. A monitor
+#   on the boot GPU goes dark or stays on startup text once geforce-sriov takes it;
+#   reach the host over SSH or the Proxmox VE web interface.
+# - console: build nvidia-modeset and nvidia-drm for the boot GPU so the host TTY
+#   and framebuffer console keep working. Other selected GPUs serve VMs only.
+# - desktop: same as console, plus install NVIDIA's host X11/Wayland/OpenGL/Vulkan
+#   libraries from the Linux guest package so a host desktop can run on the boot GPU.
+# NVIDIA does not officially support a host display on a vGPU card. A host display
+# uses VRAM, so the largest vGPU types can fail to start while it runs. Changing
+# between off and console/desktop rebuilds NVIDIA's modules and needs a cold power
+# cycle when the boot display GPU is selected. Changing between console and desktop
+# installs or removes host libraries with `sudo geforce-sriov setup --host-display=...`
+# (restart your display manager afterwards).
+host_display=off
 #
 # host_cuda: build nvidia-uvm and install NVIDIA's CUDA library, its NVENC and
 # NVDEC libraries and its CUDA programs (MPS, nvidia-persistenced, which is not
 # started), so that CUDA and video programs (ffmpeg) can run on the host
-# (on|off). Needs the Linux driver package. The files go where NVIDIA's
-# installer puts them (such as /usr/lib/x86_64-linux-gnu and /usr/bin). Off
-# unless set. NVIDIA does not officially support host CUDA on a vGPU card.
-# Turning it on or off builds NVIDIA's modules again (with an Ada card
-# selected, also the change that lets VMs take free video memory) and takes
-# effect at the next boot.
+# (on|off). Orthogonal to host_display (works with off, console, or desktop).
+# Needs the Linux driver package. The files go where NVIDIA's installer puts them
+# (such as /usr/lib/x86_64-linux-gnu and /usr/bin). Off unless set. NVIDIA does not
+# officially support host CUDA on a vGPU card. Turning it on or off builds NVIDIA's
+# modules again and takes effect at the next boot.
+# For host_cuda and host_display=desktop alike: a file of another package in the
+# way is set aside first (dpkg-divert for a Debian package, else a move to
+# /var/lib/geforce-sriov/backup). Turning off or uninstalling restores each file.
 host_cuda=off
 #
-# host_desktop: NVIDIA's graphics libraries and programs for the host desktop
-# (on|off). They come from the Linux driver package and go where NVIDIA's
-# installer puts them (such as /usr/lib/x86_64-linux-gnu, /usr/lib/xorg/modules
-# and /usr/bin), with the 32-bit files where the host has a 32-bit library
-# folder. off is what an absent key means. on needs display=boot-gpu: a config
-# with host_desktop=on and display=off is refused. The libraries are installed
-# when a selected GPU is the boot display; that GPU then draws the desktop.
-# geforce-sriov skips the libraries when another NVIDIA graphics driver owns
-# those files. NVIDIA does not officially support a host desktop on a vGPU card.
-# For host_cuda and host_desktop alike: a file of another package in the way is
-# set aside first (dpkg-divert for a Debian package, else a move to
-# /var/lib/geforce-sriov/backup). off and uninstall remove the files and put
-# each one back.
-# To change it, run `sudo ./geforce-sriov setup --host-desktop=on|off` in
-# the source folder. It needs no rebuild and no reboot. Restart the display
-# server afterwards.
-host_desktop=off
+# p2p: host Type 2 BAR1 GPU-to-GPU peer-to-peer support (off|on|cross).
+# Per D-DEFAULT-DC-WS, defaults to on (workstation/datacenter default).
+# Requires host driver R620 (620.x+) and at least two selected GPUs with
+# Resizable BAR (BAR1 >= 1 GiB). Type-2 BAR1 P2P works with stock BIOS ACS
+# enabled via the root complex; disabling ACS in BIOS is optional for direct
+# switch or peer routing.
+# - on (default): same-generation BAR1 P2P kernel patches and RMPcieP2PType=1;
+#   RMForceStaticBar1=1 (no libcuda changes).
+# - off: disable P2P patches and registry dwords (stock driver and stock libcuda.so).
+# - cross: adds cross-generation kernel patches and a pattern-located 1-byte
+#   host libcuda.so edit with automatic backup and SHA-256 verified revert.
+# `sudo geforce-sriov setup --p2p off|on|cross` writes it.
+p2p=on
+#
+# vf_bar1 / vf_bar1.ADDRESS: zero-patch VF Resizable BAR (ReBAR) aperture size
+# (auto|off|64m|128m|256m|512m|1g|2g|4g|8g|16g|32g, or raw MiB 64..32768).
+# Per D-DEFAULT-DC-WS, defaults to auto (sizes each VF BAR1 cleanly up to the
+# host PCIe root-port window and sets override_bar1_size=1 in vgpu_params).
+# Set off to keep stock 256M VF BAR1. Per-card vf_bar1.ADDRESS overrides global.
+vf_bar1=auto
+#vf_bar1.0000:01:00.0=4g
+#
+# live_migration: vGPU live migration and suspend/resume support (on|off).
+# Per D-DEFAULT-DC-WS, defaults to on (2-byte vgpu-live-migration patch;
+# runtime kill-switch RmEnableKvmVgpuMigration=0 remains available).
+live_migration=on
+#
+# dc_unlocks: bare-metal datacenter & workstation RM unlocks (on|off).
+# Per D-DEFAULT-DC-WS, defaults to on (dc-info-tesla, dc-bw-atomics, dc-brand-quadro).
+dc_unlocks=on
+#
+# tensor_fp32: unlock full 2x FP32-accumulate Tensor Core throughput on Ampere
+# (GA10x) and Ada (AD10x) GPUs before the NVIDIA driver loads (on|off).
+# Defaults to on. Writes SM Speed-Select registers 0x0082381c and 0x00823820
+# once the 4-slot booter PLM unlock opens 0x00823804; survives PF FLR and
+# applies to the host and all vGPU VMs with no driver edits. No effect on Blackwell.
+tensor_fp32=on
+#
+# mig: Blackwell Universal MIG / SMG unlock rows (on|off).
+# Per D-DEFAULT-DC-WS, defaults to on (applied only on R620+ hosts with a
+# selected Blackwell GB202..GB207 GPU; zero MIG rows on R580 or Ampere/Ada).
+# Set mig=off to opt out.
+mig=on
+#
+# openc_scheduler: replace binary scheduler edit with open-C cprm-nostall-nvc.patch
+# scheduler patch (on|off). Defaults to on; set openc_scheduler=off to fall back
+# to the legacy binary scheduler patch.
+openc_scheduler=on
 #
 # msix: reveal the hidden MSI-X capability, the interrupt mechanism of the
 # card (on|off). It applies to Ampere and Ada cards, which hide MSI-X on their
 # VFs. A Blackwell card shows MSI-X itself, so this switch does not change it.
 msix=on
 #
-# vfs: VFs presented per selected GPU (1 to 16). Absent: 4, or fewer when the
+# vfs: VFs presented per selected GPU (1 to 32). Absent: 4, or fewer when the
 # GPU's memory holds fewer instances of its default vGPU type (min(4, the
 # type's count in the GPU's type table)). setup works this out when it can
 # read the GPU's memory (a bound NVIDIA driver, or the type table an earlier
@@ -107,16 +137,17 @@ msix=on
 # the plan and saves it as the GPU's count. On a fresh host where the memory is
 # not known yet, the first boot makes 4 VFs and the next boot the count that
 # fits; the plan says so.
-# Ampere and Ada present at most 4 (no ARI decoding in the GPU): a vfs above 4
-# is refused on them. A Blackwell GPU presents up to 16, as many as land on free
-# functions of its bus (ARI), fit the address space above it and fit its type.
+# With ARI active, Ampere presents up to 16 native VFs (up to 32 with the PCI
+# helper) and Ada presents up to 32 RM VFs; without ARI (ari=off or booter
+# firmware absent), Ampere and Ada fall back cleanly to at most 4 VFs and a vfs
+# above 4 is refused. A Blackwell GPU presents up to 32 VFs natively. All counts
+# remain bounded by free bus functions, upstream PCIe BAR space, and VRAM.
 # A count you set above the instances of the GPU's type is refused before any
 # change, naming the count that fits; a type you choose with the default count
 # lowers the count to what the type fits.
 # `sudo geforce-sriov setup --vfs N` writes it for every GPU. vfs.ADDRESS sets
-# one GPU. It takes effect at the next boot. On a Blackwell GPU, a higher count
-# set in this file by hand also needs `sudo geforce-sriov rebuild` before the
-# reboot; setup does it itself. `geforce-sriov status` names the limit.
+# one GPU. It takes effect at the next boot (no nvidia.ko rebuild is needed).
+# `geforce-sriov status` names the limit.
 #vfs=4
 #
 # sriov_manage: the NVIDIA tool that `geforce-sriov activate` uses to enable the VFs
@@ -133,21 +164,25 @@ msix=on
 # Blackwell).
 # A type whose instances in the GPU's memory are fewer than a VF count you set
 # is refused, naming the count that fits.
-# `sudo geforce-sriov setup --type N` writes it for every selected GPU.
+# `sudo geforce-sriov setup --type N` writes `type=N` globally; `--type ADDRESS=N`
+# writes `type.ADDRESS=N` for one GPU.
 # `nvidia-smi vgpu -s` lists the types a GPU offers before a type is set.
+#type=1521
 #type.0000:01:00.0=1521
 #
 # vfs.ADDRESS: the VF count of one GPU, by the address of its physical function
 # as in bdfs. It wins over vfs.
 #vfs.0000:01:00.0=2
 #
-# frame_rate_cap.ADDRESS: the frame-rate cap of the VFs of one GPU under the
-# best-effort scheduler, by the address of its physical function as in bdfs
+# frame_rate_cap / frame_rate_cap.ADDRESS: the frame-rate cap of VFs under the
+# best-effort scheduler, globally or by physical function address as in bdfs
 # (default|off). With NVIDIA's default, OpenGL programs in a VM can be held to
 # 60 FPS (45 FPS on B types); off holds no program. default keeps NVIDIA's
 # limit, the same as no key. It is applied before the VM starts. off is refused
 # on a GPU whose scheduler is equal-share or fixed-share, which have no cap.
-# `setup --frame-rate-cap ADDRESS=default|off` writes it (default removes the key).
+# `setup --fps-cap default|off` sets the global key; `--fps-cap ADDRESS=default|off`
+# sets one GPU (default removes the key).
+#frame_rate_cap=off
 #frame_rate_cap.0000:01:00.0=off
 #
 # vf_types.ADDRESS: one type ID for each VF of one GPU (mixed sizes), for
@@ -158,7 +193,7 @@ msix=on
 # (best-effort|equal-share|fixed-share), with NVIDIA's own scheduling frequency
 # and averaging factor. best-effort is NVIDIA's default and keeps the frame-rate
 # limit of a vGPU. equal-share gives every running vGPU the same share,
-# fixed-share the share its vGPU type sets; both remove that limit. install
+# fixed-share the share its vGPU type sets; both remove that limit. setup
 # writes it as NVIDIA's registry setting RmPVMRL for each card whose scheduler is
 # not best effort (/etc/modprobe.d/geforce-sriov-registry.conf); NVIDIA's driver
 # reads it when it loads. A change is also set at once on a card with no typed
@@ -170,12 +205,20 @@ msix=on
 # scheduler.ADDRESS: the scheduler of one card, which wins over scheduler= for
 # it, for example scheduler.0000:02:00.0=equal-share.
 #
+# force.ADDRESS: apply mechanisms to one card even when it does not need them
+# (livepatch, identity, vfcount, comma-separated). Without it each mechanism
+# acts only where the card needs it: a card whose own PCI chain shows SR-IOV
+# skips the PCI helper's reveal, a card that already has its generation's vGPU
+# board ID skips the identity rewrite, and a card whose TotalVFs holds the
+# count skips the VF-count raise. status and check show each one per card.
+#force.0000:01:00.0=identity
+#
 # guest_tools: put the guest tools ISO on this host at install, and into a VM's
 # CD drive when `geforce-sriov vm attach` gives the VM a vGPU (on|off).
-# `geforce-sriov vm guest-tools VM` inserts it by hand. Absent: on.
+# `geforce-sriov vm iso VM` inserts it by hand. Absent: on.
 #guest_tools=off
 #
 # guest_tools_storage: the Proxmox storage that holds the ISO. It must have the
-# content type ISO image. Other hosts keep the file in /var/lib/geforce-sriov/guest-tools.
+# content type ISO image. Other hosts keep the file at /var/lib/geforce-sriov/guest-tools.iso.
 # Absent: local.
 #guest_tools_storage=local

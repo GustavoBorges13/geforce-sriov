@@ -4,7 +4,8 @@
 # ldconfig, the package managers, nvidia-uninstall and NVIDIA's guest driver installer: the setting and the driver
 # files (one question for the set), a second run that changes nothing, the Blackwell value, the driver from the disc
 # (checked against its MANIFEST), the newest installer by version, replace / patch / skip of an installed driver
-# (--existing, the defaults, a driver from a package), all or nothing when a file does not match, prerequisites
+# (--existing, the defaults, a driver from a package), all or nothing when a file does not match, a file without the
+# code of its rows skipped while the others are patched, prerequisites
 # installed after one confirmation (apt, dnf, zypper, pacman), the desktop stopped and started again, nouveau, the
 # installer log of this run only, the execute bit of NVIDIA's DKMS pahole.sh, and uninstall with and without --keep-driver.
 set -u
@@ -20,7 +21,8 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 mkdir -p "$t/tools/linux" "$t/bin" "$t/modprobe" "$t/empty"
 cp "$src/install.sh" "$src/uninstall.sh" "$src/driver-files.sh" "$src/driver-file.sh" "$t/tools/linux/"
-# pattern_apply.py: version 999.2 has no row; a file holding MISMATCH is refused; otherwise PATCHED is appended once
+# pattern_apply.py: version 999.2 has no row; a file holding MISMATCH is refused; a file holding NOCODE is skipped (a
+# warning, no output file); otherwise PATCHED is appended once
 cat >"$t/tools/linux/pattern_apply.py" <<'PY'
 import shutil, sys
 _, rows, ver, *files = sys.argv
@@ -28,14 +30,17 @@ if ver == "999.2":
     sys.exit(3)
 for src, dst in zip(files[::2], files[1::2]):
     if b"MISMATCH" in open(src, "rb").read():
-        print("refused: line 1: 0 matches, expected 1", file=sys.stderr)
+        print("refused: line 1: bytes at +16 are neither old nor new in every match", file=sys.stderr)
         sys.exit(2)
 for src, dst in zip(files[::2], files[1::2]):
+    if b"NOCODE" in open(src, "rb").read():
+        print(f"warning: {src}: line 1: 0 matches, expected 1; skipping this file, it is left unchanged", file=sys.stderr)
+        continue
     shutil.copyfile(src, dst)
     if not open(src, "rb").read().endswith(b"PATCHED\n"):
         open(dst, "ab").write(b"PATCHED\n")
 PY
-printf 'nvidia-gridd\t999\t00\t0\t00\t01\t1\nlibcuda.so.*\t999\t00\t0\t00\t01\t1\n' >"$t/tools/driver-rows.tsv"
+printf 'nvidia-gridd\t999\t00\t0\t00\t01\t1\nlibcuda.so.*\t999\t00\t0\t00\t01\t1\nnvidia-gridd\t997\t-\t-\t-\t-\t-\n' >"$t/tools/driver-rows.tsv"
 ev=$t/events   # every stand-in appends one line here, in order
 stub() { cat >"$t/bin/$1"; chmod +x "$t/bin/$1"; }
 stub update-initramfs <<EOF
@@ -137,12 +142,12 @@ mkdisc() {   # mkdisc <version>: the disc's nvidia/ folder with the Linux driver
 	printf 'linux\t%s\t%s\n' "$1" "$(sum "$t/disc/linux/NVIDIA-Linux-x86_64-$1-grid.run")" >"$t/disc/MANIFEST"
 }
 export PATH=$t/bin:$PATH GS_STATE_DIR=$t/state GS_GRIDD=$t/nvidia-gridd GS_DRIVER_VERSION=999.1 GS_MODPROBE_DIR=$t/modprobe \
-	GS_PCI_DIR=$t/pci GS_XMODDIRS=$t/xnone GS_DISC_DIR=$t/disc GS_PKG=none \
+	GS_XMODDIRS=$t/xnone GS_DISC_DIR=$t/disc GS_PKG=none GS_PCI_DEVICES_DIR=$t/empty \
 	GS_KERNEL=9.9.9-test GS_MODULES_DIR=$t/mod GS_PREREQ_PATH=$t/pre GS_SESSION_TYPE=tty GS_SYSMOD=$t/sysmod \
 	GS_INSTALLER_LOG=$t/nvidia-installer.log GS_USR_SRC=$t/usrsrc
 conf=$t/modprobe/nvidia-vgpu-guest.conf
 state=$t/state
-mkdir -p "$t/pci" "$t/xnone"
+mkdir -p "$t/xnone"
 fresh() {
 	rm -rf "$conf" "$state" "$ev" "$t/disc" "$t/dm" "$t/pkgdrv" "$t/pre" "$t/mod" "$t/sysmod" "$t/noheaders" "$t"/libcuda.so.* \
 		"$t/license" "$t/nvidia-installer.log" "$t/usrsrc"
@@ -195,12 +200,21 @@ check "--yes applies all steps with a log, a second run changes nothing and says
 	'[ "$rc1" = 0 ] && patched "$t/nvidia-gridd" && grep -q "Solves:" "$t/out1" && grep -q "nvidia-gridd already patched" "$t/out" &&
 	[ "$(sum "$conf")" = "$sc" ] && [ "$(sum "$t/nvidia-gridd")" = "$sg" ] && [ "$(grep -c update-initramfs "$ev")" = 1 ]'
 
-# unsupported driver version: exit 3, the setting is written, the files are untouched
+# unrecognized driver version: a warning, exit 0, the setting is written, the files are untouched
 fresh
 GS_DRIVER_VERSION=999.2 inst --yes </dev/null
 rc=$?
-check "unsupported driver version: exit 3, files untouched" \
-	'[ "$rc" = 3 ] && [ -f "$conf" ] && [ "$(sum "$t/nvidia-gridd")" = "$og" ] && grep -q "not supported by this guest-tools release" "$t/out"'
+check "unrecognized driver version: exit 0, files untouched" \
+	'[ "$rc" = 0 ] && [ -f "$conf" ] && [ "$(sum "$t/nvidia-gridd")" = "$og" ] && grep -q "not recognized; the guest tools have nothing to apply" "$t/out"'
+
+# a supported version whose files need no change (a row with the pattern -): exit 0, the setting is written, the files are
+# untouched and the summary says so rather than that the version is not recognized
+fresh
+GS_DRIVER_VERSION=997.1 inst --yes </dev/null
+rc=$?
+check "a version whose files need no change: exit 0, setting written, files untouched" \
+	'[ "$rc" = 0 ] && [ -f "$conf" ] && [ "$(sum "$t/nvidia-gridd")" = "$og" ] && grep -q "nvidia-gridd needs no change on driver 997.1" "$t/out" &&
+	! grep -q "not recognized" "$t/out"'
 
 # a file that does not match its rows: every file is checked first, nothing changes (not even the setting), exit 1
 fresh
@@ -209,7 +223,18 @@ inst --yes </dev/null
 rc=$?
 check "a file that does not match: nothing changes, not even the setting, and the file is named" \
 	'[ "$rc" = 1 ] && [ ! -e "$conf" ] && ! patched "$t/libcuda.so.999.1" && [ ! -e "$state" ] &&
-	grep -q "  - $t/nvidia-gridd: line 1: 0 matches, expected 1" "$t/out" && grep -q "nothing was changed" "$t/out"'
+	grep -q "  - $t/nvidia-gridd: line 1: bytes at +16 are neither old nor new in every match" "$t/out" && grep -q "nothing was changed" "$t/out"'
+
+# a file without the code of its rows (a newer build): it is skipped and named under Skipped, the setting and the other
+# files are applied, exit 0
+fresh
+printf 'NOCODE\n' >>"$t/nvidia-gridd"
+sg=$(sum "$t/nvidia-gridd")
+inst --yes </dev/null
+rc=$?
+check "a file without the code of its rows: skipped and named, the others patched, exit 0" \
+	'[ "$rc" = 0 ] && [ -f "$conf" ] && patched "$t/libcuda.so.999.1" && [ "$(sum "$t/nvidia-gridd")" = "$sg" ] &&
+	grep -qF "$t/nvidia-gridd (does not match the expected binary pattern for driver 999.1 (line 1: 0 matches, expected 1); left unchanged)" "$t/out"'
 
 # end of input counts as no: nothing changes, exit 0
 fresh
@@ -217,22 +242,12 @@ sh "$t/tools/linux/install.sh" </dev/null >"$t/out" 2>&1
 rc=$?
 check "end of input counts as no" '[ "$rc" = 0 ] && [ ! -e "$conf" ] && [ "$(sum "$t/nvidia-gridd")" = "$og" ] && ! grep -q update-initramfs "$ev"'
 
-# the Blackwell setting follows the PCI device id the host presents (10de:2bb5)
+# the driver setting always carries both RMSetVgpuGspPluginOffloadMode=0 and Rm4598628=0xbf5ae9c6 on Linux guests
 fresh
-mkdir "$t/pci/0000:01:00.0"
-echo 0x10de >"$t/pci/0000:01:00.0/vendor"
-echo 0x2bb5 >"$t/pci/0000:01:00.0/device"
 inst --yes </dev/null
 inst --yes </dev/null
-check "the presented Blackwell id adds Rm4598628, a re-run changes nothing" \
-	'grep -q "RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6" "$conf" && [ "$(grep -c update-initramfs "$ev")" = 1 ] && grep -q "No VM restart is needed" "$t/out"'
-for id in 0x2d04 0x2684; do
-	echo "$id" >"$t/pci/0000:01:00.0/device"
-	fresh
-	inst --yes </dev/null
-	check "device id $id does not add Rm4598628" '! grep -q Rm4598628 "$conf"'
-done
-rm -rf "$t/pci/0000:01:00.0"
+check "Linux guest setting always includes RMSetVgpuGspPluginOffloadMode=0 and Rm4598628, a re-run changes nothing" \
+	'grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" && [ "$(grep -c update-initramfs "$ev")" = 1 ] && grep -q "No VM restart is needed" "$t/out"'
 
 # a failed initramfs rebuild is reported with what to run, exit 1, and the driver files are still patched
 fresh
@@ -242,7 +257,14 @@ chmod +x "$t/bin2/update-initramfs"
 PATH=$t/bin2:$PATH inst --yes </dev/null
 rc=$?
 check "a failed initramfs rebuild is reported and the run goes on" \
-	'[ "$rc" = 1 ] && [ -f "$conf" ] && patched "$t/nvidia-gridd" && grep -q "'"'update-initramfs -u'"' failed: run it again yourself" "$t/out"'
+	'[ "$rc" = 1 ] && [ -f "$conf" ] && patched "$t/nvidia-gridd" && grep -q "'"'update-initramfs -u -k all'"' failed: run it again yourself" "$t/out"'
+
+# invalid or empty answer to [y]es / [n]o / [a]ll prints a one-line hint and re-prompts
+fresh
+printf '\nwat\nn\nn\n' | inst
+rc=$?
+check "invalid answer to [y]es / [n]o / [a]ll prints hint" \
+	'[ "$rc" = 0 ] && [ "$(grep -c "Answer y, n, or a\." "$t/out")" = 2 ]'
 
 # libraries the X driver loads are missing: it is patched like the others and the summary names the libraries
 fresh
@@ -610,6 +632,106 @@ sh "$t/tools2/linux/uninstall.sh" --yes >"$t/out" 2>&1
 rc=$?
 check "uninstall reports driver files that could not be checked and keeps the driver" \
 	'[ "$rc" = 1 ] && grep -q "driver files (they could not be checked)" "$t/out" && grep -q "driver-files: no version" "$t/out" && ! grep -q "^nvidia-uninstall" "$ev"'
+
+# ---- GPU generation scoping (Ampere-only zero-patch, Ada-only, Blackwell, mixed, no-PCI fallback, --force-patch)
+
+mkpci() {   # mkpci <dir> <slot> <vendor> <device> [class]
+	mkdir -p "$1/$2"
+	printf '%s\n' "$3" >"$1/$2/vendor"
+	printf '%s\n' "$4" >"$1/$2/device"
+	[ -n "${5:-}" ] && printf '%s\n' "$5" >"$1/$2/class"
+}
+
+# Ampere-only guest via sysfs: skips modprobe setting and driver file patching, keeps pahole.sh chmod +x
+fresh
+rm -rf "$t/pci"
+mkpci "$t/pci" 0000:01:00.0 0x10de 0x2204 0x030000
+mkdir -p "$t/usrsrc/nvidia-999.1"
+printf '#!/bin/sh\n' >"$t/usrsrc/nvidia-999.1/pahole.sh"
+chmod 0644 "$t/usrsrc/nvidia-999.1/pahole.sh"
+GS_PCI_DEVICES_DIR=$t/pci inst --yes </dev/null
+rc=$?
+check "Ampere-only guest (sysfs): skips modprobe and driver files, keeps pahole.sh" \
+	'[ "$rc" = 0 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" && [ "$(sum "$t/nvidia-gridd")" = "$og" ] &&
+	! patched "$t/libcuda.so.999.1" && [ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] &&
+	grep -q "Ampere-only NVIDIA GPU detected" "$t/out" && grep -q "stock guest driver needs no guest patches" "$t/out"'
+
+# Ampere-only guest via GS_PCI_IDS (multiple GA10x + GA100): skips modprobe and binary patching
+fresh
+GS_PCI_IDS="0x2204,0x25b6 0x20b2" inst --yes </dev/null
+rc=$?
+check "Ampere-only guest (GS_PCI_IDS, GA10x + GA100): skips modprobe and driver files" \
+	'[ "$rc" = 0 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" && [ "$(sum "$t/nvidia-gridd")" = "$og" ] &&
+	! patched "$t/libcuda.so.999.1" && grep -q "Ampere-only NVIDIA GPU detected" "$t/out"'
+
+# Ampere-only fresh install from disc: installs driver with proprietary kernel module and pahole.sh, skips modprobe and file patches
+fresh
+nodrv
+mkdisc 999.1
+mkdir -p "$t/usrsrc/nvidia-999.1"
+printf '#!/bin/sh\n' >"$t/usrsrc/nvidia-999.1/pahole.sh"
+chmod 0644 "$t/usrsrc/nvidia-999.1/pahole.sh"
+env -u GS_DRIVER_VERSION GS_PCI_IDS=0x2204 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "Ampere-only fresh install: installs proprietary driver and pahole.sh, skips modprobe and driver files" \
+	'[ "$rc" = 0 ] && grep -qx "installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary" "$ev" &&
+	[ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" &&
+	[ "$(sum "$t/nvidia-gridd")" = "$og" ] && ! patched "$t/libcuda.so.999.1"'
+
+# Ada-only guest (also ignoring an NVIDIA HDA audio function with class 0x040300): RMSetVgpuGspPluginOffloadMode=0 only + driver files
+fresh
+rm -rf "$t/pci"
+mkpci "$t/pci" 0000:01:00.0 0x10de 0x26b1 0x030200
+mkpci "$t/pci" 0000:01:00.1 0x10de 0x22ba 0x040300
+GS_PCI_DEVICES_DIR=$t/pci inst --yes </dev/null
+rc=$?
+GS_PCI_DEVICES_DIR=$t/pci inst --yes </dev/null
+check "Ada-only guest: writes RMSetVgpuGspPluginOffloadMode=0 only (omits Rm4598628) and patches driver files" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0\"" "$conf" &&
+	! grep -q "Rm4598628" "$conf" && patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1" && [ "$(grep -c update-initramfs "$ev")" = 1 ]'
+
+# Blackwell guest (2900..2fff): writes both RMSetVgpuGspPluginOffloadMode=0 and Rm4598628 + driver files
+fresh
+GS_PCI_IDS="0x2bb5" inst --yes </dev/null
+rc=$?
+check "Blackwell guest: writes RMSetVgpuGspPluginOffloadMode=0 and Rm4598628 and patches driver files" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" &&
+	patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1"'
+
+# Mixed Ampere + Blackwell guest: writes both dwords and patches driver files
+fresh
+GS_PCI_IDS="0x2204,0x2bb5" inst --yes </dev/null
+rc=$?
+check "Mixed Ampere + Blackwell guest: writes both dwords and patches driver files" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" &&
+	patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1"'
+
+# No NVIDIA PCI device detected (pre-attach template image via empty GS_PCI_IDS): safe fallback writes both dwords + driver files
+fresh
+GS_PCI_IDS="" inst --yes </dev/null
+rc=$?
+check "No NVIDIA PCI device detected (template fallback): writes both dwords and patches driver files" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" &&
+	patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1"'
+
+# --force-patch overrides Ampere-only skip and Ada-only Rm4598628 omission
+fresh
+GS_PCI_IDS="0x2204" inst --yes --force-patch </dev/null
+rc=$?
+check "--force-patch on Ampere-only guest: writes both dwords and patches driver files" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" &&
+	patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1"'
+
+fresh
+GS_PCI_IDS="0x26b1" inst --yes --force-patch </dev/null
+rc=$?
+check "--force-patch on Ada-only guest: writes both dwords and patches driver files" \
+	'[ "$rc" = 0 ] && grep -qxF "options nvidia NVreg_RegistryDwords=\"RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6\"" "$conf" &&
+	patched "$t/nvidia-gridd" && patched "$t/libcuda.so.999.1"'
+
+sh "$t/tools/linux/install.sh" --uninstall --force-patch </dev/null >/dev/null 2>&1
+rc=$?
+check "--force-patch with --uninstall is a usage error" '[ "$rc" = 2 ]'
 
 # nothing of ours stays: no service, timer, udev rule or startup entry is written anywhere
 check "the tools write no service, timer, udev rule or startup entry" \

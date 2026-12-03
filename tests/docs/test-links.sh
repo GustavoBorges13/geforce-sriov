@@ -15,7 +15,7 @@ exec python3 - "$root" <<'PY'
 import glob, os, re, sys
 
 root = sys.argv[1]
-pages = ["README.md", "CHANGELOG.md", "hook/README.md"] + sorted(glob.glob("docs/*.md"))
+pages = ["README.md", "CHANGELOG.md"] + sorted(glob.glob("docs/*.md"))
 pages = [p for p in pages if os.path.isfile(p)]
 
 fence = re.compile(r"^\s*(```|~~~)")

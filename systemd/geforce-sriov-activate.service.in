@@ -6,8 +6,8 @@
 # geforce-sriov-activate-finish.service, which this unit pulls in, runs after the daemons and before
 # the display manager and VM autostart, and ends the activation.
 # Boot activation never prompts or stops a running display manager.
-# The pre-step loads NVIDIA's nvidia module once udev has finished its queue, so a card you gave
-# another driver is not taken by it.
+# Activation prepares PCI state on unbound PFs, loads NVIDIA's nvidia module, releases any
+# unselected unlisted NVIDIA GPUs before nvidia_vgpu_vfio loads, and enables VFs.
 # Add geforce_sriov.skip to the kernel command line to skip this boot.
 [Unit]
 Description=geforce-sriov: enable the VFs of the selected GPUs
@@ -23,13 +23,11 @@ RequiresMountsFor=/var/lib/geforce-sriov @BINDIR@
 
 [Service]
 Type=oneshot
-# The leading - keeps a failed driver load from stopping activation, which then says what is wrong.
-ExecStartPre=-@BINDIR@/geforce-sriov livepatch --load-driver
 ExecStart=@BINDIR@/geforce-sriov activate --before-daemons
 RemainAfterExit=yes
-# TimeoutStartSec is written by install: an upper bound of the start, the sum of the limits of the first
-# step (two udev waits, the livepatch wait, two module loads and the release of unselected GPUs) and of activation (every wait, write and
-# process at its limit, per selected card and VF; at least 900 s). The
+# TimeoutStartSec is written by install: an upper bound of the start covering activation (livepatch
+# check, PCI remove/rescan, optional boot auto-rebuild, module loads, release of unselected GPUs,
+# and VF enable, per selected card and VF; at least 900 s). The
 # waiting loops end on elapsed time, so activation ends through its own limits before systemd does,
 # even on a systemd that ignores the extension below (the manual names only Type=notify). Normal
 # activation takes seconds per card; the value matters only in a real

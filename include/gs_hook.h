@@ -3,10 +3,10 @@
  * geforce-sriov identity hook: the driver interface it touches and the inputs it reads.
  *
  * Shared by hook/gs_hook.c (the LD_PRELOAD library for nvidia-vgpud) and its behavioral test
- * fixtures under hook/tests/. See hook/README.md.
+ * fixtures under hook/tests/. See docs/technical-reference.md#userspace-identity-hook.
  *
  * ABI provenance. Every value below is from NVIDIA's MIT-licensed open-gpu-kernel-modules
- * headers, compared at tags 580.159.03, 580.178.04 and 595.91.07:
+ * headers, compared at tags 580.159.03, 580.178.04, 595.91.07 and 620.70.06:
  *   src/common/sdk/nvidia/inc/nvos.h                      NVOS54_PARAMETERS (32 bytes)
  *   src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080bus.h  NV2080_CTRL_CMD_BUS_GET_PCI_INFO
  *   src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h  NV2080_CTRL_CMD_GPU_GET_ID
@@ -14,8 +14,8 @@
  *   src/nvidia/arch/nvalloc/unix/include/nv_escape.h       NV_ESC_RM_CONTROL 0x2A
  *   kernel-open/common/inc/nv-ioctl-numbers.h              NV_IOCTL_MAGIC 'F'
  * nvos.h, ctrl2080bus.h, ctrl2080gpu.h and ctrl0000gpu.h are byte-identical at 580.159.03 and
- * 580.178.04; at 595.91.07 they differ in bytes but declare the same structures and command
- * values used here.
+ * 580.178.04; at 595.91.07 and 620.70.06 they differ in bytes but declare the same structures and
+ * command values used here.
  *
  * The two attribution queries (GET_ID, root GET_PCI_INFO) are exported in the open RM sources
  * of 580.159.03 and 595.91.07 with flags that include NON_PRIVILEGED and API_LOCK_READONLY and
@@ -64,17 +64,17 @@ static inline void gs_hook_subsystem_var(char *buf, size_t len, unsigned int dom
 #define GS_HOOK_TEST_ENV_SYSFS_ROOT "GEFORCE_SRIOV_TEST_SYSFS_ROOT"
 
 /*
- * The driver major the hook acts on: any 580.x.y host build (the version token of the "NVRM version:" line), the major the
- * package admits (GS_HOST_MAJOR in gs_lifecycle.h; src/nvpackage.c asserts they are equal). The hook passes every ioctl
- * through on any other major. See docs/ampere.md.
+ * The hook acts on any host build of an admitted major (the version token of the "NVRM version:" line): the package's one list,
+ * GS_ADMITTED_MAJORS in gs_majors.h, through gs_version_admitted(). It passes every ioctl through on any other major. See
+ * docs/ampere.md.
  */
-#define GS_HOOK_DRIVER_MAJOR 580
+#include "gs_majors.h"
 
 #define GS_NV_OK 0u
 #define GS_NVOS54_FLAGS_FINN_SERIALIZED 0x00000004u
 #define GS_NV2080_CTRL_CMD_BUS_GET_PCI_INFO 0x20801801u
 
-/* Read-only queries the hook sends to attribute a reply to a GPU (see hook/README.md). */
+/* Read-only queries the hook sends to attribute a reply to a GPU (see docs/technical-reference.md#userspace-identity-hook). */
 #define GS_NV2080_CTRL_CMD_GPU_GET_ID 0x20800142u
 #define GS_NV0000_CTRL_CMD_GPU_GET_PCI_INFO 0x0000021bu
 

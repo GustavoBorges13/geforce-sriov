@@ -1,34 +1,123 @@
 geforce-sriov: the host driver accepts the programs of NVIDIA's second package, and only those.
 
 Every NVIDIA library opens /dev/nvidiactl and sends NV_ESC_CHECK_VERSION_STR with its own version string.
-The host package's driver (580.159.01) compares it with its own, byte for byte. The libraries of the second
-package (580.159.03) are the same code for the same major version, and NVIDIA's own check has a relaxed
-form, which compares the strings up to the first decimal point and is what the libraries ask for when
-__RM_NO_VERSION_CHECK is in their environment.
+The host package's driver (580.159.01 / 620.70.04) compares it with its own, byte for byte. The libraries of
+the second package (580.159.03 / 620.73.04) are the same code for the same major version, and NVIDIA's own
+check has a relaxed form, which compares the strings up to the first decimal point and is what the libraries
+ask for when __RM_NO_VERSION_CHECK is in their environment.
 
 A strict request whose version string is exactly the second package's version is passed to that check as a
-relaxed one, and the reply is the one a strict success has (the request's cmd is put back). NVIDIA's check
-still runs and still refuses another major version. A request of any other version string, including the
-host's own (nvidia-smi, NVML, the vGPU manager), takes the path it took before.
+relaxed one, the reply is the one a strict success has (the request's cmd is put back), and on NV_OK that
+open /dev/nvidiactl file private (nvlfp->gs_client_accept) is marked. NVIDIA's check still runs and still
+refuses another major version. A request carrying the host driver's own NV_VERSION_STRING (nvidia-smi,
+NVML, nvidia-vgpud, nvidia-vgpu-mgr, libnvidia-vgpu.so) takes the path it took before and marks
+nvlfp->gs_host_checked on NV_OK.
+
+Client libraries such as libcuda also query the driver version over /dev/nvidiactl via NV_ESC_RM_CONTROL
+(NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION, 0x00000101, or V2, 0x0000013e) and fail with
+CUDA_ERROR_SYSTEM_DRIVER_MISMATCH (803) when the returned string differs from the library's version.
+On R620, libcuda.so queries 0x101 immediately on a freshly opened /dev/nvidiactl fd without issuing
+NV_ESC_CHECK_VERSION_STR first, whereas host binaries always issue NV_ESC_CHECK_VERSION_STR with
+NV_VERSION_STRING before any RM control ioctl. After rm_ioctl succeeds with NV_OK on an fd that either
+matched GS_CLIENT_ACCEPT or never checked in with NV_VERSION_STRING (nvlfp->gs_client_accept ||
+!nvlfp->gs_host_checked), the user-space driver version buffer is updated with GS_CLIENT_ACCEPT via
+copy_to_user (after checking non-NULL and buffer length). Host-checked file descriptors always see the
+true host driver version.
 
 The driver step replaces @GS_CLIENT_ACCEPT@ with the version of the second package before it applies this
-patch, and only in a display build whose second package is not of the host's version. The string is also a
-modinfo field of the built module (gs_client_accept), so the installed file says what it accepts.
-Every hunk must match exactly once (gs_apply_source_patch); the line numbers are those of 580.159.01.
+patch, and only in a display or host CUDA build whose second package is not of the host's version. The
+string is also a modinfo field of the built module (gs_client_accept), so the installed file says what it
+accepts. Every hunk must match exactly once (ApplySourcePatch); the line numbers are those of 580.159.01.
 
+--- a/common/inc/nv-linux.h
++++ b/common/inc/nv-linux.h
+@@ -1520,5 +1520,7 @@
+     int open_rc;
+     NV_STATUS adapter_status;
+ 
+     struct list_head entry;
++    NvBool gs_client_accept;
++    NvBool gs_host_checked;
+ } nv_linux_file_private_t;
 --- a/nvidia/nv.c
 +++ b/nvidia/nv.c
-@@ -964,1 +964,7 @@
+@@ -964,1 +964,70 @@
 +/* geforce-sriov: the version string of the second package's programs, which nvidia_ioctl accepts (see NV_ESC_CHECK_VERSION_STR). */
 +#define GS_CLIENT_ACCEPT "@GS_CLIENT_ACCEPT@"
 +MODULE_INFO(gs_client_accept, GS_CLIENT_ACCEPT);
 +
++#define GS_NV_ESC_RM_CONTROL                           0x2A
++#define GS_NVOS54_FLAGS_FINN_SERIALIZED                0x00000004U
++#define GS_NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION    0x00000101U
++#define GS_NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2 0x0000013EU
++#define GS_NV0000_BUILD_VERSION_V2_MAX_STR             256U
++#define GS_NV0000_BUILD_VERSION_V2_SIZE                (4U * GS_NV0000_BUILD_VERSION_V2_MAX_STR + 8U)
++
++typedef struct {
++    NvU32 hClient;
++    NvU32 hObject;
++    NvU32 cmd;
++    NvU32 flags;
++    NvU64 params;
++    NvU32 paramsSize;
++    NvU32 status;
++} gs_nvos54_params_t;
++
++typedef struct {
++    NvU32 sizeOfStrings;
++    NvU32 pad0;
++    NvU64 pDriverVersionBuffer;
++    NvU64 pVersionBuffer;
++    NvU64 pTitleBuffer;
++    NvU32 changelistNumber;
++    NvU32 officialChangelistNumber;
++} gs_get_build_version_params_t;
++
++static int gs_rewrite_build_version(int arg_cmd, void *arg_copy, size_t arg_size)
++{
++    const gs_nvos54_params_t *c = arg_copy;
++
++    BUILD_BUG_ON(sizeof(gs_nvos54_params_t) != 32);
++    BUILD_BUG_ON(sizeof(gs_get_build_version_params_t) != 40);
++    BUILD_BUG_ON(sizeof(GS_CLIENT_ACCEPT) > GS_NV0000_BUILD_VERSION_V2_MAX_STR);
++
++    if (arg_cmd != GS_NV_ESC_RM_CONTROL || arg_size != sizeof(*c))
++        return 0;
++    if (c->status != NV_OK || c->params == 0 || (c->flags & GS_NVOS54_FLAGS_FINN_SERIALIZED))
++        return 0;
++
++    if (c->cmd == GS_NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION &&
++        c->paramsSize == sizeof(gs_get_build_version_params_t))
++    {
++        gs_get_build_version_params_t bv;
++        void __user *up = (void __user *)(unsigned long)c->params;
++
++        if (copy_from_user(&bv, up, sizeof(bv)))
++            return -EFAULT;
++        if (bv.pDriverVersionBuffer != 0 && bv.sizeOfStrings >= sizeof(GS_CLIENT_ACCEPT))
++        {
++            if (copy_to_user((void __user *)(unsigned long)bv.pDriverVersionBuffer,
++                             GS_CLIENT_ACCEPT, sizeof(GS_CLIENT_ACCEPT)))
++                return -EFAULT;
++        }
++    }
++    else if (c->cmd == GS_NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2 &&
++             c->paramsSize == GS_NV0000_BUILD_VERSION_V2_SIZE)
++    {
++        if (copy_to_user((void __user *)(unsigned long)c->params,
++                         GS_CLIENT_ACCEPT, sizeof(GS_CLIENT_ACCEPT)))
++            return -EFAULT;
++    }
++    return 0;
++}
++
  static void __exit nvidia_exit_module(void)
-@@ -2587,8 +2593,22 @@
+@@ -2587,8 +2656,31 @@
          case NV_ESC_CHECK_VERSION_STR:
          {
 +            nv_ioctl_rm_api_version_t *gs_v = arg_copy;
 +            NvBool gs_accept;
++            NvBool gs_host;
 +
              NV_CTL_DEVICE_ONLY(nv);
  
@@ -36,11 +125,30 @@ Every hunk must match exactly once (gs_apply_source_patch); the line numbers are
 +            gs_accept = arg_size == sizeof(*gs_v) && gs_v->cmd == NV_RM_API_VERSION_CMD_STRICT &&
 +                        strnlen(gs_v->versionString, NV_RM_API_VERSION_STRING_LENGTH) == sizeof(GS_CLIENT_ACCEPT) - 1 &&
 +                        memcmp(gs_v->versionString, GS_CLIENT_ACCEPT, sizeof(GS_CLIENT_ACCEPT)) == 0;
++            gs_host = !gs_accept && arg_size == sizeof(*gs_v) &&
++                      strnlen(gs_v->versionString, NV_RM_API_VERSION_STRING_LENGTH) == sizeof(NV_VERSION_STRING) - 1 &&
++                      memcmp(gs_v->versionString, NV_VERSION_STRING, sizeof(NV_VERSION_STRING)) == 0;
 +            if (gs_accept)
 +                gs_v->cmd = NV_RM_API_VERSION_CMD_RELAXED;
              rmStatus = rm_perform_version_check(sp, arg_copy, arg_size);
 +            if (gs_accept)
++            {
 +                gs_v->cmd = NV_RM_API_VERSION_CMD_STRICT;
++                if (rmStatus == NV_OK)
++                    nvlfp->gs_client_accept = NV_TRUE;
++            }
++            else if (gs_host && rmStatus == NV_OK)
++            {
++                nvlfp->gs_host_checked = NV_TRUE;
++            }
              status = ((rmStatus == NV_OK) ? 0 : -EINVAL);
              break;
          }
+@@ -2746,5 +2838,7 @@
+         default:
+             rmStatus = rm_ioctl(sp, nv, &nvlfp->nvfp, arg_cmd, arg_copy, arg_size);
+             status = ((rmStatus == NV_OK) ? 0 : -EINVAL);
++            if (rmStatus == NV_OK && (nvlfp->gs_client_accept || !nvlfp->gs_host_checked))
++                status = gs_rewrite_build_version(arg_cmd, arg_copy, arg_size);
+             break;
+     }

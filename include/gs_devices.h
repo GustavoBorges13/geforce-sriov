@@ -6,9 +6,14 @@
  * identity hook. It uses only plain C types and needs no header, so it builds
  * unchanged in the kernel and in user space.
  *
- * Every entry is one exact, reviewed PCI device ID. There are no ranges: an ID
- * that is not listed (Turing, an unreleased part, or any other ID) gets nothing
- * from any component.
+ * Every entry is one exact PCI device ID; the table is enrichment (display
+ * name, TotalVFs, hidden-capability offsets), not a gate. It lists every
+ * Ampere, Ada and Blackwell GPU ID in pci.ids (professional, datacenter and
+ * engineering-sample IDs included, so that no such card meets the unlisted
+ * warning); the rows without their own config-space dump take their
+ * generation's layout, and D194 skips the patches a card does not need. An
+ * NVIDIA ID that is not listed is treated as the generation whose ID range
+ * holds it (gs_device_infer(), D193), with a warning from every component.
  *
  * What an entry claims, and what it does not
  * ------------------------------------------
@@ -44,7 +49,7 @@
 #ifndef GS_DEVICES_H
 #define GS_DEVICES_H
 
-#define GS_VERSION		"0.5.1"
+#define GS_VERSION		"0.6.0"
 #define GS_VENDOR_NVIDIA	0x10deu
 
 /*
@@ -53,8 +58,15 @@
  */
 #define GS_DEFAULT_VFS		4u
 
-/* Size of every VF array and the most VFs a key, a flag or a module parameter accepts: the ARI limit of the PCI function space. */
-#define GS_VFS_MAX		16u
+/*
+ * Size of every VF array and the most VFs a key, a flag or a module parameter accepts: the most time-sliced vGPUs NVIDIA's driver
+ * runs on one physical GPU, NVA081_MAX_VGPU_PER_PGPU_NON_MIG (32 in the ctrla081.h of open-gpu-kernel-modules 580.159.03 and
+ * 595.91.07; no time-sliced type of NVIDIA's own type tables of 580.159.01 and 620.70.04 lists more, the 96 GB RTX PRO 6000 DC-2B
+ * included). A bound of NVIDIA's vGPU software, not of PCI: ARI numbers 256 functions on a bus (GS_ARI_FNS), the driver's VF
+ * arrays hold MAX_VF_COUNT_PER_GPU (64) and the driver patch writes the count as one byte. The most VFs a card presents is derived
+ * per card below it (gs_card_vf_ceiling()).
+ */
+#define GS_VFS_MAX		32u
 
 /*
  * The most VFs one card of a generation may present (gs_generation_vf_ceiling()), from whether the GPU decodes ARI function numbers:
@@ -62,8 +74,8 @@
  *                      VF at function 4, so functions 4-7 of the PF's slot are the VFs that exist.
  *   yes (Blackwell)    GS_VFS_MAX: the first VF is at function 2 and the card decodes ARI function numbers behind a port that
  *                      forwards ARI (measured: 8 VFs on functions 2-9, three guests on functions 7-9). The count a
- *                      card can present is derived at run time below this bound: the free functions of its slot with or without
- *                      ARI and the address space above it (gs_card_vfs()).
+ *                      card can present is derived at run time below this bound: the instances its memory holds of its smallest
+ *                      type, the free functions of its slot with or without ARI and the address space above it (gs_card_vfs()).
  */
 #define GS_VFS_CEILING_HIDDEN		4u
 
@@ -96,8 +108,76 @@
  * (docs/ampere.md#known-limits).
  */
 #define GS_SLOT_FNS		8u
-/* The functions an ARI bus is judged over: the width of the occupied masks (the largest ceiling, 16 VFs from function 2, ends at function 17). */
-#define GS_ARI_FNS		32u
+/* The functions an ARI bus numbers (PCIe ARI: an 8-bit function number, slot * 8 + function), the width of the function masks. */
+#define GS_ARI_FNS		256u
+
+/* The functions in use on a bus or in a slot: bit n of w[n / 64] for function n. */
+struct gs_fn_mask {
+	unsigned long long w[GS_ARI_FNS / 64];
+};
+
+static inline void gs_fn_mask_set(struct gs_fn_mask *m, unsigned int fn)
+{
+	if (fn < GS_ARI_FNS)
+		m->w[fn / 64] |= 1ull << (fn % 64);
+}
+
+static inline int gs_fn_mask_test(const struct gs_fn_mask *m, unsigned int fn)
+{
+	return fn < GS_ARI_FNS && (m->w[fn / 64] >> (fn % 64) & 1);
+}
+
+/* Append decimal @v (below 1000) at @*at of @buf, which has room for it. */
+static inline void gs_fn_put_num(char *buf, unsigned int *at, unsigned int v)
+{
+	unsigned int d = v >= 100 ? 3 : v >= 10 ? 2 : 1, i;
+
+	for (i = d; i; i--, v /= 10)
+		buf[*at + i - 1] = (char)('0' + v % 10);
+	*at += d;
+}
+
+/*
+ * The functions of @m below @fns as a list ("0, 8-9"; "none"), NUL-terminated in @buf of @len bytes (at least 8, so that one entry
+ * "255-255" fits), cut at a whole entry when the rest does not fit. No libc: the kernel module and the CLI print it alike.
+ */
+static inline void gs_fn_mask_text(const struct gs_fn_mask *m, unsigned int fns, char *buf, unsigned int len)
+{
+	unsigned int fn, last, at = 0;
+
+	if (len < 8)
+		return;
+	for (fn = 0; fn < fns; fn = last + 1) {
+		char one[12];
+		unsigned int n = 0, i;
+
+		last = fn;
+		if (!gs_fn_mask_test(m, fn))
+			continue;
+		while (last + 1 < fns && gs_fn_mask_test(m, last + 1))
+			last++;
+		gs_fn_put_num(one, &n, fn);
+		if (last > fn) {
+			one[n++] = '-';
+			gs_fn_put_num(one, &n, last);
+		}
+		if (at + (at ? 2 : 0) + n + 1 > len)
+			break;
+		if (at) {
+			buf[at++] = ',';
+			buf[at++] = ' ';
+		}
+		for (i = 0; i < n; i++)
+			buf[at++] = one[i];
+	}
+	if (!at) {
+		buf[at++] = 'n';
+		buf[at++] = 'o';
+		buf[at++] = 'n';
+		buf[at++] = 'e';
+	}
+	buf[at] = '\0';
+}
 
 /*
  * 0x41C bit 29 is NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP in NVIDIA's GA102 XVE
@@ -180,8 +260,10 @@ struct gs_device {
  * reach distinct VFs, and functions >= 8 alias the PF and its audio function,
  * so gs_vf_geometry_check() refuses VFs there.
  */
-#define GS_AMPERE_ROW(dev, dname, pname, lap) \
-	{ (dev), 0xbccu, 0xc14u, 0xc8u, 0x41cu, 16u, GS_AMPERE, (lap), (dname), (pname) }
+/* The hidden-capability row of Ampere and Ada: the same offsets on every die checked (the Ampere and Ada notes). */
+#define GS_HIDDEN_ROW(dev, gen, dname, pname, tvfs, lap) \
+	{ (dev), 0xbccu, 0xc14u, 0xc8u, 0x41cu, (tvfs), (gen), (lap), (dname), (pname) }
+#define GS_AMPERE_ROW(dev, dname, pname, lap) GS_HIDDEN_ROW(dev, GS_AMPERE, dname, pname, 16u, lap)
 #define GS_AMPERE_ENTRY(dev, dname, pname) GS_AMPERE_ROW(dev, dname, pname, 0)
 #define GS_AMPERE_LAPTOP_ENTRY(dev, dname, pname) GS_AMPERE_ROW(dev, dname, pname, 1)
 
@@ -195,8 +277,7 @@ struct gs_device {
  * entry takes the same path as GS_AMPERE_ENTRY. NVIDIA's driver reads the ID
  * and TotalVFs of these chips through a BAR0 mirror, not config reads.
  */
-#define GS_ADA_ROW(dev, dname, pname, tvfs, lap) \
-	{ (dev), 0xbccu, 0xc14u, 0xc8u, 0x41cu, (tvfs), GS_ADA, (lap), (dname), (pname) }
+#define GS_ADA_ROW(dev, dname, pname, tvfs, lap) GS_HIDDEN_ROW(dev, GS_ADA, dname, pname, tvfs, lap)
 #define GS_ADA_ENTRY(dev, dname, pname, tvfs) GS_ADA_ROW(dev, dname, pname, tvfs, 0)
 #define GS_ADA_LAPTOP_ENTRY(dev, dname, pname, tvfs) GS_ADA_ROW(dev, dname, pname, tvfs, 1)
 
@@ -250,35 +331,74 @@ static const struct gs_target gs_targets[] = {
  */
 static const struct gs_device gs_devices[] = {
 	/* GA102 */
+	GS_AMPERE_ENTRY(0x2200, "GA102", "GA102"),
 	GS_AMPERE_ENTRY(0x2203, "GA102", "GeForce RTX 3090 Ti"),
 	GS_AMPERE_ENTRY(0x2204, "GA102", "GeForce RTX 3090"),
+	GS_AMPERE_ENTRY(0x2205, "GA102", "GeForce RTX 3080 Ti 20GB"),
 	GS_AMPERE_ENTRY(0x2206, "GA102", "GeForce RTX 3080"),
+	GS_AMPERE_ENTRY(0x2207, "GA102", "GeForce RTX 3070 Ti"),
 	GS_AMPERE_ENTRY(0x2208, "GA102", "GeForce RTX 3080 Ti"),
 	GS_AMPERE_ENTRY(0x220a, "GA102", "GeForce RTX 3080 12GB"),
+	GS_AMPERE_ENTRY(0x220d, "GA102", "CMP 90HX"),
 	GS_AMPERE_ENTRY(0x2216, "GA102", "GeForce RTX 3080 LHR"),
+	GS_AMPERE_ENTRY(0x222b, "GA102", "GeForce RTX 3090 Engineering Sample"),
+	GS_AMPERE_ENTRY(0x222f, "GA102", "GeForce RTX 3080 11GB / 12GB Engineering Sample"),
+	GS_AMPERE_ENTRY(0x2230, "GA102GL", "RTX A6000"),
+	GS_AMPERE_ENTRY(0x2231, "GA102GL", "RTX A5000"),
+	GS_AMPERE_ENTRY(0x2232, "GA102GL", "RTX A4500"),
+	GS_AMPERE_ENTRY(0x2233, "GA102GL", "RTX A5500"),
+	GS_AMPERE_ENTRY(0x2235, "GA102GL", "A40"),
+	GS_AMPERE_ENTRY(0x2236, "GA102GL", "A10"),
+	GS_AMPERE_ENTRY(0x2237, "GA102GL", "A10G"),
+	GS_AMPERE_ENTRY(0x2238, "GA102GL", "A10M"),
+	GS_AMPERE_ENTRY(0x223f, "GA102GL", "GA102GL"),
+
+	/* GA103 */
+	GS_AMPERE_ENTRY(0x2414, "GA103", "GeForce RTX 3060 Ti"),
 
 	/* GA104. Laptop: 249c, 249d, 24a0, 24b6, 24dc, 24dd, 24e0. */
+	GS_AMPERE_ENTRY(0x2480, "GA104", "Reserved Dev ID A"),
 	GS_AMPERE_ENTRY(0x2482, "GA104", "GeForce RTX 3070 Ti"),
+	GS_AMPERE_ENTRY(0x2483, "GA104", "GA104"),
 	GS_AMPERE_ENTRY(0x2484, "GA104", "GeForce RTX 3070"),
 	GS_AMPERE_ENTRY(0x2486, "GA104", "GeForce RTX 3060 Ti"),
 	GS_AMPERE_ENTRY(0x2487, "GA104", "GeForce RTX 3060"),
 	GS_AMPERE_ENTRY(0x2488, "GA104", "GeForce RTX 3070 LHR"),
 	GS_AMPERE_ENTRY(0x2489, "GA104", "GeForce RTX 3060 Ti LHR"),
+	GS_AMPERE_ENTRY(0x248a, "GA104", "CMP 70HX"),
+	GS_AMPERE_ENTRY(0x248c, "GA104", "GeForce RTX 3070 Ti"),
+	GS_AMPERE_ENTRY(0x248d, "GA104", "GeForce RTX 3070"),
+	GS_AMPERE_ENTRY(0x248e, "GA104", "GeForce RTX 3060 Ti"),
 	GS_AMPERE_LAPTOP_ENTRY(0x249c, "GA104", "GeForce RTX 3080 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x249d, "GA104", "GeForce RTX 3070 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24a0, "GA104", "GeForce RTX 3070 Ti Laptop GPU"),
+	GS_AMPERE_ENTRY(0x24ac, "GA104", "GeForce RTX 30x0 Engineering Sample"),
+	GS_AMPERE_ENTRY(0x24ad, "GA104", "GeForce RTX 3060 Engineering Sample"),
+	GS_AMPERE_ENTRY(0x24af, "GA104", "GeForce RTX 3070 Engineering Sample"),
 	GS_AMPERE_ENTRY(0x24b0, "GA104", "RTX A4000"),
+	GS_AMPERE_ENTRY(0x24b1, "GA104GL", "RTX A4000H"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24b6, "GA104", "RTX A5000 Laptop GPU"),
+	GS_AMPERE_ENTRY(0x24bf, "GA104", "GeForce RTX 3070 Engineering Sample"),
+	GS_AMPERE_ENTRY(0x24c0, "GA104", "Initial Dev ID B"),
+	GS_AMPERE_ENTRY(0x24c7, "GA104", "GeForce RTX 3060 8GB"),
+	GS_AMPERE_ENTRY(0x24c8, "GA104", "GeForce RTX 3070 GDDR6X"),
+	GS_AMPERE_ENTRY(0x24c9, "GA104", "GeForce RTX 3060 Ti GDDR6X"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24dc, "GA104", "GeForce RTX 3080 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24dd, "GA104", "GeForce RTX 3070 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24e0, "GA104", "GeForce RTX 3070 Ti Laptop GPU"),
 
 	/* GA106. Laptop: 2520, 2523, 2560. */
+	GS_AMPERE_ENTRY(0x2501, "GA106", "GeForce RTX 3060"),
 	GS_AMPERE_ENTRY(0x2503, "GA106", "GeForce RTX 3060"),
 	GS_AMPERE_ENTRY(0x2504, "GA106", "GeForce RTX 3060 LHR"),
+	GS_AMPERE_ENTRY(0x2505, "GA106", "GA106"),
 	GS_AMPERE_ENTRY(0x2507, "GA106", "GeForce RTX 3050"),
+	GS_AMPERE_ENTRY(0x2508, "GA106", "GeForce RTX 3050 OEM"),
+	GS_AMPERE_ENTRY(0x2509, "GA106", "GeForce RTX 3060 12GB Rev. 2"),
 	GS_AMPERE_LAPTOP_ENTRY(0x2520, "GA106", "GeForce RTX 3060 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x2523, "GA106", "GeForce RTX 3050 Ti Laptop GPU"),
+	GS_AMPERE_ENTRY(0x252f, "GA106", "GeForce RTX 3060 Engineering Sample"),
+	GS_AMPERE_ENTRY(0x2531, "GA106", "RTX A2000"),
 	GS_AMPERE_ENTRY(0x2544, "GA106", "GeForce RTX 3060"),
 	GS_AMPERE_LAPTOP_ENTRY(0x2560, "GA106", "GeForce RTX 3060 Laptop GPU"),
 	GS_AMPERE_ENTRY(0x2571, "GA106", "RTX A2000 12GB"),
@@ -290,20 +410,40 @@ static const struct gs_device gs_devices[] = {
 	 * 2582/2584 is from pci.ids.
 	 */
 	GS_AMPERE_ENTRY(0x2582, "GA107", "GeForce RTX 3050 8GB"),
+	GS_AMPERE_ENTRY(0x2583, "GA107", "GeForce RTX 3050 4GB"),
 	GS_AMPERE_ENTRY(0x2584, "GA107", "GeForce RTX 3050 6GB"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25a0, "GA107", "GeForce RTX 3050 Ti Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25a2, "GA107", "GeForce RTX 3050 Laptop GPU"),
+	GS_AMPERE_ENTRY(0x25a3, "GA107", "GA107"),
+	GS_AMPERE_ENTRY(0x25a4, "GA107", "GA107"),
+	GS_AMPERE_ENTRY(0x25af, "GA107", "GeForce RTX 3050 Engineering Sample"),
+	GS_AMPERE_ENTRY(0x25b0, "GA107GL", "RTX A1000"),
+	GS_AMPERE_ENTRY(0x25b2, "GA107GL", "RTX A400"),
+	GS_AMPERE_ENTRY(0x25b6, "GA107GL", "A2 / A16"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25b9, "GA107", "RTX A1000 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25ba, "GA107", "RTX A2000 8GB Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25ec, "GA107", "GeForce RTX 3050 6GB Laptop GPU"),
 
 	/* AD102 */
+	GS_ADA_ENTRY(0x2681, "AD102", "RTX TITAN Ada", 1u),
 	GS_ADA_ENTRY(0x2684, "AD102", "GeForce RTX 4090", 1u),
 	GS_ADA_ENTRY(0x2685, "AD102", "GeForce RTX 4090 D", 1u),
 	GS_ADA_ENTRY(0x2689, "AD102", "GeForce RTX 4070 Ti SUPER", 1u),
+	GS_ADA_ENTRY(0x26af, "AD102", "PG137", 1u),
+	GS_ADA_ENTRY(0x26b1, "AD102GL", "RTX 6000 Ada Generation", 32u),
+	GS_ADA_ENTRY(0x26b2, "AD102GL", "RTX 5000 Ada Generation", 16u),
+	GS_ADA_ENTRY(0x26b3, "AD102GL", "RTX 5880 Ada Generation", 32u),
+	GS_ADA_ENTRY(0x26b5, "AD102GL", "L40", 32u),
+	GS_ADA_ENTRY(0x26b7, "AD102GL", "L20", 32u),
+	GS_ADA_ENTRY(0x26b8, "AD102GL", "L40G", 32u),
+	GS_ADA_ENTRY(0x26b9, "AD102GL", "L40S", 32u),
+	GS_ADA_ENTRY(0x26ba, "AD102GL", "L20", 32u),
+	GS_ADA_ENTRY(0x26bb, "AD102GL", "L30", 32u),
+	GS_ADA_ENTRY(0x26f5, "AD102GL", "L40 CNX", 32u),
 
 	/* AD103. Laptop: 2717, 2757. */
 	GS_ADA_ENTRY(0x2702, "AD103", "GeForce RTX 4080 SUPER", 1u),
+	GS_ADA_ENTRY(0x2703, "AD103", "GeForce RTX 4080 SUPER", 1u),
 	GS_ADA_ENTRY(0x2704, "AD103", "GeForce RTX 4080", 1u),
 	GS_ADA_ENTRY(0x2705, "AD103", "GeForce RTX 4070 Ti SUPER", 1u),
 	GS_ADA_ENTRY(0x2709, "AD103", "GeForce RTX 4070", 1u),
@@ -313,15 +453,21 @@ static const struct gs_device gs_devices[] = {
 	/* AD104. Laptop: 27e0. */
 	GS_ADA_ENTRY(0x2782, "AD104", "GeForce RTX 4070 Ti", 1u),
 	GS_ADA_ENTRY(0x2783, "AD104", "GeForce RTX 4070 SUPER", 1u),
+	GS_ADA_ENTRY(0x2785, "AD104", "AC AD104 20GB", 1u),
 	GS_ADA_ENTRY(0x2786, "AD104", "GeForce RTX 4070", 1u),
 	GS_ADA_ENTRY(0x2788, "AD104", "GeForce RTX 4060 Ti", 1u),
+	GS_ADA_ENTRY(0x27b0, "AD104GL", "RTX 4000 SFF Ada Generation", 1u),
 	GS_ADA_ENTRY(0x27b1, "AD104", "RTX 4500 Ada Generation", 1u),
 	GS_ADA_ENTRY(0x27b2, "AD104", "RTX 4000 Ada Generation", 1u),
+	GS_ADA_ENTRY(0x27b6, "AD104GL", "L2", 16u),
+	GS_ADA_ENTRY(0x27b7, "AD104GL", "L16", 16u),
+	GS_ADA_ENTRY(0x27b8, "AD104GL", "L4", 16u),
 	GS_ADA_LAPTOP_ENTRY(0x27e0, "AD104", "GeForce RTX 4080 Laptop GPU", 1u),
 
 	/* AD106, AD107. Laptop: 2820, 2860, 28a0, 28a1, 28b8, 28e0, 28e1. */
 	GS_ADA_ENTRY(0x2803, "AD106", "GeForce RTX 4060 Ti", 1u),
 	GS_ADA_ENTRY(0x2805, "AD106", "GeForce RTX 4060 Ti 16GB", 1u),
+	GS_ADA_ENTRY(0x2808, "AD106", "GeForce RTX 4060", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x2820, "AD106", "GeForce RTX 4070 Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x2860, "AD106", "GeForce RTX 4070 Laptop GPU", 1u),
 	GS_ADA_ENTRY(0x2882, "AD107", "GeForce RTX 4060", 1u),
@@ -337,19 +483,30 @@ static const struct gs_device gs_devices[] = {
 	 * layout of the dumped ones (the block above). Die and name are from
 	 * pci.ids. The kernel module still validates every header on the card.
 	 */
+	GS_AMPERE_LAPTOP_ENTRY(0x2420, "GA103M", "GeForce RTX 3080 Ti Mobile"),
+	GS_AMPERE_LAPTOP_ENTRY(0x2438, "GA103GLM", "RTX A5500 Laptop GPU"),
+	GS_AMPERE_LAPTOP_ENTRY(0x2460, "GA103M", "GeForce RTX 3080 Ti Laptop GPU"),
+	GS_AMPERE_LAPTOP_ENTRY(0x249f, "GA104M", "GA104M"),
+	GS_AMPERE_LAPTOP_ENTRY(0x24a4, "GA104M", "GA104M"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24b7, "GA104", "RTX A4000 Mobile"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24b8, "GA104", "RTX A3000 Mobile"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24b9, "GA104", "RTX A3000 12GB Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24ba, "GA104", "RTX A4500 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x24bb, "GA104", "RTX A3000 Laptop GPU"),
+	GS_AMPERE_LAPTOP_ENTRY(0x24df, "GA104M", "GA104M"),
+	GS_AMPERE_LAPTOP_ENTRY(0x24fa, "GA104", "RTX A4500 Embedded GPU"),
+	GS_AMPERE_LAPTOP_ENTRY(0x2521, "GA106M", "GeForce RTX 3060 Laptop GPU"),
+	GS_AMPERE_LAPTOP_ENTRY(0x2561, "GA106M", "GeForce RTX 3060 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x2563, "GA106", "GeForce RTX 3050 Ti Mobile / Max-Q"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25a5, "GA107", "GeForce RTX 3050 Mobile"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25a6, "GA107", "GeForce MX570"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25a7, "GA107", "GeForce MX570"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25a9, "GA107", "GeForce RTX 2050"),
+	GS_AMPERE_LAPTOP_ENTRY(0x25aa, "GA107M", "GeForce MX570 A"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25ab, "GA107", "GeForce RTX 3050 4GB Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25ac, "GA107", "GeForce RTX 3050 6GB Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25ad, "GA107", "GeForce RTX 2050"),
+	GS_AMPERE_LAPTOP_ENTRY(0x25b5, "GA107GLM", "RTX A4 Mobile"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25b8, "GA107", "RTX A2000 Mobile"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25bb, "GA107", "RTX A500 Laptop GPU"),
 	GS_AMPERE_LAPTOP_ENTRY(0x25bc, "GA107", "RTX A1000 6GB Laptop GPU"),
@@ -366,24 +523,32 @@ static const struct gs_device gs_devices[] = {
 	GS_ADA_LAPTOP_ENTRY(0x27a0, "AD104", "GeForce RTX 4080 Max-Q / Mobile", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x27ba, "AD104", "RTX 4000 Ada Generation Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x27bb, "AD104", "RTX 3500 Ada Generation Laptop GPU", 1u),
+	GS_ADA_LAPTOP_ENTRY(0x27fa, "AD104GLM", "RTX 4000 Ada Generation Embedded GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x27fb, "AD104", "RTX 3500 Ada Generation Embedded GPU", 1u),
+	GS_ADA_LAPTOP_ENTRY(0x2822, "AD106M", "GeForce RTX 3050 A Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x2838, "AD106", "RTX 3000 Ada Generation Laptop GPU", 1u),
+	GS_ADA_LAPTOP_ENTRY(0x2878, "AD106GLM", "RTX 3000 Ada Generation Embedded GPU", 1u),
+	GS_ADA_LAPTOP_ENTRY(0x28a3, "AD107M", "GeForce RTX 3050 A Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x28b9, "AD107", "RTX 1000 Ada Generation Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x28ba, "AD107", "RTX 500 Ada Generation Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x28bb, "AD107", "RTX 500 Ada Generation Laptop GPU", 1u),
 	GS_ADA_LAPTOP_ENTRY(0x28e3, "AD107", "GeForce RTX 3050 A Laptop GPU", 1u),
+	GS_ADA_LAPTOP_ENTRY(0x28f8, "AD107GLM", "RTX 2000 Ada Generation Embedded GPU", 1u),
 
 	/* GB202 */
 	GS_BLACKWELL_ENTRY(0x2b85, "GB202", "GeForce RTX 5090"),
 	GS_BLACKWELL_ENTRY(0x2b87, "GB202", "GeForce RTX 5090 D"),
 	GS_BLACKWELL_ENTRY(0x2b8c, "GB202", "GeForce RTX 5090 D v2"),
 	GS_BLACKWELL_ENTRY(0x2bb1, "GB202GL", "RTX PRO 6000 Blackwell Workstation Edition"),
+	GS_BLACKWELL_ENTRY(0x2bb3, "GB202GL", "RTX PRO 5000 Blackwell"),
 	GS_BLACKWELL_ENTRY(0x2bb4, "GB202GL", "RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+	GS_BLACKWELL_ENTRY(0x2bb5, "GB202GL", "RTX PRO 6000 Blackwell Server Edition"),
 	/* GB203 */
 	GS_BLACKWELL_ENTRY(0x2c02, "GB203", "GeForce RTX 5080"),
 	GS_BLACKWELL_ENTRY(0x2c05, "GB203", "GeForce RTX 5070 Ti"),
 	GS_BLACKWELL_LAPTOP_ENTRY(0x2c18, "GB203M", "GeForce RTX 5090 Laptop GPU"),
 	GS_BLACKWELL_LAPTOP_ENTRY(0x2c19, "GB203M", "GeForce RTX 5080 Laptop GPU"),
+	GS_BLACKWELL_ENTRY(0x2c2c, "GB203", "GB6-256(N22W-ES-A1)"),
 	GS_BLACKWELL_ENTRY(0x2c31, "GB203GL", "RTX PRO 4500 Blackwell"),
 	GS_BLACKWELL_ENTRY(0x2c33, "GB203GL", "RTX PRO 4000 Blackwell SFF Edition"),
 	GS_BLACKWELL_ENTRY(0x2c34, "GB203GL", "RTX PRO 4000 Blackwell"),
@@ -398,6 +563,7 @@ static const struct gs_device gs_devices[] = {
 	GS_BLACKWELL_ENTRY(0x2d05, "GB206", "GeForce RTX 5060"),
 	GS_BLACKWELL_LAPTOP_ENTRY(0x2d18, "GB206M", "GeForce RTX 5070 Laptop GPU"),
 	GS_BLACKWELL_LAPTOP_ENTRY(0x2d19, "GB206M", "GeForce RTX 5060 Laptop GPU"),
+	GS_BLACKWELL_ENTRY(0x2d2c, "GB206", "GB6-128 (N22Y-ES-A1)"),
 	GS_BLACKWELL_ENTRY(0x2d30, "GB206GL", "RTX PRO 2000 Blackwell"),
 	GS_BLACKWELL_LAPTOP_ENTRY(0x2d39, "GB206GLM", "RTX PRO 2000 Blackwell Generation Laptop GPU"),
 	GS_BLACKWELL_LAPTOP_ENTRY(0x2d58, "GB206M", "GeForce RTX 5070 Laptop GPU"),
@@ -430,6 +596,147 @@ static inline const struct gs_device *gs_device_lookup(unsigned int device)
 	return 0;
 }
 
+/*
+ * The PCI device ID range of each generation (D193), in ascending order. An unlisted ID is treated as the generation of the
+ * range that holds it; an ID outside every range as the nearest generation above it, and an ID above the last range as the
+ * newest generation.
+ */
+struct gs_id_range {
+	unsigned short first, last;
+	unsigned char generation;
+};
+
+static const struct gs_id_range gs_id_ranges[] = {
+	{ 0x2200, 0x25ff, GS_AMPERE },
+	{ 0x2600, 0x28ff, GS_ADA },
+	{ 0x2b00, 0x2fff, GS_BLACKWELL },
+};
+
+#define GS_ID_RANGE_COUNT (sizeof(gs_id_ranges) / sizeof(gs_id_ranges[0]))
+
+/*
+ * The row an unlisted card of each generation gets: the generation's traits and hidden-capability offsets, device 0 (not a
+ * table row), TotalVFs 0 (read from the card), no laptop guards and no model name.
+ */
+static const struct gs_device gs_generation_rows[] = {
+	[GS_AMPERE] = GS_HIDDEN_ROW(0, GS_AMPERE, "unlisted", "NVIDIA GPU", 0u, 0),
+	[GS_ADA] = GS_HIDDEN_ROW(0, GS_ADA, "unlisted", "NVIDIA GPU", 0u, 0),
+	[GS_BLACKWELL] = GS_BLACKWELL_ROW(0, "unlisted", "NVIDIA GPU", 0),
+};
+
+/* 1 when a generation's ID range holds @device. */
+static inline int gs_device_in_range(unsigned int device)
+{
+	unsigned int i;
+
+	for (i = 0; i < GS_ID_RANGE_COUNT; i++)
+		if (device >= gs_id_ranges[i].first && device <= gs_id_ranges[i].last)
+			return 1;
+	return 0;
+}
+
+/* The generation row of an NVIDIA device ID by range (gs_id_ranges[]); never NULL. */
+static inline const struct gs_device *gs_device_infer(unsigned int device)
+{
+	unsigned int i;
+
+	for (i = 0; i < GS_ID_RANGE_COUNT; i++)
+		if (device <= gs_id_ranges[i].last)
+			return &gs_generation_rows[gs_id_ranges[i].generation];
+	return &gs_generation_rows[gs_id_ranges[GS_ID_RANGE_COUNT - 1].generation];
+}
+
+/* The table row of an NVIDIA device ID, else its inferred generation row (gs_device_infer()); never NULL. */
+static inline const struct gs_device *gs_device_entry(unsigned int device)
+{
+	const struct gs_device *e = gs_device_lookup(device);
+
+	return e ? e : gs_device_infer(device);
+}
+
+/* 1 for a row of the tested list, 0 for an inferred row or NULL. */
+static inline int gs_device_listed(const struct gs_device *e)
+{
+	return e && e->device;
+}
+
+/*
+ * The warning every component gives for an unlisted card: printf it with the device ID, gs_generation_name() of the inferred
+ * row and gs_device_unlisted_tail() of the ID.
+ */
+#define GS_UNLISTED_FMT "10de:%04x is not in the tested list; it is treated as %s%s"
+static inline const char *gs_device_unlisted_tail(unsigned int device)
+{
+	return gs_device_in_range(device) ? "" :
+	       " (its device ID is outside every known generation range: the nearest generation above it, or the newest)";
+}
+
+/*
+ * The mechanisms a card may need (D194), each skipped by default when the card does not need it, judged from what the card
+ * reports at run time, and each forced by the config key force.<address>=<list> (gs_parse_mechs()):
+ * - livepatch: the livepatch reveals the hidden SR-IOV, ARI and MSI-X capabilities (gs_needs_livepatch());
+ * - identity: the identity hook presents the generation's vGPU target device ID (gs_needs_identity());
+ * - vfcount: the livepatch raises the TotalVFs of a card whose SR-IOV is in its standard chain (gs_needs_vfcount()).
+ */
+enum gs_mech { GS_MECH_LIVEPATCH, GS_MECH_IDENTITY, GS_MECH_VFCOUNT, GS_MECH_COUNT };
+
+static inline const char *gs_mech_name(unsigned int m)
+{
+	return m == GS_MECH_LIVEPATCH ? "livepatch" : m == GS_MECH_IDENTITY ? "identity" : "vfcount";
+}
+
+/*
+ * Parse the value of force.<address>: comma-separated mechanism names, each at most once, @n bytes at @s. *@mask gets bit m for
+ * mechanism m. Returns 1 on success, 0 on an empty list, an unknown name, a repeat or an empty element.
+ */
+static inline int gs_parse_mechs(const char *s, unsigned int n, unsigned int *mask)
+{
+	unsigned int at = 0, m, k, len;
+	const char *name;
+
+	*mask = 0;
+	if (!n)
+		return 0;
+	while (at <= n) {
+		for (len = 0; at + len < n && s[at + len] != ','; len++)
+			;
+		for (m = 0; m < GS_MECH_COUNT; m++) {
+			name = gs_mech_name(m);
+			for (k = 0; k < len && name[k] == s[at + k]; k++)
+				;
+			if (k == len && !name[k])
+				break;
+		}
+		if (!len || m == GS_MECH_COUNT || (*mask >> m & 1u))
+			return *mask = 0, 0;
+		*mask |= 1u << m;
+		at += len + 1;
+	}
+	return 1;
+}
+
+/*
+ * The livepatch's reveal is needed: the card's generation hides its capabilities and its standard chain shows no SR-IOV
+ * capability. @chain_totalvfs: the TotalVFs of the SR-IOV capability the card's standard chain shows without the livepatch, 0
+ * when it shows none or it was not read.
+ */
+static inline int gs_needs_livepatch(const struct gs_device *e, unsigned int chain_totalvfs)
+{
+	return gs_generation_hidden_caps(e->generation) && !chain_totalvfs;
+}
+
+/* The identity rewrite is needed: the card's device ID is not already its generation's vGPU target. */
+static inline int gs_needs_identity(const struct gs_device *e, unsigned int device)
+{
+	return device != gs_targets[e->generation].device;
+}
+
+/* The VF-count raise is needed: the card's own TotalVFs is below the count asked for. */
+static inline int gs_needs_vfcount(unsigned int totalvfs, unsigned int vfs)
+{
+	return totalvfs < vfs;
+}
+
 static inline const char *gs_generation_name(unsigned int generation)
 {
 	switch (generation) {
@@ -447,17 +754,6 @@ static inline const char *gs_generation_name(unsigned int generation)
 static inline const struct gs_target *gs_target_of(const struct gs_device *d)
 {
 	return &gs_targets[d->generation];
-}
-
-/*
- * 1 when a card of this generation shows SR-IOV in its standard chain with a TotalVFs register below the count the package
- * presents (Blackwell), so the livepatch raises the count the kernel shows through blackwell_bdfs/blackwell_vfs and NVIDIA's
- * CPU-RM module takes the VFs the kernel enables. Ada and Ampere hide their capability, and the livepatch presents the
- * table's count through bdfs.
- */
-static inline int gs_generation_host_totalvfs_patch(unsigned int generation)
-{
-	return generation == GS_BLACKWELL;
 }
 
 /*
@@ -518,7 +814,8 @@ static inline unsigned int gs_vf_raise(unsigned int raw, unsigned int vfs)
  * on a function no other device already uses. A Blackwell card behind a port
  * that forwards ARI (gs_generation_ari_decoding()) decodes the 8-bit function
  * number: its VFs may land on functions up to GS_ARI_FNS - 1 of the bus
- * (measured: functions 8 and 9). The mask has bit n for function n.
+ * (measured: functions 2 to 9). A VF past function 255 would sit on the next
+ * bus, which the package does not place.
  */
 enum gs_vf_geometry {
 	GS_GEOM_OK = 0,
@@ -531,14 +828,14 @@ enum gs_vf_geometry {
 
 /*
  * Check @numvfs VFs at first VF offset @offset and stride @stride (register
- * values, 16 bits) against @occupied, the mask of functions of the bus that
- * are already in use (bit n = function n), when the card decodes @fns functions
- * (GS_SLOT_FNS, or GS_ARI_FNS with ARI). @numvfs 0 places no VF and is OK.
- * Never overflows, and loops at most @fns - 1 times.
+ * values, 16 bits) against @occupied, the functions of the bus that are
+ * already in use, when the card decodes @fns functions (GS_SLOT_FNS, or
+ * GS_ARI_FNS with ARI). @numvfs 0 places no VF and is OK. Never overflows,
+ * and loops at most @fns - 1 times.
  */
 static inline enum gs_vf_geometry
 gs_vf_geometry_check_fns(unsigned int numvfs, unsigned int offset,
-			 unsigned int stride, unsigned int occupied,
+			 unsigned int stride, const struct gs_fn_mask *occupied,
 			 unsigned int fns)
 {
 	unsigned int i, fn;
@@ -555,17 +852,19 @@ gs_vf_geometry_check_fns(unsigned int numvfs, unsigned int offset,
 		return GS_GEOM_BEYOND_SLOT;
 	/* Now offset + stride * (numvfs - 1) < fns, so the loop runs at most fns - 1 times. */
 	for (i = 0, fn = offset; i < numvfs; i++, fn += stride)
-		if (occupied & (1u << fn))
+		if (gs_fn_mask_test(occupied, fn))
 			return GS_GEOM_COLLISION;
 	return GS_GEOM_OK;
 }
 
-/* The rule of every card without ARI decoding: functions 1-7 of the PF's slot. */
+/* The rule of every card without ARI decoding: functions 1-7 of the PF's slot, @occupied bit n for function n of the slot. */
 static inline enum gs_vf_geometry
 gs_vf_geometry_check(unsigned int numvfs, unsigned int offset,
 		     unsigned int stride, unsigned int occupied)
 {
-	return gs_vf_geometry_check_fns(numvfs, offset, stride, occupied, GS_SLOT_FNS);
+	struct gs_fn_mask m = { { occupied } };
+
+	return gs_vf_geometry_check_fns(numvfs, offset, stride, &m, GS_SLOT_FNS);
 }
 
 /*

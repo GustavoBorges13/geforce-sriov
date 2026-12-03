@@ -1,7 +1,9 @@
 # pattern-apply.ps1 -Rows <rows.tsv> -Version <v> -In <file> -Out <file>
 # Windows PowerShell 5.1 / PowerShell 7, no modules.
 # A row's version is the installed version or its major: 580 matches 580.x.y, 58x matches 580.x to 589.x.
-# Exit: 0 ok/already, 1 usage or I/O error, 2 refused, 3 no matching row.
+# A file whose code is not there (a row found another number of times; a newer driver build) is skipped: a warning on
+# stderr, no output file, exit 0. Bytes at a site that are neither old nor new and a bad row are refused.
+# Exit: 0 ok/already/skipped, 1 usage or I/O error, 2 refused, 3 no matching row.
 param(
     [Parameter(Mandatory = $true)][string]$Rows,
     [Parameter(Mandatory = $true)][string]$Version,
@@ -71,7 +73,8 @@ foreach ($line in $lines) {
     if ($line.Trim() -eq '' -or $line.TrimStart().StartsWith('#')) { continue }
     $f = $line.Split("`t")
     if ($f.Count -lt 7) { Fail 1 "pattern-apply: row $idx has $($f.Count) fields, need 7" }
-    if (($f[1].Trim() -eq $Version -or ($Version.Split('.')[0] -like $f[1].Trim().Replace('x', '?'))) -and $name -like $f[0].Trim()) {
+    # A row whose pattern is - names a file that needs no change (driver-files.ps1 reads it); it has nothing to apply.
+    if ($f[2].Trim() -ne '-' -and ($f[1].Trim() -eq $Version -or ($Version.Split('.')[0] -like $f[1].Trim().Replace('x', '?'))) -and $name -like $f[0].Trim()) {
         $sel += [pscustomobject]@{ Index = $idx; Pat = $f[2]; At = [int]$f[3]; Old = $f[4]; New = $f[5]; Count = [int]$f[6] }
     }
     $idx++
@@ -88,7 +91,7 @@ foreach ($r in $sel) {
     if ($r.At -lt 0 -or $r.At + $old.Length -gt $p[0].Length) { Fail 2 "row $($r.Index): 'at' outside pattern" }
     for ($k = 0; $k -lt $old.Length; $k++) { if (-not $p[1][$r.At + $k]) { Fail 2 "row $($r.Index): the changed bytes must be wildcards in the pattern, so a rerun finds the new bytes" } }
     $hits = [PatternScan]::Find($data, $p[0], $p[1])
-    if ($hits.Length -ne $r.Count) { Fail 2 "row $($r.Index): $($hits.Length) matches, expected $($r.Count); refused" }
+    if ($hits.Length -ne $r.Count) { [Console]::Error.WriteLine("warning: ${In}: row $($r.Index): $($hits.Length) matches, expected $($r.Count); skipping this file, it is left unchanged"); exit 0 }
     $nOld = 0; $nNew = 0
     foreach ($h in $hits) {
         $o = $h + $r.At

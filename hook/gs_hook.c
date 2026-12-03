@@ -9,9 +9,9 @@
  * driver, per reply, which GPU (PCI domain, bus, slot) the daemon's handle belongs to, with
  * read-only RM controls on the daemon's own fd and client; no handle or answer is cached.
  * Nothing else is changed. Fail closed: unless the process is nvidia-vgpud, the config lists
- * cards in bdfs, the running driver is of the major the package admits (GS_HOOK_DRIVER_MAJOR)
+ * cards in bdfs, the running driver is of a major the package admits (GS_ADMITTED_MAJORS)
  * and a selected card resolves to a table entry, every ioctl passes through unchanged.
- * See hook/README.md.
+ * See docs/technical-reference.md#userspace-identity-hook.
  *
  * Adapted from earlier unpublished code by the same copyright holder, which was itself trimmed
  * from a fork of vgpu_unlock-rs 2.5.0 (https://github.com/mbilker/vgpu_unlock-rs, MIT,
@@ -44,7 +44,7 @@
 #include "gs_hook.h"
 
 #define GS_HOOK_EXPORT __attribute__((visibility("default")))
-/* The keys of one config: about 25 of the CLI plus a vfs.<address> and a type.<address> for each of GS_MAX_PFS cards. */
+/* The keys of one config: global CLI keys plus up to 7 per-card keys (vfs, type, vf_types, scheduler, frame_rate_cap, vf_bar1, force) per GS_MAX_PFS card. */
 #define MAX_KEYS 128
 /* Any non-zero value: a query whose status the driver did not write is never NV_OK. */
 #define QUERY_STATUS_UNSET 0xffffffffu
@@ -81,6 +81,10 @@ struct card {
 struct config {
 	size_t n_bdfs;
 	struct gs_bdf bdfs[GS_MAX_PFS];
+	/* force.<address>=<list>: the mechanisms forced on that card (gs_parse_mechs()); only identity matters here */
+	size_t n_force;
+	struct gs_bdf force_bdf[GS_MAX_PFS];
+	unsigned int force_mask[GS_MAX_PFS];
 };
 
 /* Written once under hook_once, read-only afterwards (apart from the log-once flags). */
@@ -186,10 +190,35 @@ static bool parse_bdfs(const char *v, size_t n, struct config *cfg)
 	return true;
 }
 
+/* force.<address>=<list> (key text after "force." in k, kn bytes; value v, vn bytes): the shared parsers of gs_devices.h. */
+static bool parse_force(const char *k, size_t kn, const char *v, size_t vn, struct config *cfg)
+{
+	char addr[GS_BDF_STR_SIZE];
+	struct gs_bdf b;
+
+	if (kn >= sizeof(addr) || cfg->n_force == GS_MAX_PFS)
+		return false;
+	memcpy(addr, k, kn);
+	addr[kn] = '\0';
+	if (!gs_parse_pf_bdf(addr, &b) || !gs_parse_mechs(v, (unsigned int)vn, &cfg->force_mask[cfg->n_force]))
+		return false;
+	cfg->force_bdf[cfg->n_force++] = b;
+	return true;
+}
+
+/* The mechanisms force.<address> forces on card b; 0 without the key. */
+static unsigned int forced(const struct config *cfg, const struct gs_bdf *b)
+{
+	for (size_t i = 0; i < cfg->n_force; i++)
+		if (gs_pf_vfs_same(&cfg->force_bdf[i], b))
+			return cfg->force_mask[i];
+	return 0;
+}
+
 /*
  * The shared key=value format (agreed with the CLI): '\n'-separated lines, empty lines and
  * lines whose first byte is '#' ignored, otherwise key=value with key [a-z0-9_.:]+ (the dot and
- * the colon only for the per-card keys vfs.<address> and type.<address>, which the hook does not use),
+ * the colon only for the per-card keys such as vfs.<address>; the hook reads bdfs and force.<address>),
  * a non-empty value, no whitespace or '\r' anywhere, no duplicate key. Keys the hook does not use
  * are ignored. Any violation makes the whole file invalid.
  */
@@ -254,6 +283,11 @@ static bool parse_config(const char *text, size_t len, struct config *cfg, char 
 			snprintf(why, why_len,
 				 "line %zu: bdfs must be 1-%u distinct dddd:bb:ss.0, comma-separated",
 				 line_no, GS_MAX_PFS);
+			return false;
+		}
+		if (key_n > 6 && memcmp(line, "force.", 6) == 0 && !parse_force(line + 6, key_n - 6, val, val_n, cfg)) {
+			snprintf(why, why_len, "line %zu: force.<address> needs a PF dddd:bb:ss.0 and a list of livepatch, identity, vfcount",
+				 line_no);
 			return false;
 		}
 #undef KEY_IS
@@ -598,9 +632,11 @@ static bool parse_subsystem(const char *s, unsigned int *out)
 
 /*
  * Resolve the selected PFs to cards. A card must be an NVIDIA display-class physical function
- * whose device ID is in the table, alone among NVIDIA display functions in its slot, and its
- * GS_HOOK_ENV_SUBSYSTEM variable, when set, must be valid. Cards may share a device ID: each
- * reply is attributed to one card by its bus address.
+ * (an unlisted device ID is treated as its generation, D193), alone among NVIDIA display
+ * functions in its slot, and its GS_HOOK_ENV_SUBSYSTEM variable, when set, must be valid. Cards
+ * may share a device ID: each reply is attributed to one card by its bus address. A card whose
+ * device ID already is its generation's target keeps its own identity (only the subsystem the
+ * daemon's environment names is presented) unless force.<address> names identity (D194).
  */
 static size_t build_cards(const struct config *cfg)
 {
@@ -625,12 +661,15 @@ static size_t build_cards(const struct config *cfg)
 			hook_log(LOG_WARNING, "card %s: is a virtual function; skipped", name);
 			continue;
 		}
-		gd = kind == FN_NVIDIA_PF ? gs_device_lookup(f.device) : NULL;
-		if (!gd) {
-			hook_log(LOG_WARNING, "card %s: %04x:%04x is not in the device table; skipped",
+		if (kind != FN_NVIDIA_PF) {
+			hook_log(LOG_WARNING, "card %s: %04x:%04x is not an NVIDIA physical function; skipped",
 				 name, f.vendor, f.device);
 			continue;
 		}
+		gd = gs_device_entry(f.device);
+		if (!gs_device_listed(gd))
+			hook_log(LOG_WARNING, "card %s: " GS_UNLISTED_FMT, name, f.device,
+				 gs_generation_name(gd->generation), gs_device_unlisted_tail(f.device));
 		if (f.base != 0x03) {
 			hook_log(LOG_WARNING, "card %s: PCI base class %02x is not display; skipped",
 				 name, f.base);
@@ -650,8 +689,9 @@ static size_t build_cards(const struct config *cfg)
 		}
 
 		const struct gs_target *t = gs_target_of(gd);
+		bool identity = gs_needs_identity(gd, f.device) || (forced(cfg, b) & (1u << GS_MECH_IDENTITY));
 		char var[GS_HOOK_ENV_SUBSYSTEM_SIZE];
-		unsigned int sub = t->subsystem;
+		unsigned int sub = identity ? t->subsystem : 0;
 		const char *sub_text;
 		bool from_env;
 
@@ -669,21 +709,25 @@ static size_t build_cards(const struct config *cfg)
 		c->domain = b->domain;
 		c->bus = (uint8_t)b->bus;
 		c->slot = (uint8_t)(b->devfn >> 3);
-		c->device = gd->device;
-		c->target = t->device;
+		c->device = (unsigned short)f.device;
+		c->target = identity ? t->device : (unsigned short)f.device;
 		c->target_subsystem = (unsigned short)sub;
 		c->generation = gd->generation;
 		c->id_unique = false; /* until mark_shared_ids() */
 		memcpy(c->name, name, sizeof(name));
-		if (from_env)
+		if (!identity)
+			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) already has the %s's device ID; identity rewrite skipped "
+				 "(force.%s=identity applies it), subsystem %s", name, gd->name, f.device, gd->die, t->name, name,
+				 from_env ? sub_text : "kept");
+		else if (from_env)
 			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x, subsystem 10de:%04x from %s)",
-				 name, gd->name, gd->device, gd->die, t->name, t->device, sub, var);
+				 name, gd->name, f.device, gd->die, t->name, c->target, sub, var);
 		else if (sub)
 			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x, subsystem 10de:%04x)",
-				 name, gd->name, gd->device, gd->die, t->name, t->device, sub);
+				 name, gd->name, f.device, gd->die, t->name, c->target, sub);
 		else
 			hook_log(LOG_INFO, "card %s: %s (10de:%04x, %s) presented as %s (10de:%04x), subsystem kept",
-				 name, gd->name, gd->device, gd->die, t->name, t->device);
+				 name, gd->name, f.device, gd->die, t->name, c->target);
 	}
 	if (hook.n_cards)
 		mark_shared_ids();
@@ -719,12 +763,7 @@ static void decide(void)
 		hook_log(LOG_ERR, "driver version unknown (%s): every ioctl passes through", why);
 		return;
 	}
-	{
-		char *dot;
-		long major = strtol(version, &dot, 10);
-
-		supported = dot != version && *dot == '.' && major == GS_HOOK_DRIVER_MAJOR;
-	}
+	supported = gs_version_admitted(version);
 	if (!supported) {
 		hook_log(LOG_ERR, "driver %s is not supported: every ioctl passes through",
 			 version);

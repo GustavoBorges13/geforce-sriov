@@ -1,4 +1,5 @@
 # Build outputs
+/build/
 /geforce-sriov
 /driver/geforce-sriov-patch
 /src/gs_versions.inc
@@ -22,6 +23,7 @@
 *.ko
 *.ko.*
 *.mod
+!/go.mod
 *.mod.c
 .*.cmd
 .tmp_versions/
@@ -44,8 +46,8 @@ vgpuConfig.xml
 /check-out/
 /check-report.txt
 
-# make trace-v044: this tree's trace and the normalized copies
-/trace-v044/
+# make trace-v051: this tree's trace and the normalized copies
+/trace-v051/
 
 # Python bytecode
 __pycache__/

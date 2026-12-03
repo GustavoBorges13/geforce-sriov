@@ -2,10 +2,12 @@
 #   powershell -ExecutionPolicy Bypass -File driver-files.ps1 -Apply | -Revert | -Status
 # -Apply:  reads the driver version, runs pattern-apply.ps1 with the rows of ..\driver-rows.tsv on each file of the
 #          active driver package that has a row for that version and, when the file changes, installs the result with
-#          driver-file.ps1 (the original is saved there). Every file is checked first: when the rows of one do not match
-#          it, each such file is named and no file changes.
+#          driver-file.ps1 (the original is saved there). Every file is checked first: a file that does not hold the code
+#          of its rows (a newer build) is named in a warning and left as it is; when the code is there but not as the
+#          rows expect, each such file is named and no file changes. A file whose row for the version has the pattern - needs no
+#          change: the version is supported and that file is left as it is.
 # -Revert: puts the saved originals of the active driver version back.   -Status: driver-file.ps1 -Status.
-# Run as administrator. Exit: 0 done or nothing to do, 1 failed, 2 usage, 3 driver version not supported by this release.
+# Run as administrator. Exit: 0 done or nothing to do (also for a driver version this release does not recognize), 1 failed, 2 usage.
 param(
 	[switch]$Apply,
 	[switch]$Revert,
@@ -23,9 +25,15 @@ function Get-NvidiaVersion($driverVersion) {   # 32.0.15.8253 -> 582.53, the for
 	$d = $d.Substring($d.Length - 5)
 	"$($d.Substring(0, 3)).$($d.Substring(3))"
 }
-function Get-RowFiles($version) {   # the literal file names that have a row for this version
+function Get-VersionRows($version) {   # the rows of a literal file name for this version: Name, and Unchanged when the pattern is -
 	@(Get-Content -LiteralPath $ROWS | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') } |
-		ForEach-Object { $c = $_ -split "`t"; if (($c[1] -eq $version -or ($version.Split('.')[0] -like $c[1].Replace('x', '?'))) -and $c[0] -notmatch '[*?]') { $c[0] } } | Select-Object -Unique)
+		ForEach-Object { $c = $_ -split "`t"; if (($c[1] -eq $version -or ($version.Split('.')[0] -like $c[1].Replace('x', '?'))) -and $c[0] -notmatch '[*?]') { [pscustomobject]@{ Name = $c[0]; Unchanged = ($c[2].Trim() -eq '-') } } })
+}
+function Get-RowFiles($version) {   # the literal file names that have a row to apply for this version
+	@(Get-VersionRows $version | Where-Object { -not $_.Unchanged } | ForEach-Object { $_.Name } | Select-Object -Unique)
+}
+function Get-UnchangedFiles($version) {   # the literal file names this version supports without a change
+	@(Get-VersionRows $version | Where-Object { $_.Unchanged } | ForEach-Object { $_.Name } | Select-Object -Unique)
 }
 function Invoke-PatternApply($version, $in, $out) {   # pattern-apply.ps1's exit code; its message is kept in $script:patternError
 	$sw = New-Object IO.StringWriter; $prev = [Console]::Error; [Console]::SetError($sw)
@@ -34,25 +42,37 @@ function Invoke-PatternApply($version, $in, $out) {   # pattern-apply.ps1's exit
 	$script:patternError = $sw.ToString().Trim()
 	$r
 }
-# Get-DriversPlan: Rc 0 and the files that change (Name, Out) and those already patched; Rc 3 no row for the version; Rc 1 a
-# failure, with Mismatch listing each file whose rows do not match (Name, Reason): every file is checked. Nothing is installed.
+function Set-Unrecognized($plan) {   # the driver version has no row: a warning, and nothing to do
+	Write-Host "warning: NVIDIA driver $($plan.Version): this driver version is not recognized; the guest tools have nothing to apply"
+	$plan.Rc = 0; $plan.Items = @(); $plan.Already = @(); $plan.Unchanged = @(); $plan.Mismatch = @(); $plan.Skipped = @(); $plan.Unrecognized = $true
+	$plan
+}
+# Get-DriversPlan: Rc 0 and the files that change (Name, Out), those already patched, those that need no change (Unchanged)
+# and those skipped because they do not hold the code of their rows (Skipped: Name, Reason, a warning), with Unrecognized and
+# nothing to do when the version has no row (a warning); Rc 1 a failure, with Mismatch listing each file whose
+# rows do not match (Name, Reason): every file is checked. Nothing is installed.
 function Get-DriversPlan($tmp) {
-	$plan = [pscustomobject]@{ Rc = 0; Version = $null; Items = @(); Already = @(); Mismatch = @() }
+	$plan = [pscustomobject]@{ Rc = 0; Version = $null; Items = @(); Already = @(); Unchanged = @(); Mismatch = @(); Skipped = @(); Unrecognized = $false }
 	$pkg = Get-ActivePackage
 	if (-not $pkg) { $plan.Rc = 1; return $plan }
 	$ver = Get-NvidiaVersion $pkg.Version
 	if (-not $ver) { Write-Host "driver-files: cannot read the NVIDIA driver version '$($pkg.Version)'."; $plan.Rc = 1; return $plan }
 	$plan.Version = $ver
 	$names = @(Get-RowFiles $ver)
-	if (-not $names.Count) { Write-Host "NVIDIA driver $ver is not supported by this guest-tools release; nothing was changed."; $plan.Rc = 3; return $plan }
+	$plan.Unchanged = @(Get-UnchangedFiles $ver)
+	if (-not $names.Count -and -not $plan.Unchanged.Count) { return (Set-Unrecognized $plan) }
 	foreach ($n in $names) {
 		$f = Join-Path $pkg.Folder $n
 		if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Host "$n is not in the active driver package."; $plan.Rc = 1; return $plan }
 		$out = Join-Path $tmp $n
 		$rc = Invoke-PatternApply $ver $f $out
-		if ($rc -eq 3) { Write-Host "NVIDIA driver $ver is not supported by this guest-tools release; nothing was changed."; $plan.Rc = 3; return $plan }
+		if ($rc -eq 3) { return (Set-Unrecognized $plan) }   # pattern-apply.ps1 has no row for the version either
 		if ($rc -eq 2) { $plan.Mismatch += [pscustomobject]@{ Name = $n; Reason = "$script:patternError" }; $plan.Rc = 1; continue }
 		if ($rc -ne 0) { Write-Host "pattern-apply failed for $n (exit $rc); nothing was changed."; $plan.Rc = 1; return $plan }
+		if (-not (Test-Path -LiteralPath $out -PathType Leaf)) {   # pattern-apply.ps1 skipped it: its rows did not match
+			$why = ("$script:patternError" -replace '^warning: .*?: (row \d+: )', '$1') -replace '; skipping this file, it is left unchanged$', ''
+			$plan.Skipped += [pscustomobject]@{ Name = $n; Reason = $why }; continue
+		}
 		if ((Get-Sha256 $f) -ieq (Get-Sha256 $out)) { $plan.Already += $n } else { $plan.Items += [pscustomobject]@{ Name = $n; Out = $out } }
 	}
 	$plan
@@ -69,7 +89,9 @@ function Invoke-DriversApply {
 		foreach ($m in $plan.Mismatch) { Write-Host "$($m.Name): $($m.Reason)" }
 		if ($plan.Mismatch.Count) { Write-Host "The files above do not match the rows of driver $($plan.Version); nothing was changed." }
 		if ($plan.Rc -ne 0) { return $plan.Rc }
+		foreach ($s in $plan.Skipped) { Write-Host "warning: $($s.Name) does not match the expected binary pattern for driver $($plan.Version) ($($s.Reason)); left unchanged" }
 		foreach ($n in $plan.Already) { Write-Host "already applied: $n" }
+		foreach ($n in $plan.Unchanged) { Write-Host "no change needed: $n (driver $($plan.Version))" }
 		if (-not $plan.Items.Count) { Write-Host 'nothing to do'; return 0 }
 		foreach ($i in $plan.Items) { if ((Invoke-Replace $i.Name $i.Out) -ne 0) { return 1 } }
 		0

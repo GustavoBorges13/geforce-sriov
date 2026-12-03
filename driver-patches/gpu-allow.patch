@@ -65,11 +65,7 @@
          gpu_info->gpuInfo.gpu_id);
 --- a/nvidia-modeset/nvidia-modeset-linux.c
 +++ b/nvidia-modeset/nvidia-modeset-linux.c
-@@ -117,6 +117,34 @@
- MODULE_PARM_DESC(debug, "Enable debug logging");
- static int debug = 0;
- module_param_named(debug, debug, int, 0600);
-+
+@@ -121,3 +121,31 @@
 +static char *gs_gpu_allow;
 +module_param_named(gpu_allow, gs_gpu_allow, charp, 0444);
 +MODULE_PARM_DESC(gpu_allow, "Comma-separated hexadecimal GPU IDs");
@@ -97,12 +93,11 @@
 +    kfree(list);
 +    return selected;
 +}
- 
++
  #if NVKMS_CONFIG_FILE_SUPPORTED
  /* This parameter is used to find the dpy override conf file */
-@@ -1178,8 +1206,13 @@
- NvBool nvkms_open_gpu(NvU32 gpuId)
- {
+ #define NVKMS_CONF_FILE_SPECIFIED (nvkms_conf != NULL)
+@@ -1180,6 +1208,11 @@
      nvidia_modeset_stack_ptr stack = NULL;
      NvBool ret;
  

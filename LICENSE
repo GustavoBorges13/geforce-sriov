@@ -22,4 +22,10 @@ SOFTWARE.
 
 The kernel module under kernel/ and the shared header include/gs_devices.h are
 offered under the choice of GPL-2.0-only OR MIT (SPDX expression
-"GPL-2.0-only OR MIT"). See NOTICE and LICENSES/ for the full texts.
+"GPL-2.0-only OR MIT").
+
+The standalone one-shot SEC2 PLM helper kernel module under kernel-plm/ is
+licensed under the GNU General Public License version 2 only (SPDX expression
+"GPL-2.0-only") and is adapted from Zagitta/gpu-unlock.
+
+See NOTICE and LICENSES/ for the full texts.

@@ -13,7 +13,7 @@ LIB_CFLAGS := -fPIC -fvisibility=hidden
 LIB_LDFLAGS := -shared -Wl,-z,defs -Wl,-z,now -Wl,-z,relro
 LIB_LDLIBS := -ldl -pthread
 
-HEADERS := ../include/gs_hook.h ../include/gs_devices.h
+HEADERS := ../include/gs_hook.h ../include/gs_majors.h ../include/gs_devices.h
 FIXTURE := tests/fixture.h
 BUILD := build
 

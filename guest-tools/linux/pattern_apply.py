@@ -4,8 +4,11 @@
 usage: pattern_apply.py <rows.tsv> <version> <input-file> <output-file> [<input-file> <output-file> ...]
 The rows of a file name that follow each other in the rows file form one row set (a comment line, an empty line or
 another row ends it); a name can have several sets, one per build of the file (the 64-bit and the 32-bit libcuda).
-Each input file must match every row of exactly one set <count> times, and no row of the other sets.
-Exit: 0 ok (applied or already), 2 refused (no output written), 3 no row.
+Each input file must match every row of exactly one set <count> times, and no row of the other sets. A file whose code
+is not there (a row found another number of times, or no set found; a newer driver build) is skipped: a warning on
+stderr, no output file, and the other files are still applied. Bytes at a site that are neither old nor new, a file
+that matches rows of two sets and a bad row are refused: no output written at all.
+Exit: 0 ok (applied, already or skipped), 2 refused (no output written), 3 no row.
 """
 import fnmatch
 import hashlib
@@ -16,6 +19,10 @@ import sys
 
 class Refused(Exception):
     pass
+
+
+class Unmatched(Exception):
+    """The file does not hold the code of its rows: it is skipped with a warning and left unchanged."""
 
 
 def version_matches(field, version):
@@ -36,7 +43,8 @@ def load_sets(path, version, name):
             if len(c) != 7:
                 raise Refused(f"{path}:{n}: expected 7 tab-separated fields")
             glob, ver, pat, at, old, new, count = c
-            if not (version_matches(ver, version) and fnmatch.fnmatchcase(name, glob)):
+            # A row whose pattern is - names a file that needs no change (driver-files.sh reads it); it has nothing to apply.
+            if pat == "-" or not (version_matches(ver, version) and fnmatch.fnmatchcase(name, glob)):
                 prev = None
                 continue
             row = (n, pat.split(), int(at), bytes.fromhex(old), bytes.fromhex(new), int(count))
@@ -67,7 +75,7 @@ def plan(data, row, offs):
     """Return (sites, state) where state is 'apply' or 'already'."""
     n, _, at, old, new, count = row
     if len(offs) != count:
-        raise Refused(f"line {n}: {len(offs)} matches, expected {count}")
+        raise Unmatched(f"line {n}: {len(offs)} matches, expected {count}")
     cur = [data[o + at:o + at + len(old)] for o in offs]
     if all(c == new for c in cur):
         return [o + at for o in offs], "already"
@@ -85,7 +93,7 @@ def plan_file(src, data, sets):
     elif len(hit) == 1:
         rows = hit[0]
     elif not hit:
-        raise Refused(f"no row matches {src}")
+        raise Unmatched("no row set matches")
     else:
         raise Refused(f"{src} matches rows of {len(hit)} row sets (lines {', '.join(str(s[0][0]) for s in hit)})")
     return [(r, offs[r[0]]) + plan(data, r, offs[r[0]]) for r in rows]
@@ -111,12 +119,15 @@ def main(argv):
             print(f"no row for version {version} file {name}", file=sys.stderr)
             return 3
         done = []
-        for src, _ in pairs:   # every file is planned before anything is written
+        for src, dst in pairs:   # every file is planned before anything is written
             with open(src, "rb") as f:
                 data = f.read()
-            done.append((data, plan_file(src, data, sets)))
+            try:
+                done.append((dst, data, plan_file(src, data, sets)))
+            except Unmatched as e:
+                print(f"warning: {src}: {e}; skipping this file, it is left unchanged", file=sys.stderr)
         outs = []
-        for (_, dst), (data, plans) in zip(pairs, done):
+        for dst, data, plans in done:
             out = bytearray(data)
             for row, _, sites, st in plans:
                 if st == "apply":
@@ -136,7 +147,7 @@ def main(argv):
         print(f"refused: {e}", file=sys.stderr)
         return 2
     allrows = [r for s in sets for r in s]
-    for (data, plans), out in zip(done, outs):
+    for (_, data, plans), out in zip(done, outs):
         h_in, h_out = sha(data), sha(out)
         for row, offs, _, st in plans:
             tag = "already " if st == "already" else ""

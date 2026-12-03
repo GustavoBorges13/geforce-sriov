@@ -1,98 +1,129 @@
 # Blackwell support
 
-Use this page for what is specific to a Blackwell card: how it is presented, how it gets more than one VF, and what its guests need.
+Details, multi-VF setup (up to 32 VFs), Windows 21.x HAGS notes, and screenshots for NVIDIA Blackwell GPUs (GeForce RTX 50 series, RTX PRO Blackwell, and Blackwell laptops).
 
 ## Contents
 
 - [At a glance](#at-a-glance)
-- [How it works](#how-it-works)
-- [With other cards](#with-other-cards)
-- [More than one VF per card](#more-than-one-vf-per-card)
-- [Guests](#guests)
+- [Multi-VF scaling (up to 32 VFs)](#multi-vf-scaling-up-to-32-vfs)
+- [Attaching a Blackwell MIG vGPU to a VM](#attaching-a-blackwell-mig-vgpu-to-a-vm)
+- [Host and guest notes](#host-and-guest-notes)
 - [Screenshots](#screenshots)
-- [Known limits](#known-limits)
 
 ## At a glance
 
 | Item | Value |
 |---|---|
-| Device IDs | Every Blackwell row in [devices.md](devices.md#rows). Example card: `10de:2d04` (RTX 5060 Ti, GB206) |
-| Presented as | RTX PRO 6000 Blackwell Server Edition, `10de:2bb5` |
-| Host driver | Any 580.x vGPU host driver (NVIDIA vGPU software 19.x) |
-| Livepatch | `geforce_sriov` module ([livepatch](glossary.md#livepatch)) |
-| VFs per card | 1 to 16, default 4, or fewer when the card's memory holds fewer vGPUs of its type ([VF](glossary.md#vf)) |
+| **Presented as** | RTX PRO 6000 Blackwell Server Edition (`10de:2bb5`) |
+| **PCI ID range** | `10de:2b00` to `10de:2fff` ([Supported cards](devices.md)) |
+| **VFs per card** | 1 to 32 (default 4, or fewer if VRAM holds fewer instances). Hardware decodes ARI function numbers |
+| **PCI capabilities** | SR-IOV, ARI, MSI-X, and VF ReBAR (`0x0024`) are already visible in standard PCI config space (no hidden-cap reveal or booter extraction needed) |
+| **VF Resizable BAR** | `64 MiB` to `16 GiB` per VF via PCIe extended capability `0x0024` (`--vf-bar1 auto` default) |
+| **Host driver** | Any R580 (`580.x`) or R620 (`620.x`) proprietary vGPU host driver in CPU-RM mode (`NVreg_EnableGpuFirmware=0`) |
+| **Required registry value** | `Rm4598628=0xbf5ae9c6` on host and Linux guests (configured automatically by `setup` and Linux guest tools; Windows `nvlddmkm.sys` does not use it) |
 
-Every R580 build is supported: 580.x host drivers, with the guest drivers of the same NVIDIA vGPU software release. See [Supported versions](getting-started.md#supported-versions) for the recommended versions.
+```mermaid
+flowchart LR
+    C["Blackwell GPU<br/>(standard SR-IOV + ARI + 0x0024 ReBAR)"] -->|"geforce_sriov.ko<br/>(pci_bus_set_ops, TotalVFs 1..32)"| RES["Bus rescan grows<br/>PCIe BAR window"]
+    RES -->|"libgeforce_sriov.so"| ID["RTX PRO 6000 Blackwell<br/>(10de:2bb5)"]
+    ID --> VF["Up to 32 VFs"] --> VM["Linux / Windows VMs<br/>(H.264, HEVC, AV1)"]
+```
 
-## How it works
+## Multi-VF scaling (up to 32 VFs)
 
-- NVIDIA's vGPU software does not list the GeForce and most workstation Blackwell cards. geforce-sriov presents every Blackwell card to that software as an RTX PRO 6000 Blackwell Server Edition, whatever its model.
-- A Blackwell card shows SR-IOV, ARI and MSI-X in its PCI capability list. The `geforce_sriov` module raises the VF count that the kernel sees for the card ([More than one VF per card](#more-than-one-vf-per-card)).
-- NVIDIA's host driver needs one setting to attach a Blackwell card, and each Blackwell guest needs the same setting. When the host has a Blackwell card, selected for VMs or not (a Blackwell boot display GPU counts too), `install` writes `/etc/modprobe.d/geforce-sriov-registry.conf` with the setting for the host:
+Blackwell GeForce cards advertise `TotalVFs=1` in hardware, while decoding full ARI function numbers. `geforce-sriov` raises that limit in two steps:
 
-  ```text
-  options nvidia NVreg_RegistryDwords="Rm4598628=0xbf5ae9c6"
-  ```
+1. `geforce_sriov.ko` uses standard Linux `pci_bus_set_ops()` (no `CONFIG_LIVEPATCH`, zero livepatch kernel taint, cleanly unloadable via `modprobe -r` when `sriov_numvfs == 0`) to report your configured VF count (1 to 32) via `vfcount_bdfs` / `vfcount_vfs`, without patching `TotalVFs` in `nvidia.ko`.
+2. At boot, `activate` removes the GPU's functions and rescans the parent bus once so Linux grows the bridge MMIO window to fit all VF BARs (without touching the root port itself).
 
-  It takes effect the next time `nvidia` loads, so after the next reboot. If another file in `/etc/modprobe.d/` already sets `NVreg_RegistryDwords` for `nvidia`, add `Rm4598628=0xbf5ae9c6` to that line: `install` refuses before it changes anything until the line has it. `install` removes the file when the host has no Blackwell card, and `uninstall` removes it.
+### What limits your VF count
 
-## With other cards
+The actual VF count is the minimum of:
+- Your configured `--vfs` value (default `4`, max `32`).
+- How many instances of your chosen vGPU profile (or the smallest offered profile) fit in physical VRAM.
+- Available free functions on the PCIe bus (functions 1..255 with ARI forwarding on the root port; functions 1..7 without ARI forwarding).
+- Available MMIO BAR space above the card. If the grown window is still too small, enable **Above 4G Decoding** in BIOS, add `pci=realloc` to the kernel cmdline, or lower `--vfs <BDF>=N`.
 
-A Blackwell card can share the host with Ampere and Ada cards. Select each with its own `--device`. Each card gets its own count and type with `vfs.ADDRESS` and `type.ADDRESS` ([Per-card choices](configuration.md#per-card-choices)).
+> [!NOTE]
+> Changing a Blackwell card's VF count takes effect on the next reboot (no `nvidia.ko` rebuild is needed because `geforce_sriov.ko` supplies the VF count via module parameters).
 
-## More than one VF per card
+## Attaching a Blackwell MIG vGPU to a VM
 
-A Blackwell card reports one VF. NVIDIA's driver takes its VF count from the kernel, so the `geforce_sriov` module shows the kernel a higher count for the card, `vfs` VFs. The default is 4, and the most is 16. A Blackwell card decodes ARI function numbers, so it is not held to 4 VFs as Ampere and Ada cards are.
+On R620 (`620.x`+) hosts with `--mig on` (default on Blackwell `GB202..GB207`), you can partition a Blackwell GPU into hardware-isolated MIG GPU Instances and attach a MIG vGPU VF to a VM without rebooting:
 
-At boot:
+1. **Enable resetless MIG mode** (stop running vGPU VMs on that card first):
+   ```sh
+   sudo nvidia-smi -i <BDF> -mig 1
+   ```
+2. **List available GPU Instance profiles:**
+   ```sh
+   nvidia-smi mig -i <BDF> -lgip
+   ```
+   Choose a `+gfx` profile (such as `MIG 1g.16gb+gfx`) for graphics and compute vGPU VMs.
+3. **Create a GPU Instance and Compute Instance:**
+   ```sh
+   sudo nvidia-smi mig -i <BDF> -cgi <PROFILE_ID> -C
+   ```
+4. **Check available MIG vGPU types:**
+   ```sh
+   geforce-sriov vm types --gpu <BDF>
+   ```
+   You can also inspect `/sys/bus/pci/devices/<VF-BDF>/nvidia/creatable_vgpu_types` directly. `geforce-sriov` generates scaled Universal MIG profiles in `/var/lib/geforce-sriov/vgpuConfig.xml` matching your card's VRAM.
+5. **Attach the VF with the MIG type ID** (with the target VM stopped):
+   ```sh
+   sudo geforce-sriov vm attach <VMID> --gpu <BDF> --type <MIG_TYPE_ID>
+   ```
+   On multi-GR cards such as `GB202` and `GB203`, you can also pin a VF to a specific GPU Instance through `/sys/bus/pci/devices/<VF-BDF>/nvidia/gpu_instance_id` to keep host and VM GPU Instances separated.
+6. **Return cleanly to standard time-sliced vGPU mode** (with MIG VMs stopped):
+   ```sh
+   sudo nvidia-smi mig -i <BDF> -dci && sudo nvidia-smi mig -i <BDF> -dgi && sudo nvidia-smi -i <BDF> -mig 0
+   ```
 
-1. The livepatch unit loads the module with the count for each Blackwell card.
-2. Activation wakes the card's root port, removes the card's functions and rescans the emptied bus once. The kernel then gives the bus a window sized for the raised count.
-3. Activation reads the grown window and checks that the VFs fit before it enables them. The root port's power setting goes back to what it was.
-4. NVIDIA's driver creates the VFs, and `activate` gives a vGPU type to each VF that a VM names. `vm attach` types the other VFs when it gives them to a VM. The driver keeps the VF count that `install` wrote into it for a Blackwell card ([What install does](driver-patch.md#what-install-does)).
+### Enabling MIG on a GPU also serving host display
 
-The module reads the count when it loads, so a new count for a Blackwell card takes effect after a reboot. The driver build must also accept the count. When it does not, `status` says so and names `sudo geforce-sriov rebuild`.
+When the target Blackwell GPU also drives `--host-display=console` or `--host-display=desktop`, stopping the display manager alone leaves the `nvidia_drm` framebuffer console (`/dev/fb0`, `nvidia-drmdrmfb`, bound to a `vtcon` console) pinned in VRAM. Because `nvidia-drmdrmfb` holds active VRAM allocations on that GPU, GPU Instance creation (`nvidia-smi mig -cgi`) fails with `NV_ERR_STATE_IN_USE` until DRM releases the device.
 
-The count is the lowest of:
+Before enabling MIG on a GPU that serves host display, stop the display manager, unbind any `vtcon` framebuffer console, and unload `nvidia_drm` and `nvidia_modeset` (this is safe even while VFs exist because `nvidia.ko` and `nvidia-vgpu-vfio.ko` stay loaded):
 
-- `vfs` or `vfs.ADDRESS` from the config. Without a count of your own, the default is 4, or fewer when the card's memory holds fewer vGPUs of the card's type.
-- The VFs that fit the address space above the card.
-- The VFs that land on free functions of the card's bus. Behind a root port that forwards ARI, the VFs sit on functions 1 and up. Without ARI forwarding, they must fit functions 1 to 7 of the card's slot.
+```sh
+sudo systemctl stop display-manager
+for vt in /sys/class/vtconsole/vtcon*; do
+    grep -q "frame buffer device" "$vt/name" 2>/dev/null && echo 0 | sudo tee "$vt/bind" >/dev/null
+done
+sudo modprobe -r nvidia_drm nvidia_modeset
+```
 
-`status` and the host checks say which of these limited the count. If the grown window still does not hold the VFs, activation stops before it enables one and names the window before and after the rescan and what the VFs need. Then try one of these:
+Then run `nvidia-smi -i <BDF> -mig 1` and `nvidia-smi mig -i <BDF> -cgi <PROFILE_ID> -C`. After disabling MIG (`nvidia-smi -i <BDF> -mig 0`), restore host display:
 
-- Set a lower `vfs.ADDRESS` and reboot the machine.
-- Turn on Above 4G decoding in the firmware, or boot with `pci=realloc`.
+```sh
+sudo modprobe nvidia_drm
+sudo systemctl start display-manager
+```
 
-geforce-sriov does not remove a root port, because that would take every device below it away.
+## Host and guest notes
 
-## Guests
-
-1. Attach the VF with `sudo geforce-sriov vm attach VM` ([Create a VM](vms.md#create-a-vm)). Use the q35 machine type, and turn the VM display off (`vga: none` on Proxmox VE) when the VF is the guest's only GPU.
-2. Install NVIDIA's vGPU guest driver from the same vGPU software release as the host driver.
-3. Run the guest tools ([Guests](vms.md#guests)). They set `RMSetVgpuGspPluginOffloadMode=0` in every guest and `Rm4598628=0xbf5ae9c6` in a Blackwell guest. A Linux guest gets both in one modprobe line, which is `options nvidia NVreg_RegistryDwords="RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6"`.
-4. License the guest ([License the guest](getting-started.md#license-the-guest)).
-
-`geforce-sriov vm check VM` reports an attachment that does not follow these rules.
-
-Video encoding and decoding in a VM include AV1: ffmpeg's `av1_nvenc` encoder and its `av1_cuvid` and `-hwaccel cuda` decoders run on the vGPU, as do H.264 and HEVC ([Performance](performance.md#blackwell-a-vm-compared-with-the-host)).
+- **VF Resizable BAR, host PF BAR1 resize, and live migration:** Zero-patch VF ReBAR (`64 MiB` to `16 GiB` via PCIe ext cap `0x0024`) and vGPU live migration (`--live-migration on`) are enabled by default. For host PF BAR1, `activate` uses Tier 1 native `resource1_resize` before `nvidia.ko` binds if firmware left BAR1 below live VRAM (strict no-op when BAR1 already covers VRAM). For 16 GiB VF BAR1 or multi-vGPU VMs, set OVMF `X-PciMmio64Mb=65536` ([VMs and guests](vms.md#vf-resizable-bar)).
+- **Datacenter features:** Blackwell supports all 15/15 NVML GPM v3 metrics with zero extra patches, and `--dc-unlocks on` (default) adds PCIe outbound atomics (`dc-bw-atomics`), PCIe completion timeout widening (`dc-bw-cto`, `260-900 ms` on `580.178+` and `R620+`), bare-metal Workstation OpenGL caps (`dc-gr-ws-caps`, `MAXCLIPS=8`), GPUDirect RDMA/GDS/GDRCopy (with automatic `nvidia-peermem.ko` build when IB/RDMA headers are present), unlimited NVENC sessions, NVML `-ac`, and Quadro brand capability ([Host options](host.md#datacenter-features-and-unlocks)).
+- **Blackwell Universal MIG (`--mig on|off`):** Enabled by default on R620+ Blackwell (`GB202..GB207`) hosts (256 bytes across 11 rows: `mig-gpu-prop`, `mig-validate`, `mig-skyline`, `mig-gb206-table`, `mig-ugpu-mask`, `mig-swizzid-skip`, `mig-smc-devid`, `mig-gi-create`, `mig-gi-delete`, `mig-vf-gi-fallback`, and `mig-rollback-status`; omitted on R580 and non-Blackwell hosts). Supports resetless `nvidia-smi -mig 1` / `-mig 0` toggling, `+gfx` GPU Instances (`nvidia-smi mig -lgip`, `nvidia-smi mig -cgi <profile> -C`), CPU-RM MIG vGPU VF creation and teardown, stock unmodified Linux and Windows guest attachment (`mig-vf-gi-fallback`), clean rollback error propagation (`mig-rollback-status`), and VRAM-scaled Universal MIG profiles in `/var/lib/geforce-sriov/vgpuConfig.xml` (`FULL+gfx`, `HALF+gfx`, and `QUARTER+gfx` tiers, each with a `maxInstancePerGI=1` anchor). Opt out with `--mig off`. Ampere and Ada are single-GR architectures and use CUDA MPS or CUDA Green Contexts instead.
+- **Automatic host registry key:** `setup` always writes `options nvidia NVreg_RegistryDwords="Rm4598628=0xbf5ae9c6"` to `/etc/modprobe.d/geforce-sriov-registry.conf` on CPU-RM hosts (across all GPU generations, so adding a Blackwell card later works without changing modprobe settings).
+- **Automatic guest settings:** Linux guest tools write `RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6` on Blackwell guests (with `GSP Firmware Version: N/A` verified on R580 and R620). Windows guest tools write `RMSetVgpuGspPluginOffloadMode=0` (`Rm4598628` is Linux-only) and apply the 21.x HAGS values below.
+- **Windows R620 (21.x) HAGS:** On Windows guests running 21.x drivers (`621.x`), `install.cmd` (`install.ps1`) automatically disables hardware-accelerated GPU scheduling (`HwSchMode=1`) and sets `RmDisableVgpuHwsBypass=1` across both standard and MIG-backed profiles. Keeping HAGS off prevents hardware-scheduled 3D/WGL GPU faults on CPU-RM hosts while `RmDisableVgpuHwsBypass=1` routes compute scheduling through the host CPU vGPU plugin. `install.cmd` backs up prior values for automatic restore on uninstall. Restart Windows after running `install.cmd`, and verify from Proxmox with `sudo geforce-sriov status --windows-vm <VMID>` ([VMs and guests](vms.md#hardware-accelerated-gpu-scheduling)).
+- **AV1 hardware encode/decode:** Works inside VMs and via host CUDA (`av1_nvenc`, `av1_cuvid`, `-hwaccel cuda`), alongside H.264 and HEVC.
+- **Host display:** `--host-display=console` or `desktop` works directly on Blackwell with NVIDIA's display modules (and includes `display-idx39` in the driver build so swapping to an Ada or Ampere boot GPU needs no rebuild).
+- **Default profiles (derived at runtime):** `geforce-sriov` does not hardcode profile IDs. It reads your card's VRAM and NVIDIA's `vgpuConfig.xml` and picks the largest Q-series profile that fits the configured VF count (or the smallest Q-series profile that fits if fewer fit). Because the smallest Q-series profile on `10de:2bb5` is `DC-3Q` (3 GiB, ID `1519`), a 16 GB card derives `1521` (`DC-4Q`, 4 instances) and an 8 GB card derives `1519` (`DC-3Q`, 2 instances). Run `geforce-sriov vm types` to see every profile on your card.
+- **32-bit guest CUDA/OpenCL:** Not supported by NVIDIA's 32-bit libraries on Blackwell guests; use 64-bit applications.
 
 ## Screenshots
 
-Debian 12 guest: the XFCE desktop is drawn by the vGPU, and `nvidia-smi` shows an RTX Pro 6000 Blackwell DC-8Q vGPU with 8 GB.
-
-<a href="images/blackwell-linux-guest.png"><img src="images/blackwell-linux-guest.png" width="100%" alt="Debian 12 guest with the XFCE desktop drawn by the vGPU, fastfetch and nvidia-smi showing an RTX Pro 6000 Blackwell DC-8Q vGPU with 8 GB"></a>
-
-Windows 11 guest: the RTX PRO 6000 Blackwell DC-8Q vGPU in Settings, GPU-Z and the NVIDIA Control Panel.
-
-<a href="images/blackwell-windows-guest.jpg"><img src="images/blackwell-windows-guest.jpg" width="100%" alt="Windows 11 guest with an RTX PRO 6000 Blackwell DC-8Q vGPU in Settings, GPU-Z showing 8192 MB and driver 582.53, and the NVIDIA Control Panel"></a>
-
-## Known limits
-
-- The vGPUs you run at once must fit in the card's memory together. A count you set above the vGPUs of the card's type that its memory holds is refused before anything changes, and the message names the count that fits. See [Choosing a vGPU type](configuration.md#choosing-a-vgpu-type) for the rule.
-- The default type is the largest type that lets all of the card's VFs run at the same time: 1521 (DC-4Q) on a 16 GB card, and 1519 (DC-3Q) with 2 VFs on an 8 GB card. See [Default VF count](getting-started.md#default-vf-count) for when `setup` knows the count.
-- A card gets fewer VFs than `vfs` when the address space or the bus has no room for more. `status` says why ([More than one VF per card](#more-than-one-vf-per-card)).
-- A changed VF count for a Blackwell card needs a reboot. A higher count set in the config file by hand also needs `sudo geforce-sriov rebuild` before the reboot. `setup` does that itself.
-- `status` and the host checks say when the installed driver build lacks the two Blackwell VF count changes, or accepts fewer VFs than the card presents. The kernel then shows the VFs, but the VFs past the driver's count get no vGPU type. Run `sudo geforce-sriov rebuild` to build the driver for the count.
-- Every VF of a card gets the same vGPU type, unless you give each VF its own type with `vf_types.ADDRESS`. A card the host uses (the host display on it, or host CUDA) takes one type only ([Mixed sizes](configuration.md#mixed-sizes)).
-- On the card that draws the host desktop, a type that needs most of the card's memory starts only while the display manager is stopped at the moment the VM starts. `setup`, `vm attach` and `check` warn with the numbers ([After install](host.md#after-install)).
+<table>
+  <tr>
+    <td width="33%"><a href="images/host.png"><img src="images/host.png" width="100%" alt="Proxmox VE host running host desktop, host CUDA on two GPUs, and two vGPU VMs"></a></td>
+    <td width="33%"><a href="images/blackwell-linux-guest.png"><img src="images/blackwell-linux-guest.png" width="100%" alt="Debian 12 guest running XFCE on RTX PRO 6000 Blackwell DC-8Q"></a></td>
+    <td width="33%"><a href="images/blackwell-windows-guest.jpg"><img src="images/blackwell-windows-guest.jpg" width="100%" alt="Windows 11 guest with RTX PRO 6000 Blackwell DC-8Q in GPU-Z and NVIDIA Control Panel"></a></td>
+  </tr>
+  <tr>
+    <td>Proxmox VE host: host desktop, host CUDA on both GPUs, and two vGPU VMs</td>
+    <td>Debian 12 guest: XFCE desktop + `nvidia-smi` showing `DC-8Q` (8 GiB)</td>
+    <td>Windows 11 guest: `DC-8Q` (8 GiB) in Settings, GPU-Z, and NVIDIA Control Panel</td>
+  </tr>
+</table>

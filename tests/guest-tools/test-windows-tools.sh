@@ -5,7 +5,8 @@
 # Designed to detect "Code 43 after any device-instance change": the DWORD lives in the class key of one
 # device instance, so a new instance needs it again. The class key must be resolved from the device at run
 # time, every NVIDIA display class key Windows knows (also of devices not present) must get the value, only present
-# devices are restarted, a second run must change nothing, and the removal clears every key it wrote.
+# devices are restarted, a second run must change nothing, and the removal clears every key it wrote. The scheduling
+# values (HwSchMode, RmDisableVgpuHwsBypass) are chosen by the bound driver, saved once, read back and restored.
 # GS_PWSH names another pwsh binary.
 set -u
 here=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)
@@ -40,7 +41,7 @@ Check ($global:reg["$(Key '0007')|$NAME"] -eq 0) 'the DWORD is not in the class 
 Check ($global:reg["$SVC|$NAME"] -eq 0) 'the DWORD is not in the nvlddmkm service key'
 Check (-not ($global:reg.Keys | Where-Object { $_ -like '*BASICDISPLAY*' -or $_ -like '*\0000|*' })) 'a non-NVIDIA display device was changed'
 Check ($global:restarts -eq 1) 'the device was not restarted once'
-Check (-not $global:reg.ContainsKey("$SVC|$BW_NAME") -and -not $global:reg.ContainsKey("$(Key '0007')|$BW_NAME")) 'an Ada device got the Blackwell DWORD'
+Check (-not $global:reg.ContainsKey("$SVC|Rm4598628") -and -not $global:reg.ContainsKey("$(Key '0007')|Rm4598628")) 'an Ada device got Rm4598628'
 
 # Second run: idempotent. Nothing written, nothing restarted.
 $global:writes = 0
@@ -60,16 +61,28 @@ $global:reg["$(Key '0009')|$NAME"] = 1
 $rc = Quiet { Invoke-GspApply }
 Check ($global:reg["$(Key '0009')|$NAME"] -eq 0) 'a class key holding 1 was not set to 0'
 
-# A Blackwell vGPU (DEV_2BB5) also gets Rm4598628=0xbf5ae9c6 in both keys, once; the GSP DWORD stays 0.
+# A Blackwell vGPU (DEV_2BB5 or any 2B00..2FFF Blackwell ID) gets only RMSetVgpuGspPluginOffloadMode=0, never Rm4598628 (Linux-only).
 function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1\3&0'; FriendlyName = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'OK' } }
 $global:reg = @{}; $global:instance = '0010'; $global:writes = 0
 $rc = Quiet { Invoke-GspApply }
-Check ($rc -eq 0 -and $global:writes -eq 4) 'a Blackwell device did not get both DWORDs in both keys'
-Check ([uint32]([int64]$global:reg["$SVC|$BW_NAME"] -band 0xFFFFFFFFL) -eq 3210406342 -and [uint32]([int64]$global:reg["$(Key '0010')|$BW_NAME"] -band 0xFFFFFFFFL) -eq 3210406342) 'Rm4598628 is not 0xbf5ae9c6'
-Check ($global:reg["$SVC|$NAME"] -eq 0) 'the GSP DWORD was lost on a Blackwell device'
+Check ($rc -eq 0 -and $global:writes -eq 2) 'a Blackwell device did not write only RMSetVgpuGspPluginOffloadMode=0 in both keys'
+Check (-not $global:reg.ContainsKey("$SVC|Rm4598628") -and -not $global:reg.ContainsKey("$(Key '0010')|Rm4598628")) 'a Blackwell Windows device got Linux-only Rm4598628'
+Check ($global:reg["$SVC|$NAME"] -eq 0 -and $global:reg["$(Key '0010')|$NAME"] -eq 0) 'the GSP DWORD was not set to 0 on a Blackwell device'
 $global:writes = 0
 $rc = Quiet { Invoke-GspApply }
 Check ($rc -eq 0 -and $global:writes -eq 0) 'a second apply on a Blackwell device changed something'
+
+# Test-BlackwellDevice still identifies Blackwell IDs in 2B00..2FFF (for HAGS gating) while Get-GuestDwords never emits Rm4598628.
+foreach ($bwId in '2BB5', '2BB1', '2C34') {
+	$d = [pscustomobject]@{ InstanceId = "PCI\VEN_10DE&DEV_$bwId&SUBSYS_123410DE\0" }
+	Check (Test-BlackwellDevice $d) "Test-BlackwellDevice missed Blackwell DEV_$bwId"
+	$dwords = @(Get-GuestDwords @($d))
+	Check ($dwords.Count -eq 1 -and $dwords[0].Name -eq $NAME -and $dwords[0].Value -eq 0) "Get-GuestDwords did not return only $NAME=0 for DEV_$bwId"
+}
+foreach ($nonBwId in '26B1', '2204', '2AFF', '3000') {
+	$d = [pscustomobject]@{ InstanceId = "PCI\VEN_10DE&DEV_$nonBwId&SUBSYS_123410DE\0" }
+	Check (-not (Test-BlackwellDevice $d)) "Test-BlackwellDevice matched non-Blackwell DEV_$nonBwId"
+}
 
 # Every NVIDIA display class key gets the values, present or not (MatchingDeviceId pci\ven_10de*); another vendor's key and
 # the Properties subkey are left alone; only the present device is restarted, and a second run writes nothing.
@@ -90,17 +103,238 @@ $global:reg.Remove("$(Key '0003')|$NAME")
 $rc = Quiet { Invoke-GspApply }
 Check ($global:reg["$(Key '0003')|$NAME"] -eq 0 -and $global:restarts -eq 1) 'a write to a non-present key restarted the present device'
 
-# Removal (uninstall.cmd offers it): every key apply writes loses both values; nothing else changes.
+# Removal (uninstall.cmd offers it): every key apply writes loses $NAME (and any legacy Rm4598628); nothing else changes.
 function Remove-RegVal($p, $n) { $global:reg.Remove("$p|$n") }
-Check (Test-GspPresent) 'the values were not seen before the removal'
+$global:reg["$SVC|Rm4598628"] = -1084560954
+Check (Test-GspPresent) 'the value was not seen before the removal'
 $null = Quiet { Invoke-GspRemove }
-Check (-not (Test-GspPresent) -and -not ($global:reg.Keys | Where-Object { $_ -like "*|$NAME" -or $_ -like "*|$BW_NAME" }) -and $global:reg["$(Key '0004')|MatchingDeviceId"]) 'the removal left a value or changed another one'
+Check (-not (Test-GspPresent) -and -not ($global:reg.Keys | Where-Object { $_ -like "*|$NAME" -or $_ -like '*|Rm4598628' }) -and $global:reg["$(Key '0004')|MatchingDeviceId"]) 'the removal left a value or changed another one'
 
 # No NVIDIA adapter: a plain failure, nothing written.
 function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'ROOT\BASICDISPLAY\0000'; FriendlyName = 'Microsoft Basic Display Adapter'; Status = 'OK' } }
 $global:reg = @{}; $global:writes = 0
 $rc = Quiet { Invoke-GspApply }
 Check ($rc -eq 1 -and $global:writes -eq 0) 'no NVIDIA adapter was not a plain failure'
+
+# Scheduling eligibility follows the driver bound to each present Blackwell adapter (also with Code 43): its 21.x version and
+# NVIDIA's vGPU INF (nvgridsw.inf), not the device ID.
+function Get-WindowsDriver {
+	param([switch]$Online)
+	[pscustomobject]@{ Driver = 'oem18.inf'; OriginalFileName = 'C:\Windows\System32\DriverStore\FileRepository\nvgridsw.inf_amd64_x\nvgridsw.inf' }
+	[pscustomobject]@{ Driver = 'oem19.inf'; OriginalFileName = 'C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_x\nv_dispi.inf' }
+}
+function Needed($devs) { Test-HagsNeeded $devs 3>$null }
+$bw = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; ClassKey = (Key '0010'); Status = 'Error' }
+$ada = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_26B1\0'; ClassKey = (Key '0011') }
+$amp = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2204\0'; ClassKey = (Key '0012') }
+$bwVer = "$($bw.ClassKey)|DriverVersion"
+$bwInf = "$($bw.ClassKey)|InfPath"
+foreach ($d in $ada, $amp) { $global:reg["$($d.ClassKey)|DriverVersion"] = '32.0.16.2140'; $global:reg["$($d.ClassKey)|InfPath"] = 'oem18.inf' }
+$global:reg[$bwInf] = 'oem18.inf'
+Check (-not (Needed @($bw, $ada, $amp))) 'an unknown Blackwell driver inherited another adapter''s 21.x version'
+$global:reg[$bwVer] = '32.0.15.8253'
+Check (-not (Needed @($bw, $ada, $amp))) '19.x Blackwell, 21.x Ada or 21.x Ampere was selected'
+foreach ($version in '32.0.16.2114', '32.0.16.2140') {
+	$global:reg[$bwVer] = $version
+	Check (Needed @($ada, $bw)) "Blackwell $version was not selected"
+}
+$global:reg[$bwInf] = 'oem19.inf'
+Check (-not (Needed @($bw))) 'the vGPU ID with a driver that is not the vGPU package was selected'
+$global:reg.Remove($bwInf)
+Check (-not (Needed @($bw))) 'an adapter without a known driver package was selected'
+$global:reg[$bwInf] = 'oem18.inf'
+
+# The same vGPU can keep its real GeForce ID. A consumer driver with the same version is not a vGPU driver.
+$native = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2D04&SUBSYS_218B10DE\0'; ClassKey = (Key '0013'); Status = 'Error' }
+$nativeVer = "$($native.ClassKey)|DriverVersion"
+$nativeInf = "$($native.ClassKey)|InfPath"
+$global:reg[$nativeVer] = '32.0.16.2140'
+$global:reg[$nativeInf] = 'oem19.inf'
+Check (-not (Needed @($native))) 'raw 2D04 with a consumer driver was selected'
+$global:reg[$nativeInf] = 'oem18.inf'
+$global:reg[$bwVer] = '32.0.15.8253'
+Check (Needed @($ada, $bw, $native)) 'raw 2D04 with a 21.x vGPU driver was missed after other adapters'
+$global:reg[$nativeVer] = '32.0.15.8253'
+Check (-not (Needed @($ada, $bw, $native))) 'raw 2D04 with a 19.x vGPU driver was selected'
+# A DISM failure in Get-WindowsDriver warns and returns $false rather than aborting Invoke-GspApply (B7b).
+$global:reg[$bwVer] = '32.0.16.2140'
+$savedGwd = (Get-Item Function:Get-WindowsDriver).ScriptBlock
+function Get-WindowsDriver { param([switch]$Online) throw 'DISM unavailable' }
+$out = @(Test-HagsNeeded @($bw) 3>&1)
+$res = @($out | Where-Object { $_ -is [bool] })
+$warns = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+Check ($res.Count -eq 1 -and -not $res[0] -and $warns.Count -ge 1) "Get-WindowsDriver failure was not caught with a warning: $out"
+Set-Item Function:Get-WindowsDriver -Value $savedGwd
+$global:reg[$bwVer] = '32.0.15.8253'
+
+# Apply and undo: the two values in a typed stand-in registry, the record as a real file. $global:stuck names a value whose
+# writes do not land, so it does not read back.
+$record = Join-Path $PSScriptRoot 'data/hags.xml'
+function Get-HagsRecord { $record }
+$MODE = $HAGS_VALUES | Where-Object Name -eq 'HwSchMode'
+$BYPASS = $HAGS_VALUES | Where-Object Name -eq 'RmDisableVgpuHwsBypass'
+Check ($MODE.Key -eq 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -and $MODE.Value -eq 1) 'HwSchMode is not DWORD 1 in GraphicsDrivers'
+Check ($BYPASS.Key -eq 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters' -and $BYPASS.Value -eq 1) 'RmDisableVgpuHwsBypass is not DWORD 1 in nvlddmkm\Parameters'
+$global:typed = @{}; $global:writes = 0; $global:stuck = $null
+function Get-RegTyped($p, $n) { $global:typed["$p|$n"] }
+function Set-RegVal($p, $n, $v, $type) { $global:writes++; if ($n -ne $global:stuck) { $global:typed["$p|$n"] = [pscustomobject]@{ Kind = "$type"; Value = $v } } }
+function Remove-RegVal($p, $n) { $global:writes++; if ($n -ne $global:stuck) { $global:typed.Remove("$p|$n") } }
+function Val($v) { $global:typed["$($v.Key)|$($v.Name)"] }
+function Put($v, $kind, $value) { if ($kind) { $global:typed["$($v.Key)|$($v.Name)"] = [pscustomobject]@{ Kind = $kind; Value = $value } } else { $global:typed.Remove("$($v.Key)|$($v.Name)") } }
+function Both { (Test-HagsValue $MODE (Val $MODE)) -and (Test-HagsValue $BYPASS (Val $BYPASS)) }
+function Apply($needed) {   # as install.ps1: the action taken; $global:failed names the values that did not read back
+	$global:failed = @()
+	$recorded = Test-Path -LiteralPath $record
+	$a = Get-HagsAction $needed $false $recorded (Get-HagsCurrent)
+	if ($a -eq 'apply') { $global:failed = @(Invoke-HagsApply $record $recorded (Get-HagsCurrent)) }
+	$a
+}
+function Undo { if (Get-HagsAction $false $true (Test-Path -LiteralPath $record) $null) { Invoke-HagsRestore $record } }
+function Saved { Get-Content -LiteralPath $record -Raw }
+
+# Both absent: both written once and read back, the record saved; a second run writes nothing and keeps the record.
+Check ((Apply $true) -eq 'apply' -and (Both) -and $global:writes -eq 2 -and -not $global:failed.Count -and (Test-Path -LiteralPath $record)) 'applying over absent values did not set both'
+$first = Saved
+Check (-not (Apply $true) -and $global:writes -eq 2 -and (Saved) -eq $first) 'a second install touched the values or the record'
+$s = @(Get-HagsStatus)
+Check ($s.Count -eq 3 -and $s[0] -like 'HwSchMode: DWORD 1; set by the tools*' -and $s[1] -like 'RmDisableVgpuHwsBypass: DWORD 1; set by the tools*' -and $s[2] -eq $HAGS_SENTENCE) "status does not show both values and the sentence: $s"
+$r = Undo
+Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'undo did not remove both absent values and the record'
+$global:writes = 0
+Check (-not (Undo) -and $global:writes -eq 0) 'a second undo touched the values'
+$s = @(Get-HagsStatus)
+Check ($s.Count -eq 2 -and $s[0] -like '*absent*not managed by the tools' -and $s -notcontains $HAGS_SENTENCE) "status of an unmanaged guest: $s"
+
+# Values of the user's own, of another type: replaced, then put back with their types.
+Put $MODE 'DWord' 2; Put $BYPASS 'String' '0'
+Check ((Apply $true) -eq 'apply' -and (Both)) 'existing values other than the targets were not replaced'
+$r = Undo
+Check ((Val $MODE).Kind -eq 'DWord' -and (Val $MODE).Value -eq 2 -and (Val $BYPASS).Kind -eq 'String' -and (Val $BYPASS).Value -ceq '0' -and -not $r.Failed.Count) 'undo did not restore the previous values and types'
+
+# Test-HagsValue handles $null safely even under strict mode (B7c).
+Check (-not (Test-HagsValue $MODE $null)) 'Test-HagsValue did not return false for null'
+
+# One value already as needed: only the other is written, and undo skips rewriting the already-equal value (B7a).
+$global:typed = @{}; Put $MODE 'DWord' 1; $global:writes = 0
+Check ((Apply $true) -eq 'apply' -and (Both) -and $global:writes -eq 1) 'a value that already held its target was written'
+$global:writes = 0
+$r = Undo
+Check ((Val $MODE).Value -eq 1 -and $null -eq (Val $BYPASS) -and $global:writes -eq 1 -and "$($r.Restored)" -eq 'RmDisableVgpuHwsBypass' -and -not $r.Kept.Count) 'undo rewrote or misreported a value that was already equal to saved original'
+
+# An ineligible guest keeps its own values, and both values set by the user before install are not taken over.
+$global:typed = @{}; Put $MODE 'DWord' 2; $global:writes = 0
+Check (-not (Apply $false) -and (Val $MODE).Value -eq 2 -and $global:writes -eq 0 -and -not (Test-Path -LiteralPath $record)) 'an ineligible guest had its own setting changed'
+Put $MODE 'DWord' 1; Put $BYPASS 'DWord' 1
+Check (-not (Apply $true) -and -not (Test-Path -LiteralPath $record)) 'values the user had set were taken over'
+Check (-not (Undo) -and (Both)) 'unmanaged values were removed'
+
+# A value the user changes after install is the user's: status reflects it (B7d) and undo leaves it while restoring the other.
+$global:typed = @{}
+$null = Apply $true
+Put $MODE 'DWord' 2
+$s = @(Get-HagsStatus)
+Check ($s.Count -eq 2 -and $s[0] -eq 'HwSchMode: DWORD 2; changed since install, previous value saved' -and $s[1] -eq 'RmDisableVgpuHwsBypass: DWORD 1; set by the tools, previous value saved') "status did not distinguish a user-changed value: $s"
+$r = Undo
+Check ("$($r.Kept)" -eq 'HwSchMode' -and "$($r.Restored)" -eq 'RmDisableVgpuHwsBypass' -and (Val $MODE).Value -eq 2 -and $null -eq (Val $BYPASS) -and -not (Test-Path -LiteralPath $record)) 'undo overwrote a later user change'
+
+# A rerun after such a change sets the value again but keeps the originals saved by the first run.
+$global:typed = @{}
+$null = Apply $true
+$first = Saved
+Put $MODE 'DWord' 2
+Check ((Apply $true) -eq 'apply' -and (Both) -and (Saved) -eq $first) 'a rerun did not set the value again or overwrote the saved originals'
+$null = Undo
+Check (-not $global:typed.Count) 'undo after a rerun did not restore the first originals'
+
+# A downgrade to 19.x leaves the values and the record alone; undo still restores.
+$null = Apply $true
+Check (-not (Apply (Needed @($bw, $ada, $amp))) -and (Both) -and (Test-Path -LiteralPath $record)) 'an install on 19.x touched the managed values'
+$null = Undo
+Check (-not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'undo after a downgrade did not restore absence'
+
+# A value that does not read back is reported; the next run completes it with the originals of the first.
+$global:stuck = 'RmDisableVgpuHwsBypass'
+Check ((Apply $true) -eq 'apply' -and "$global:failed" -eq 'RmDisableVgpuHwsBypass' -and (Test-HagsValue $MODE (Val $MODE))) 'a value that did not read back was not reported'
+$global:stuck = $null
+Check ((Apply $true) -eq 'apply' -and -not $global:failed.Count -and (Both)) 'a rerun did not complete the values'
+# An undo that does not read back keeps the record, so another undo can finish.
+$global:stuck = 'HwSchMode'
+$r = Undo
+Check ("$($r.Failed)" -eq 'HwSchMode' -and (Test-Path -LiteralPath $record)) 'a restore that did not read back was not reported or lost the record'
+$global:stuck = $null
+$null = Undo
+Check (-not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'a second undo did not finish the restore'
+
+# End-to-end Blackwell 58x vs 62x matrix:
+# - 58x Blackwell: RMSetVgpuGspPluginOffloadMode=0 only (no HAGS, no Rm4598628)
+# - 62x Blackwell: RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=1 + RmDisableVgpuHwsBypass=1 (no Rm4598628)
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1\3&0'; FriendlyName = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'OK' } }
+function Get-RegSubkeys($p) { @() }
+function Get-RegVal($p, $n) { $v = $global:typed["$p|$n"]; if ($v) { $v.Value } }
+$global:instance = '0010'
+
+# 58x Blackwell
+$global:typed = @{}; $global:writes = 0
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.15.8253'
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
+$rc = Quiet { Invoke-GspApply }
+$hags58x = Apply (Needed @(Get-NvDisplayDevices))
+Check ($rc -eq 0 -and -not $hags58x -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0) 'Blackwell 58x did not write RMSetVgpuGspPluginOffloadMode=0 without HAGS'
+Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628") -and $null -eq (Val $MODE) -and $null -eq (Val $BYPASS)) 'Blackwell 58x wrote Rm4598628 or HAGS values'
+
+# 62x Blackwell
+$global:typed = @{}; $global:writes = 0
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.16.2140'
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
+$rc = Quiet { Invoke-GspApply }
+$hags62x = Apply (Needed @(Get-NvDisplayDevices))
+Check ($rc -eq 0 -and $hags62x -eq 'apply' -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both)) 'Blackwell 62x did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=1 + RmDisableVgpuHwsBypass=1'
+Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628")) 'Blackwell 62x wrote Linux-only Rm4598628'
+$null = Undo
+# Test-AmpereOnlyDevices and Invoke-GspApply Ampere-only skip + -ForcePatch override:
+$amp1 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2204&SUBSYS_000010DE\0'; FriendlyName = 'NVIDIA RTX A6000'; Status = 'OK' }
+$amp2 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_25B6&SUBSYS_000010DE\1'; FriendlyName = 'NVIDIA A16'; Status = 'OK' }
+$ampA100 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_20B2&SUBSYS_000010DE\0'; FriendlyName = 'NVIDIA A100'; Status = 'OK' }
+$ada1 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_26B1&SUBSYS_000010DE\0'; FriendlyName = 'NVIDIA RTX6000-Ada-2Q'; Status = 'OK' }
+$bw1 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; FriendlyName = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'OK' }
+Check (Test-AmpereOnlyDevices @($amp1)) 'Test-AmpereOnlyDevices missed single GA10x Ampere device'
+Check (Test-AmpereOnlyDevices @($amp1, $amp2, $ampA100)) 'Test-AmpereOnlyDevices missed multi-Ampere (GA10x + GA100)'
+Check (-not (Test-AmpereOnlyDevices @())) 'Test-AmpereOnlyDevices matched empty device list'
+Check (-not (Test-AmpereOnlyDevices @($ada1))) 'Test-AmpereOnlyDevices matched Ada device'
+Check (-not (Test-AmpereOnlyDevices @($bw1))) 'Test-AmpereOnlyDevices matched Blackwell device'
+Check (-not (Test-AmpereOnlyDevices @($amp1, $bw1))) 'Test-AmpereOnlyDevices matched mixed Ampere + Blackwell'
+Check (-not (Test-AmpereOnlyDevices @($amp1, $ada1))) 'Test-AmpereOnlyDevices matched mixed Ampere + Ada'
+
+# Invoke-GspApply on Ampere-only: skips writing RMSetVgpuGspPluginOffloadMode=0 and returns 0; -ForcePatch overrides
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2204&SUBSYS_000010DE&REV_A1\3&0'; FriendlyName = 'NVIDIA RTX A6000'; Status = 'OK' } }
+$global:typed = @{}; $global:writes = 0; $global:restarts = 0; $global:instance = '0011'
+$out = @(Invoke-GspApply 6>&1)
+$rc = $out[-1]
+$txt = ($out | Out-String)
+Check ($rc -eq 0 -and $global:writes -eq 0 -and $global:restarts -eq 0 -and $txt -like '*Ampere-only NVIDIA GPU detected*') "Invoke-GspApply did not skip Ampere-only cleanly: rc=$rc writes=$($global:writes)"
+$rc = Quiet { Invoke-GspApply -ForcePatch }
+Check ($rc -eq 0 -and $global:writes -eq 2 -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0011') $NAME) -eq 0) 'Invoke-GspApply -ForcePatch did not write RMSetVgpuGspPluginOffloadMode=0 on Ampere-only'
+
+# ---- Upgrade compatibility: existing hags.xml saved with Target=2 updates cleanly to HwSchMode=1 and still restores original Absent ----
+$global:typed = @{}
+$oldValues = @(
+	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 2 }
+	[pscustomobject]@{ Key = "$SVC\Parameters"; Name = 'RmDisableVgpuHwsBypass'; Value = 1 }
+)
+$null = Invoke-HagsApply $record $false (Get-HagsCurrent) $oldValues
+Check ((Val $MODE).Value -eq 2 -and (Val $BYPASS).Value -eq 1) 'legacy Target=2 setup failed before upgrade check'
+$a = Get-HagsAction $true $false (Test-Path -LiteralPath $record) (Get-HagsCurrent) $HAGS_VALUES
+Check ($a -eq 'apply') 'upgrade from legacy HwSchMode=2 did not request apply'
+$failed = @(Invoke-HagsApply $record $true (Get-HagsCurrent) $HAGS_VALUES)
+Check (-not $failed.Count -and (Val $MODE).Value -eq 1 -and (Val $BYPASS).Value -eq 1) 'upgrade from legacy HwSchMode=2 did not write HwSchMode=1 + RmDisableVgpuHwsBypass=1'
+$r = Undo
+Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'undo after legacy Target=2 -> 1 upgrade did not restore original Absent'
+# Direct undo of an older hags.xml with Target=2 (without re-running install first) still restores original Absent
+$global:typed = @{}
+$null = Invoke-HagsApply $record $false (Get-HagsCurrent) $oldValues
+$r = Undo
+Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'direct undo of legacy Target=2 record did not restore original Absent'
+
 exit $fail
 EOF
 "$pwsh" -NoProfile -File "$t/gsp.ps1" || { echo "guest setting step failed"; bad=1; }

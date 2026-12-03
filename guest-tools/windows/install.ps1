@@ -1,6 +1,6 @@
 # install.ps1: the one Windows guest step (install.cmd runs it as administrator). It runs once and leaves nothing running:
 # no service, scheduled task or startup entry of its own.
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Yes] [-Existing patch|replace] [-AllowDriverUpdates]
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Yes] [-Existing patch|replace] [-AllowDriverUpdates] [-ForcePatch]
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall [-Yes] [-KeepDriver]
 # It asks before each step ([y]es / [n]o / [a]ll); -Yes asks nothing, applies every step and prints the same explanations as a log.
 # Install:
@@ -9,10 +9,16 @@
 #     it). A driver
 #     installed: [r]eplace (default when the versions differ), [p]atch it (default when they are equal; no question when it is
 #     already patched) or [s]kip; -Existing chooses without a question. Replace puts the saved original files back, removes the
-#     installed driver and installs the source. NVIDIA's installer runs with -s -n.
+#     installed driver and installs the source. NVIDIA's self-extracting package is extracted silently (-y -gm2 -nr
+#     -InstallPath=...) under %SystemRoot%\Temp, then its setup.exe runs with -s -n -noeula -nofinish and the temp folder is removed.
 #  2. Every driver file is checked against driver-rows.tsv before anything changes: when one does not match, nothing changes.
-#  3. The driver setting (registry; every NVIDIA display class key, present or not, and the nvlddmkm service key).
-#  4. The driver files, one question for the set.
+#  3. The driver setting (registry; every NVIDIA display class key, present or not, and the nvlddmkm service key). Before it,
+#     on a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver: hardware-accelerated GPU scheduling off and the CPU-serviced
+#     scheduling flag (HwSchMode=1, RmDisableVgpuHwsBypass=1 for both standard and MIG-backed profiles; the values found
+#     are saved once, then both are read back).
+#     On an Ampere-only guest (unless -ForcePatch is set), NVIDIA's stock driver needs no guest patches, so steps 3 and 4 are
+#     skipped while Fast Startup disable and the Windows Update driver-install block still run.
+#  4. The driver files, one question for the set (skipped on Ampere-only unless -ForcePatch).
 #  5. Windows Fast Startup off (`powercfg /h off`), once, when hibernation and Fast Startup are both on (registry: Power's
 #     HibernateEnabled, else HibernateEnabledDefault, and Session Manager\Power's HiberbootEnabled are 1): the Proxmox VE wiki
 #     lists a blue screen and a disabled vGPU on the boot after a Fast Startup shutdown. It turns hibernation off too. Otherwise
@@ -22,21 +28,23 @@
 #     lifts a block of the tools. The tools lift their block before they install or replace the driver and when a present
 #     NVIDIA device has no driver (a new PCI layout), and set it again in this step.
 # -Uninstall: removes NVIDIA's guest driver unless -KeepDriver (asked without -Yes), lifts the tools' block on driver installs,
-# puts the saved driver files back, offers to remove the driver setting and turns hibernation (and so Fast Startup) on again
-# when the tools turned it off.
-# Exit: 0 done (or nothing to do), 1 failed, 3 driver version not supported (the setting step still ran); NVIDIA's installer's
-# exit code when it fails.
-# NVIDIA documents only the interactive installer: the switches -s -n (install), -silent (uninstall) and the exit codes used here
-# are the ones NVIDIA's installer takes, not cited from NVIDIA.
+# puts the saved driver files back, offers to remove the driver setting, puts back the scheduling values the tools set (each
+# unless changed since) and turns hibernation (and so Fast Startup) on again when the tools turned it off.
+# Exit: 0 done (or nothing to do, also when the guest tools do not recognize the driver version and have nothing to apply), 1 failed;
+# NVIDIA's installer's exit code when it fails.
+# NVIDIA documents only the interactive installer: the switches -y -gm2 -nr -InstallPath=... (self-extractor),
+# -s -n -noeula -nofinish (setup.exe), -silent (uninstall) and the exit codes used here (0, 1, 3010) are the ones
+# NVIDIA's installer takes, not cited from NVIDIA.
 param(
 	[switch]$Yes,
 	[switch]$Uninstall,
 	[switch]$KeepDriver,
 	[switch]$AllowDriverUpdates,
+	[switch]$ForcePatch,
 	[ValidateSet('patch', 'replace')][string]$Existing
 )
 $ErrorActionPreference = 'Stop'
-$doYes = $Yes; $doUninstall = $Uninstall; $doKeep = $KeepDriver; $doExisting = $Existing; $doAllowUpdates = $AllowDriverUpdates
+$doYes = $Yes; $doUninstall = $Uninstall; $doKeep = $KeepDriver; $doExisting = $Existing; $doAllowUpdates = $AllowDriverUpdates; $doForcePatch = $ForcePatch
 $INSTALL_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DISC_DIR = if ($env:GS_DISC_DIR) { $env:GS_DISC_DIR } else { Join-Path (Split-Path -Parent $INSTALL_DIR) 'nvidia' }
 . (Join-Path $INSTALL_DIR 'driver-files.ps1')   # first: its dot-sourced driver-file.ps1 has a $Name parameter, driver-setting.ps1 sets $NAME
@@ -53,6 +61,7 @@ function Confirm-Step($lost) {   # $true for yes and all; end of input counts as
 			'^(y|yes)$' { return $true }
 			'^(a|all)$' { $script:all = $true; return $true }
 			'^(n|no)$' { Write-Host "Skipped. $lost"; return $false }
+			default { Write-Host 'Answer y, n, or a.' }
 		}
 	}
 }
@@ -76,13 +85,34 @@ function Get-DiscDriver {   # the disc's Windows driver when ..\nvidia\MANIFEST 
 }
 function Start-Program($file, $argv) { (Start-Process -FilePath $file -ArgumentList $argv -Wait -PassThru).ExitCode }
 function Install-NvidiaDriver($src) {   # $true when NVIDIA's installer succeeded ($script:rc holds its exit code otherwise)
-	Write-Host "Running NVIDIA's installer: `"$($src.Path)`" -s -n"
-	$r = Start-Program $src.Path @('-s', '-n')
-	if ($r -notin 0, 1) { Write-Host "NVIDIA's installer failed (exit $r)."; $script:rc = $r; return $false }
-	if ($r -eq 1) { Write-Host "NVIDIA's installer asks for a restart: restart Windows after this run." }
-	$script:done += "NVIDIA's guest driver $($src.Version) installed from $($src.Path)"
-	$script:restart = $true
-	$true
+	# NVIDIA's grid_*.exe is a custom 7zSfxMod (PackageLauncher.exe) whose embedded config sets GUIMode="0" and BeginPrompt.
+	# Extract silently into a fresh subfolder under %SystemRoot%\Temp (required by its native VerifyExtractionPath check in
+	# silent mode; backslashes are doubled because 7zSfxMod unescapes config overrides, and the subfolder must not pre-exist),
+	# then run the extracted setup.exe directly with silent flags and always remove the temporary folder.
+	$sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+	$sysTemp = Join-Path $sysRoot 'Temp'
+	New-Item -ItemType Directory -Force -Path $sysTemp | Out-Null
+	$extractDir = Join-Path $sysTemp "gs-nv-$([guid]::NewGuid().ToString('N'))"
+	$escapedDir = $extractDir.Replace('\', '\\')
+	$sfxArgs = @('-y', '-gm2', '-nr', "-InstallPath=`"$escapedDir`"")
+	try {
+		Write-Host "Extracting NVIDIA's installer: `"$($src.Path)`" $($sfxArgs -join ' ')"
+		$er = Start-Program $src.Path $sfxArgs
+		if ($er -ne 0) { Write-Host "Extracting NVIDIA's installer failed (exit $er)."; $script:rc = $er; return $false }
+		$setupExe = Join-Path $extractDir 'setup.exe'
+		if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+			Write-Host "NVIDIA's installer extracted without setup.exe at $setupExe."
+			$script:rc = 1; return $false
+		}
+		$setupArgs = @('-s', '-n', '-noeula', '-nofinish')
+		Write-Host "Running NVIDIA's installer: `"$setupExe`" $($setupArgs -join ' ')"
+		$r = Start-Program $setupExe $setupArgs
+		if ($r -notin 0, 1, 3010) { Write-Host "NVIDIA's installer failed (exit $r)."; $script:rc = $r; return $false }
+		if ($r -in 1, 3010) { Write-Host "NVIDIA's installer asks for a restart: restart Windows after this run." }
+		$script:done += "NVIDIA's guest driver $($src.Version) installed from $($src.Path)"
+		$script:restart = $true
+		$true
+	} finally { Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 function Get-DriverUninstallString {   # the UninstallString of NVIDIA's display driver entry in Programs and Features
 	$root = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -295,18 +325,71 @@ function Select-ExistingAction($cur, $src, $plan) {   # r, p or s for an install
 		}
 	}
 }
+function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and one record, however many adapters qualify
+	$qualifying = @(if ($Undo) { @() } else { Get-HagsQualifyingDevices @(Get-NvDisplayDevices) })
+	$needed = -not $Undo -and ($qualifying.Count -gt 0)
+	if (-not $needed -and -not $Undo) { return }   # Ada, Ampere, 19.x or no vGPU driver: left as it is
+	$values = $HAGS_VALUES
+	$record = Get-HagsRecord
+	$recorded = Test-Path -LiteralPath $record
+	$action = Get-HagsAction $needed $Undo $recorded $(if ($needed) { Get-HagsCurrent }) $values
+	$on = 'Blackwell GPU scheduling settings (HwSchMode=1, RmDisableVgpuHwsBypass=1)'
+	if (-not $action) { if ($needed) { $script:kept += $on }; return }
+	Write-Host ''
+	Write-Host 'Step: GPU scheduling for the Blackwell vGPU'
+	if ($action -eq 'apply') {
+		Write-Host 'Changes: sets HwSchMode=1 (hardware-accelerated GPU scheduling off) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and RmDisableVgpuHwsBypass=1 in HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters, after saving the values found.'
+		Write-Host 'Solves: on a Blackwell vGPU with the 21.x driver, keeping hardware-accelerated GPU scheduling off prevents 3D/WGL GPU faults while RmDisableVgpuHwsBypass=1 routes compute scheduling through the host''s CPU vGPU plugin, so CUDA and 3D work together.'
+		Write-Host 'HwSchMode applies to the whole guest, every adapter included. Restart Windows to apply it. Uninstall puts the previous values back.'
+		$lost = 'Scheduling is left as it is. 3D workloads or CUDA may fail on this Blackwell vGPU.'
+	} else {
+		Write-Host 'Changes: puts back the HwSchMode and RmDisableVgpuHwsBypass values found before install (removes a value that was absent), each unless it has been changed since.'
+		$lost = 'The previous scheduling values are not restored.'
+	}
+	if (-not (Confirm-Step $lost)) { $script:skipped += $lost; return }
+	if ($action -eq 'restore') {
+		$r = Invoke-HagsRestore $record
+		foreach ($n in $r.Restored) { $script:done += "previous $n value restored" }
+		foreach ($n in $r.Kept) { $script:kept += "$n as it is (changed since install)" }
+		if ($r.Failed.Count) {
+			Write-Host "$($r.Failed -join ' and ') did not read back as the previous value; the saved values are kept for another uninstall."
+			$script:rc = 1; $script:skipped += "previous $($r.Failed -join ', ') (it did not read back, see above)"
+		}
+		if ($r.Restored.Count) { $script:restart = $true }
+		return
+	}
+	# Read again after the prompt, so the saved originals are what the registry holds now.
+	$current = Get-HagsCurrent
+	if (Test-HagsSet $current $values) { $script:kept += $on; return }
+	$failed = @(Invoke-HagsApply $record $recorded $current $values)
+	if ($failed.Count) {
+		Write-Host "$($failed -join ' and ') did not read back as set, so scheduling is not configured. Run install.cmd again; uninstall puts the previous values back."
+		$script:rc = 1; $script:skipped += "GPU scheduling ($($failed -join ', ') did not read back, see above)"
+		return
+	}
+	Write-Host $HAGS_SENTENCE
+	Write-Host 'Restart Windows to apply it.'
+	$script:restart = $true
+	$script:done += $on
+}
 function Invoke-SettingStep {
+	$devs = @(Get-NvDisplayDevices)
+	if (-not $doForcePatch -and (Test-AmpereOnlyDevices $devs)) {
+		Write-Host ''
+		Write-Host 'Step: the driver setting'
+		Write-Host "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no guest patches on Ampere. Skipping $NAME (pass -ForcePatch to apply it anyway)."
+		$script:skipped += 'driver setting (Ampere-only guest: stock driver needs no guest patches; use -ForcePatch to override)'
+		return
+	}
+	Invoke-HagsStep
 	Write-Host ''
 	Write-Host 'Step: the driver setting'
 	if (-not (Test-GspNeeded)) { Write-Host 'Already set.'; $script:kept += 'driver setting'; return }
 	Write-Host "Changes: sets $NAME=0 in the registry keys of every NVIDIA display adapter Windows knows (also those not present now) and of the nvlddmkm service, then restarts the present adapters."
-	if (@(Get-NvDisplayDevices | Where-Object { Test-BlackwellDevice $_ }).Count) {
-		Write-Host "On this Blackwell GPU it also sets $BW_NAME=0xbf5ae9c6 in the same keys (the host sets the same value)."
-	}
 	Write-Host 'Solves: without it the adapter shows Code 43 and the GPU does not work.'
 	Write-Host "Needed here because this host runs NVIDIA's driver with its resource manager on the host CPU."
 	if (Confirm-Step 'Without this setting the GPU will not work in this guest.') {
-		if ((Invoke-GspApply) -eq 0) { $script:done += 'driver setting' } else { $script:rc = 1; $script:skipped += 'driver setting (it failed, see above)' }
+		if ((Invoke-GspApply -ForcePatch:$doForcePatch) -eq 0) { $script:done += 'driver setting' } else { $script:rc = 1; $script:skipped += 'driver setting (it failed, see above)' }
 	} else { $script:skipped += 'driver setting (the GPU will not work in this guest)' }
 }
 function Test-GspNeeded {   # any key that does not hold every DWORD of the step (see driver-setting.ps1)
@@ -359,11 +442,12 @@ function Invoke-Uninstall {
 	if (Test-GspPresent) {
 		Write-Host ''
 		Write-Host 'Step: the driver setting'
-		Write-Host "Changes: removes $NAME and $BW_NAME from every NVIDIA display class key and from the nvlddmkm service key."
+		Write-Host "Changes: removes $NAME from every NVIDIA display class key and from the nvlddmkm service key."
 		Write-Host 'After this, the adapter shows Code 43 until you run install.cmd again.'
 		if (Confirm-Step 'The setting stays; the GPU keeps working.') { $null = Invoke-GspRemove; $script:done += 'driver setting removed' }
 		else { $script:skipped += 'driver setting (it stays)' }
 	}
+	Invoke-HagsStep -Undo
 	Invoke-FastStartupUndo
 	if ($script:removeDriver) {
 		Write-Host ''
@@ -405,7 +489,12 @@ function Invoke-Install {
 			if ($src -and -not $action) { $script:skipped += "NVIDIA's guest driver (the other steps need it)" }
 		} else {
 			$cur = Get-InstalledVersion
-			$plan = Get-DriversPlan $tmp
+			$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices))
+			if ($ampereOnly) {
+				$plan = [pscustomobject]@{ Rc = 0; Version = $cur; Items = @(); Already = @(); Skipped = @(); Unchanged = @(); Mismatch = @(); Unrecognized = $false }
+			} else {
+				$plan = Get-DriversPlan $tmp
+			}
 			$action = Select-ExistingAction $cur $src $plan
 			if (-not $action) { $script:rc = 1; Write-Summary; return }
 			if ($action -eq 's') { $script:skipped += "NVIDIA driver $cur is left as it is (no driver file is changed)" }
@@ -426,9 +515,10 @@ function Invoke-Install {
 			$script:skipped += "the driver setting and the driver files (NVIDIA's guest driver is not installed)"
 			$script:rc = 1; Write-Summary; return
 		}
-		if ($action -ne 's') {
+		$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices))
+		if ($action -ne 's' -and -not $ampereOnly) {
 			if (-not $plan) { $plan = Get-DriversPlan $tmp }
-			if ($plan.Rc -eq 3) { $script:skipped += 'driver files (this NVIDIA driver version is not supported by this guest-tools release)'; $script:rc = 3; Invoke-SettingStep; Write-Summary; return }
+			if ($plan.Unrecognized) { $script:skipped += 'driver files (this NVIDIA driver version is not recognized; the guest tools have nothing to apply)' }
 			if ($plan.Rc -ne 0) {
 				Write-Host ''
 				Write-Host 'Step: the driver files'
@@ -441,9 +531,20 @@ function Invoke-Install {
 				$script:rc = 1; Write-Summary; return
 			}
 			foreach ($n in $plan.Already) { $script:kept += "$n already patched" }
+			foreach ($s in $plan.Skipped) { $script:skipped += "$($s.Name) (does not match the expected binary pattern for driver $($plan.Version) ($($s.Reason)); left unchanged)" }
+			foreach ($n in $plan.Unchanged) { $script:kept += "$n needs no change on driver $($plan.Version)" }
 		}
 		Invoke-SettingStep
-		if ($action -ne 's') { Invoke-FilesStep @($plan.Items) }
+		if ($ampereOnly) {
+			if ($action -ne 's') {
+				Write-Host ''
+				Write-Host 'Step: the driver files'
+				Write-Host "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no driver file patches on Ampere. Pass -ForcePatch to apply them anyway."
+				$script:skipped += 'driver files (Ampere-only guest: stock driver needs no guest patches; use -ForcePatch to override)'
+			}
+		} elseif ($action -ne 's') {
+			Invoke-FilesStep @($plan.Items)
+		}
 		Invoke-FastStartupStep
 		Invoke-DriverBlockStep
 		Write-Summary

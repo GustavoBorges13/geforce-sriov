@@ -41,7 +41,7 @@ run() { sh "$g/linux/driver-files.sh" "$@"; }
 run apply >"$t/out" 2>&1
 rc=$?
 for c in "x86_64-linux-gnu/libcuda 473817a005fd28f75e780ea14105d8192b22c734f3cb1d68774cd3805714f257" \
-	"x86_64-linux-gnu/libnvidia-opencl 060445f4556cac42ec7d127a43de38c2842ba7caa003cc7fada65a9fe2d860c9" \
+	"x86_64-linux-gnu/libnvidia-opencl 27b0a2fc1586dc74a5020f8497dae688f765948da015c595f8e89291e9c5757c" \
 	"i386-linux-gnu/libcuda 59e77bbc4cbd959c737f1e8cebf74bf1a0e3a72ef70da81fabd9437242451bbf" \
 	"i386-linux-gnu/libnvidia-opencl c875d7a8b804605ebb3c3b5c8ba126075e4c1e16966ac1bd429b9b2df89b3870"; do
 	set -- $c

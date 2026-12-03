@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # The one Linux guest step, as root. It runs once and leaves nothing running: no service, timer, udev rule or startup
 # entry of its own.
-#   sh install.sh [--yes] [--existing=patch|replace]
+#   sh install.sh [--yes] [--existing=patch|replace] [--force-patch]
 #   sh uninstall.sh [--yes] [--keep-driver]           (= install.sh --uninstall ...)
 # Install:
 #  1. NVIDIA's guest driver. The source is the disc's ../nvidia/linux/NVIDIA-Linux-x86_64-<version>-grid.run when
@@ -20,16 +20,21 @@
 #     driver (the default, also with --yes); without a driver on the disc, or with patch or skip, the run stops (exit 1).
 #     When NVIDIA's installer fails on a kernel header the guest kernel no longer has, the message says which kernel
 #     to use. With the driver in place, the execute bit NVIDIA's installer leaves off its DKMS source's pahole.sh is set.
-#  2. Every driver file is checked against driver-rows.tsv before anything changes: when one does not match, nothing
-#     changes (all or nothing).
-#  3. The driver setting (one modprobe line, then the initramfs).
-#  4. The driver files, one question for the set.
+#  2. Every driver file is checked against driver-rows.tsv before anything changes. A file that does not hold the code
+#     of its rows (a newer build) is skipped with a warning and stays as it is; when one holds it but not as the rows
+#     expect, nothing changes (all or nothing).
+#  3. The driver setting (one modprobe line, then the initramfs). On an Ampere-only guest (unless --force-patch),
+#     NVIDIA's stock driver needs no guest patches, so steps 3 and 4 are skipped while driver install and pahole.sh
+#     still run. On an Ada-only guest (no Blackwell detected, unless --force-patch), only RMSetVgpuGspPluginOffloadMode=0
+#     is written; on Blackwell, pre-attach templates with no detected NVIDIA PCI device, or --force-patch, both
+#     RMSetVgpuGspPluginOffloadMode=0 and Rm4598628=0xbf5ae9c6 are written.
+#  4. The driver files, one question for the set (skipped on Ampere-only unless --force-patch).
 # Uninstall: removes NVIDIA's guest driver unless --keep-driver (asked without --yes), puts the saved driver files back
 # and removes the setting.
 # A second run changes nothing. Messages are the same with --yes, as a log.
-# Exit: 0 done, 1 failed, 2 usage, 3 driver version not supported (the setting step still ran); NVIDIA's installer's
-# exit code when it fails.
-# Test overrides: GS_MODPROBE_DIR, GS_PCI_DIR, GS_DISC_DIR,
+# Exit: 0 done (also when the guest tools do not recognize the driver version and have nothing to apply), 1 failed,
+# 2 usage; NVIDIA's installer's exit code when it fails.
+# Test overrides: GS_MODPROBE_DIR, GS_DISC_DIR, GS_PCI_DEVICES_DIR, GS_PCI_IDS,
 # GS_PKG (apt, dnf, zypper, pacman or none), GS_KERNEL, GS_MODULES_DIR, GS_PREREQ_PATH (where the build tools are
 # looked up), GS_SESSION_TYPE, GS_SYSMOD, GS_INSTALLER_LOG, GS_USR_SRC, and those of driver-files.sh.
 set -u
@@ -44,23 +49,24 @@ ilog=${GS_INSTALLER_LOG:-/var/log/nvidia-installer.log}
 usrsrc=${GS_USR_SRC:-/usr/src}
 
 die() { echo "install: $1" >&2; exit "${2:-1}"; }
-usage="usage: install.sh [--yes] [--existing=patch|replace]   (uninstall: uninstall.sh [--yes] [--keep-driver])"
+usage="usage: install.sh [--yes] [--existing=patch|replace] [--force-patch]   (uninstall: uninstall.sh [--yes] [--keep-driver])"
 openmsg="NVIDIA's open kernel module is installed, and this host needs NVIDIA's proprietary kernel module; the driver, \
 its files and the setting were not changed. Run install.sh again with --existing=replace from a disc that carries \
 NVIDIA's guest driver, or remove the driver (nvidia-uninstall) and install it with: \
 sh NVIDIA-Linux-x86_64-<version>-grid.run --dkms --kernel-module-type=proprietary"
 
-un=0 all=0 yes=0 keep=0 existing=''
+un=0 all=0 yes=0 keep=0 force_patch=0 existing=''
 for a in "$@"; do
 	case $a in
 	--uninstall) un=1 ;;
 	--yes) all=1 yes=1 ;;
 	--keep-driver) keep=1 ;;
+	--force-patch) force_patch=1 ;;
 	--existing=patch | --existing=replace) existing=${a#--existing=} ;;
 	*) die "$usage" 2 ;;
 	esac
 done
-{ [ "$un" = 1 ] && [ -n "$existing" ]; } || { [ "$un" = 0 ] && [ "$keep" = 1 ]; } && die "$usage" 2
+{ [ "$un" = 1 ] && { [ -n "$existing" ] || [ "$force_patch" = 1 ]; }; } || { [ "$un" = 0 ] && [ "$keep" = 1 ]; } && die "$usage" 2
 
 applied='' skipped='' kept='' notes='' restart=0 reload=0 rc=0
 note() { printf '%s\n' "$*"; }
@@ -79,6 +85,7 @@ ask() {
 		y | Y | yes) return 0 ;;
 		a | A | all) all=1; return 0 ;;
 		n | N | no) note "Skipped. $1"; return 1 ;;
+		*) note "Answer y, n, or a." ;;
 		esac
 	done
 }
@@ -93,7 +100,7 @@ yn() {
 }
 
 rebuild_initramfs() {   # a failed rebuild is reported (exit code 1) and the run goes on
-	if command -v update-initramfs >/dev/null 2>&1; then set -- update-initramfs -u
+	if command -v update-initramfs >/dev/null 2>&1; then set -- update-initramfs -u -k all
 	elif command -v dracut >/dev/null 2>&1; then set -- dracut -f
 	elif command -v mkinitcpio >/dev/null 2>&1; then set -- mkinitcpio -P
 	else note "No update-initramfs, dracut or mkinitcpio found: if this guest loads nvidia from an initramfs, rebuild it yourself."; return 0
@@ -106,6 +113,62 @@ rebuild_initramfs() {   # a failed rebuild is reported (exit code 1) and the run
 
 driver_files() { sh "$here/driver-files.sh" "$@"; }
 installed_version() { sh "$here/driver-file.sh" version 2>/dev/null; }
+
+# ---- PCI GPU generation detection (Ampere, Ada, Blackwell)
+# Reads ${GS_PCI_DEVICES_DIR:-/sys/bus/pci/devices}/*/vendor + device (or GS_PCI_IDS override: comma/space-separated IDs).
+nv_total=0 nv_ampere=0 nv_ada=0 nv_blackwell=0 nv_other=0
+classify_nvidia_pci_id() {
+	raw=$(printf '%s' "$1" | tr 'A-F' 'a-f' | tr -d ' \t\r\n')
+	case $raw in
+	*:*)
+		ven=${raw%%:*}
+		dev=${raw#*:}
+		ven=${ven#0x}
+		[ "$ven" = "10de" ] || return 0 ;;
+	*)
+		dev=$raw ;;
+	esac
+	dev=${dev#0x}
+	case $dev in '' | *[!0-9a-f]*) return 0 ;; esac
+	dec=$((0x$dev))
+	nv_total=$((nv_total + 1))
+	if { [ "$dec" -ge $((0x2200)) ] && [ "$dec" -le $((0x25ff)) ]; } || { [ "$dec" -ge $((0x20b0)) ] && [ "$dec" -le $((0x20ff)) ]; }; then
+		nv_ampere=$((nv_ampere + 1))
+	elif [ "$dec" -ge $((0x2600)) ] && [ "$dec" -le $((0x28ff)) ]; then
+		nv_ada=$((nv_ada + 1))
+	elif [ "$dec" -ge $((0x2900)) ] && [ "$dec" -le $((0x2fff)) ]; then
+		nv_blackwell=$((nv_blackwell + 1))
+	else
+		nv_other=$((nv_other + 1))
+	fi
+}
+
+detect_nvidia_generations() {
+	nv_total=0 nv_ampere=0 nv_ada=0 nv_blackwell=0 nv_other=0
+	if [ "${GS_PCI_IDS+set}" ]; then
+		while IFS= read -r id; do
+			[ -n "$id" ] || continue
+			classify_nvidia_pci_id "$id"
+		done <<EOF
+$(printf '%s\n' "$GS_PCI_IDS" | tr ',' ' ' | awk '{ for (i = 1; i <= NF; i++) print $i }')
+EOF
+		return 0
+	fi
+	pcidir=${GS_PCI_DEVICES_DIR:-/sys/bus/pci/devices}
+	[ -d "$pcidir" ] || return 0
+	for d in "$pcidir"/*; do
+		[ -r "$d/vendor" ] && [ -r "$d/device" ] || continue
+		ven=$(tr 'A-F' 'a-f' <"$d/vendor" 2>/dev/null | tr -d ' \t\r\n')
+		ven=${ven#0x}
+		[ "$ven" = "10de" ] || continue
+		if [ -r "$d/class" ]; then
+			cls=$(tr 'A-F' 'a-f' <"$d/class" 2>/dev/null | tr -d ' \t\r\n')
+			case $cls in 0x03*) ;; *) continue ;; esac
+		fi
+		dev=$(cat -- "$d/device" 2>/dev/null)
+		classify_nvidia_pci_id "$dev"
+	done
+}
 
 # ---- where NVIDIA's installer comes from: this disc only
 
@@ -305,7 +368,14 @@ note "The guest kernel driver is not modified. The tools run once and leave noth
 fam=$(pkg_family)
 cur=$(installed_version)
 src='' srcver=''
-[ "$un" = 1 ] || disc_driver
+ampere_only=0
+if [ "$un" = 0 ]; then
+	disc_driver
+	detect_nvidia_generations
+	if [ "$force_patch" = 0 ] && [ "$nv_total" -gt 0 ] && [ "$nv_ampere" -eq "$nv_total" ]; then
+		ampere_only=1
+	fi
+fi
 
 # ---- install: NVIDIA's guest driver
 plan='' prc=''
@@ -327,9 +397,14 @@ if [ "$un" = 0 ]; then
 		# replace is possible with the disc's driver
 		canr=0
 		[ -n "$src" ] && canr=1
-		prerequisites 0 || { rc=1; add skipped "every step (python3 is missing)"; summary; }
-		plan=$(driver_files plan 2>&1)
-		prc=$?
+		if [ "$ampere_only" = 1 ]; then
+			plan=''
+			prc=0
+		else
+			prerequisites 0 || { rc=1; add skipped "every step (python3 is missing)"; summary; }
+			plan=$(driver_files plan 2>&1)
+			prc=$?
+		fi
 		def=p
 		[ "$canr" = 1 ] && [ "$srcver" != "$cur" ] && def=r
 		if [ "$canr" = 1 ]; then
@@ -417,8 +492,13 @@ if [ "$un" = 0 ]; then
 		add applied "NVIDIA's guest driver $srcver installed from $src"
 		restart=1
 		cur=$(installed_version)
-		plan=$(driver_files plan 2>&1)
-		prc=$?
+		if [ "$ampere_only" = 1 ]; then
+			plan=''
+			prc=0
+		else
+			plan=$(driver_files plan 2>&1)
+			prc=$?
+		fi
 	fi
 	if [ -z "$cur" ]; then
 		[ "$action" = install ] && note "The driver version cannot be read after NVIDIA's installer ran."
@@ -429,10 +509,10 @@ if [ "$un" = 0 ]; then
 fi
 
 # ---- install: every driver file is checked before anything changes
-if [ "$un" = 0 ] && [ "$action" != skip ]; then
+if [ "$un" = 0 ] && [ "$action" != skip ] && [ "$ampere_only" = 0 ]; then
 	case $prc in
-	0) ;;
-	3) add skipped "driver files (this NVIDIA driver version is not supported by this guest-tools release)"; rc=3 ;;
+	0) printf '%s\n' "$plan" | grep -q '^unrecognized	' &&
+		add skipped "driver files (this NVIDIA driver version is not recognized; the guest tools have nothing to apply)" ;;
 	*)
 		note
 		note "Step: the driver files"
@@ -442,7 +522,7 @@ if [ "$un" = 0 ] && [ "$action" != skip ]; then
 			note "Replace the driver with the one on this disc instead (--existing=replace) when it carries one."
 			add skipped "every step (the driver files do not match; nothing was changed)"
 		else
-			printf '%s\n' "$plan" | grep -v '^\(patch\|already\|needs\)	' | sed '/^$/d'
+			printf '%s\n' "$plan" | grep -v '^\(patch\|already\|unchanged\|needs\|skipped\)	' | sed '/^$/d'
 			add skipped "every step (the driver files could not be checked; nothing was changed)"
 		fi
 		rc=1
@@ -461,11 +541,18 @@ if [ "$un" = 0 ] && [ "$action" != skip ]; then
 fi
 
 # ---- install: the driver setting
-if [ "$un" = 0 ]; then
-	dwords="RMSetVgpuGspPluginOffloadMode=0"
-	for d in "${GS_PCI_DIR:-/sys/bus/pci/devices}"/*; do   # a Blackwell vGPU shows the ID the host presents for every Blackwell card (10de:2bb5)
-		[ "$(cat -- "$d/vendor" 2>/dev/null):$(cat -- "$d/device" 2>/dev/null)" = 0x10de:0x2bb5 ] && dwords="$dwords;Rm4598628=0xbf5ae9c6" && break
-	done
+if [ "$un" = 0 ] && [ "$ampere_only" = 1 ]; then
+	note
+	note "Step: the driver setting and driver files"
+	note "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no guest patches or modprobe setting on Ampere."
+	note "Skipped writing $conf and patching driver files. Pass --force-patch to apply them anyway."
+	add skipped "driver setting and driver files (Ampere-only guest: stock driver needs no guest patches; use --force-patch to override)"
+elif [ "$un" = 0 ]; then
+	if [ "$force_patch" = 0 ] && [ "$nv_ada" -gt 0 ] && [ "$nv_blackwell" = 0 ] && [ "$nv_other" = 0 ]; then
+		dwords="RMSetVgpuGspPluginOffloadMode=0"
+	else
+		dwords="RMSetVgpuGspPluginOffloadMode=0;Rm4598628=0xbf5ae9c6"
+	fi
 	want="options nvidia NVreg_RegistryDwords=\"$dwords\""
 	note
 	note "Step: the driver setting"
@@ -488,15 +575,24 @@ if [ "$un" = 0 ]; then
 	for f in "$(dirname -- "$conf")"/*.conf; do
 		[ "$f" = "$conf" ] || ! grep -qs 'NVreg_RegistryDwords' "$f" || note "Warning: $f also sets NVreg_RegistryDwords and can override $conf."
 	done
-	[ "$rc" = 3 ] && summary
 fi
 
 # ---- the driver files: one question for the set
 if [ "$un" = 0 ]; then
-	if [ "$action" = skip ]; then files=''
+	if [ "$action" = skip ] || [ "$ampere_only" = 1 ]; then files=''
 	else
 		files=$(printf '%s\n' "$plan" | sed -n 's/^patch	//p')
 		for f in $(printf '%s\n' "$plan" | sed -n 's/^already	//p'); do add kept "$f already patched"; done
+		while IFS='	' read -r f why; do
+			[ -z "$f" ] || add skipped "$f (does not match the expected binary pattern for driver $cur ($why); left unchanged)"
+		done <<EOF
+$(printf '%s\n' "$plan" | sed -n 's/^skipped	//p')
+EOF
+		while IFS= read -r f; do
+			[ -z "$f" ] || add kept "$f needs no change on driver $cur"
+		done <<EOF
+$(printf '%s\n' "$plan" | sed -n 's/^unchanged	//p')
+EOF
 		while IFS='	' read -r f libs; do
 			[ -n "$f" ] || continue
 			add notes "the X driver $f needs these libraries, which are not installed: $libs; install them with your package manager"
