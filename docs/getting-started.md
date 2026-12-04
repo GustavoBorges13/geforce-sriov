@@ -80,12 +80,12 @@ Any minor build in the **R580** (19.x) or **R620** (21.x) branch is accepted. Al
 
 ## Build and install
 
-Download `geforce-sriov-0.6.1.tar.gz` and `SHA256SUMS` from [Releases](https://github.com/noon-at-cgn/geforce-sriov/releases/latest), verify the archive with `sha256sum -c SHA256SUMS` (or `gh attestation verify geforce-sriov-0.6.1.tar.gz -R noon-at-cgn/geforce-sriov`), then install:
+Download `geforce-sriov-<version>.tar.gz` and `SHA256SUMS` from [Releases](https://github.com/noon-at-cgn/geforce-sriov/releases/latest), verify the archive with `sha256sum -c SHA256SUMS` (or `gh attestation verify geforce-sriov-<version>.tar.gz -R noon-at-cgn/geforce-sriov`), then install:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf geforce-sriov-0.6.1.tar.gz
-cd geforce-sriov-0.6.1
+tar xzf geforce-sriov-<version>.tar.gz
+cd geforce-sriov-<version>
 sudo make install
 ```
 

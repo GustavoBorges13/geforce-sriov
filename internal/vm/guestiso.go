@@ -498,7 +498,7 @@ func findISOTool(h sys.Host) (string, error) {
 			return name, nil
 		}
 	}
-	return "", fmt.Errorf("building the guest-tools ISO requires xorriso or genisoimage (install one, for example: apt install xorriso)")
+	return "", fmt.Errorf("building the guest-tools ISO requires xorriso or genisoimage (install xorriso with apt, dnf, or pacman)")
 }
 
 func isProxmoxHost(h sys.Host) bool {

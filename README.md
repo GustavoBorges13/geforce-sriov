@@ -88,7 +88,7 @@ Download the [latest release tarball](https://github.com/noon-at-cgn/geforce-sri
 
 ```sh
 # 1. Install geforce-sriov (release tarball ships pre-built static binary; compiles minimal C hook)
-tar xzf geforce-sriov-0.6.1.tar.gz && cd geforce-sriov-0.6.1
+tar xzf geforce-sriov-<version>.tar.gz && cd geforce-sriov-<version>
 sudo make install
 
 # 2. Run the interactive setup wizard (patches driver, sets up systemd, builds guest-tools ISO)

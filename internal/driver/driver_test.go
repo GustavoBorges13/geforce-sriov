@@ -6,8 +6,10 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
@@ -98,10 +100,45 @@ func setupFakeDriverHost(t *testing.T, kernel, driverVer, modExt string) *sys.Fa
 			}
 			return sys.ExecResult{}, nil
 		case "zstd":
-			if len(args) >= 4 && args[0] == "-d" {
-				return sys.ExecResult{Stdout: "DECOMPRESSED-STOCK-KO"}, nil
+			outPath := ""
+			decompress := false
+			for i := 0; i < len(args); i++ {
+				if args[i] == "-d" {
+					decompress = true
+				}
+				if args[i] == "-o" && i+1 < len(args) {
+					outPath = args[i+1]
+				}
 			}
-			return sys.ExecResult{Stdout: "ZSTD-COMPRESSED-BUILT-KO"}, nil
+			payload := "ZSTD-COMPRESSED-BUILT-KO"
+			if decompress {
+				payload = "DECOMPRESSED-STOCK-KO"
+			}
+			if outPath != "" {
+				fh.AddFile(outPath, payload)
+				return sys.ExecResult{}, nil
+			}
+			return sys.ExecResult{Stdout: payload}, nil
+		case "xz":
+			decompress := false
+			var target string
+			for _, a := range args {
+				if a == "-d" {
+					decompress = true
+				} else if !strings.HasPrefix(a, "-") {
+					target = a
+				}
+			}
+			if target != "" {
+				if decompress {
+					fh.AddFile(strings.TrimSuffix(target, ".xz"), "DECOMPRESSED-XZ-STOCK-KO")
+					_ = fh.Remove(target)
+				} else {
+					fh.AddFile(target+".xz", "XZ-COMPRESSED-BUILT-KO")
+					_ = fh.Remove(target)
+				}
+			}
+			return sys.ExecResult{}, nil
 		case "depmod", "readelf":
 			return sys.ExecResult{Stdout: "Build ID: abcdef123456\n"}, nil
 		default:
@@ -545,6 +582,22 @@ func TestPipeline_Pahole_ZstdInstall_AndPreflightRefusals(t *testing.T) {
 			t.Fatalf("expected pve-headers refusal, got %v", err)
 		}
 	})
+
+	t.Run("refuse_missing_headers_fedora_rhel", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		err := Preflight(context.Background(), h, "7.3.6-200.fc44.x86_64", false)
+		if err == nil || !strings.Contains(err.Error(), "kernel-devel-7.3.6-200.fc44.x86_64") {
+			t.Fatalf("expected Fedora kernel-devel refusal, got %v", err)
+		}
+		err = Preflight(context.Background(), h, "5.14.0-427.el9.x86_64", false)
+		if err == nil || !strings.Contains(err.Error(), "kernel-devel-5.14.0-427.el9.x86_64") {
+			t.Fatalf("expected RHEL kernel-devel refusal, got %v", err)
+		}
+		err = Preflight(context.Background(), h, "6.12.0-amd64", false)
+		if err == nil || !strings.Contains(err.Error(), "linux-headers-6.12.0-amd64") {
+			t.Fatalf("expected Debian linux-headers refusal, got %v", err)
+		}
+	})
 }
 
 func TestSourcePatch_EmbeddedClientAccept(t *testing.T) {
@@ -856,22 +909,30 @@ func TestKernelHooks_MultiDistroAndDKMS(t *testing.T) {
 		t.Fatalf("expected 4 Debian hook files, got %v", debRes.Installed)
 	}
 
-	// 3. Fedora/Arch hooks.
+	// 3. Fedora/Arch hooks (with postinst.d ALSO present + legacy 90-geforce-sriov.install cleanup).
+	if KernelInstallHook != "/etc/kernel/install.d/45-geforce-sriov.install" {
+		t.Fatalf("KernelInstallHook = %q, want 45-geforce-sriov.install", KernelInstallHook)
+	}
 	fhFedArch := sys.NewFakeHost()
-	fhFedArch.MkdirAll("/usr/lib/kernel/install.d", 0o755)
+	fhFedArch.MkdirAll("/etc/kernel/postinst.d", 0o755)
+	fhFedArch.MkdirAll("/etc/kernel/install.d", 0o755)
+	fhFedArch.AddFile(LegacyKernelInstallHook, "#!/bin/sh\n# legacy 0.6.1 hook\n")
 	fhFedArch.MkdirAll("/etc/pacman.d", 0o755)
 	faRes, err := InstallKernelHooks(fhFedArch, "/usr/local/bin")
 	if err != nil {
 		t.Fatalf("InstallKernelHooks Fedora/Arch: %v", err)
 	}
 	if _, err := fhFedArch.Stat(KernelInstallHook); err != nil {
-		t.Fatalf("missing kernel-install hook: %v", err)
+		t.Fatalf("missing 45-geforce-sriov.install kernel-install hook when postinst.d also exists: %v", err)
+	}
+	if _, err := fhFedArch.Lstat(LegacyKernelInstallHook); err == nil {
+		t.Fatalf("expected legacy %s removed on upgrade", LegacyKernelInstallHook)
 	}
 	if _, err := fhFedArch.Stat(PacmanHookPath); err != nil {
 		t.Fatalf("missing pacman hook: %v", err)
 	}
-	if len(faRes.Installed) != 3 {
-		t.Fatalf("expected 3 Fedora/Arch hook files, got %v", faRes.Installed)
+	if len(faRes.Installed) != 4 {
+		t.Fatalf("expected 4 hook files (helper, postinst, kernel-install, pacman), got %v", faRes.Installed)
 	}
 }
 
@@ -3019,5 +3080,145 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 	}
 	if _, err := fhBuild.Stat(StockModuleBackupPath(fhBuild, "7.0.14-16-pve", "620.70.04", "nvidia-vgpu-vfio")); err == nil {
 		t.Fatalf("must not back up already-patched nvidia-vgpu-vfio.ko containing default_vgpu_params as stock")
+	}
+}
+
+func TestPrepare_BuildIDFromELFOnCompressedXZInstall(t *testing.T) {
+	fh := setupFakeDriverHost(t, "7.3.6-200.fc44.x86_64", "620.70.04", ".ko.xz")
+
+	rawNote := []byte{
+		0x04, 0x00, 0x00, 0x00,
+		0x14, 0x00, 0x00, 0x00,
+		0x03, 0x00, 0x00, 0x00,
+		0x47, 0x4e, 0x55, 0x00,
+		0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+		0x77, 0x88, 0x99, 0x00, 0xfe, 0xed, 0xfa, 0xce, 0xbe, 0xef,
+	}
+	const wantBuildID = "aabbccdd11223344556677889900feedfacebeef"
+	builtELF := buildMinimalELFWithBuildIDNote(rawNote)
+
+	baseExec := fh.ExecEnvHandler
+	readelfCalled := false
+	fh.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
+		if name == "make" {
+			res, err := baseExec(env, dir, name, args)
+			fh.AddFileBytes(filepath.Join(dir, "nvidia.ko"), builtELF, 0o644)
+			return res, err
+		}
+		if name == "readelf" {
+			readelfCalled = true
+			return sys.ExecResult{ExitCode: 1, Stderr: "readelf: Error: Not an ELF file"}, fmt.Errorf("readelf failed")
+		}
+		return baseExec(env, dir, name, args)
+	}
+
+	adaBDF, _ := devices.ParsePF("0000:03:00.0")
+	cfg := config.Default()
+	cfg.BDFs = []devices.BDF{adaBDF}
+	cards := []CardInfo{{BDF: adaBDF, Device: devices.Entry(0x2704), FBTotalMiB: 12282}}
+
+	res, err := Prepare(context.Background(), fh, PrepareOptions{
+		Config:  cfg,
+		Cards:   cards,
+		Patcher: &fakePatcher{},
+	})
+	if err != nil {
+		t.Fatalf("Prepare .ko.xz failed: %v", err)
+	}
+	if !strings.HasSuffix(res.InstalledPath, "/nvidia.ko.xz") {
+		t.Fatalf("expected .ko.xz install path, got %q", res.InstalledPath)
+	}
+	if res.Record.ModuleBuildID != wantBuildID {
+		t.Fatalf("BuildRecord.ModuleBuildID = %q, want %q", res.Record.ModuleBuildID, wantBuildID)
+	}
+	if readelfCalled {
+		t.Fatalf("expected pure-Go ELF build-ID parsing without shelling out to readelf")
+	}
+}
+
+type exdevRenameHost struct {
+	*sys.FakeHost
+}
+
+func (e *exdevRenameHost) Rename(oldpath, newpath string) error {
+	return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+}
+
+func TestNVLibs_FedoraLib64XorgModulesAndEXDEVFallback(t *testing.T) {
+	inConf := "Section \"OutputClass\"\n    Identifier \"nvidia\"\n    Driver \"nvidia\"\nEndSection\n"
+
+	// 1. Fedora /usr/lib64 host places Xorg modules under /usr/lib64/xorg/modules,
+	//    and cross-filesystem EXDEV on Rename falls back cleanly for both files and symlinks.
+	base := sys.NewFakeHost()
+	base.MkdirAll("/usr/lib64", 0o755)
+	base.AddFile("/usr/lib64/libcuda.so.620.73.04", "preexisting-fedora-libcuda")
+	base.AddSymlink("/usr/lib64/libcuda.so.1", "libcuda.so.old")
+
+	extDir := "/tmp/extracted-grid-fedora"
+	base.AddFile(extDir+"/libcuda.so.620.73.04", "new-libcuda")
+	base.AddFile(extDir+"/nvidia_drv.so", "new-xorg-drv")
+	base.AddFile(extDir+"/libglxserver_nvidia.so.620.73.04", "new-xorg-glx")
+	base.AddFile(extDir+"/nvidia-drm-outputclass.conf", inConf)
+
+	h := &exdevRenameHost{FakeHost: base}
+
+	if got := DetectXorgModulesDir(h, "/usr/lib64"); got != "/usr/lib64/xorg/modules" {
+		t.Fatalf("DetectXorgModulesDir(/usr/lib64) = %q, want /usr/lib64/xorg/modules", got)
+	}
+	if got := DetectXorgModulesDir(h, "/usr/lib/x86_64-linux-gnu"); got != "/usr/lib/xorg/modules" {
+		t.Fatalf("DetectXorgModulesDir(/usr/lib/x86_64-linux-gnu) = %q, want /usr/lib/xorg/modules", got)
+	}
+
+	res, err := SyncHostLibs(context.Background(), h, NVLibsOptions{
+		HostCUDA:      true,
+		HostDesktop:   true,
+		ExtractedDir:  extDir,
+		DriverVersion: "620.73.04",
+	})
+	if err != nil {
+		t.Fatalf("SyncHostLibs Fedora EXDEV: %v", err)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings under EXDEV: %v", res.Warnings)
+	}
+
+	// Fedora Xorg modules landed in /usr/lib64/xorg/modules, not /usr/lib/xorg/modules.
+	if _, err := h.Stat("/usr/lib64/xorg/modules/drivers/nvidia_drv.so"); err != nil {
+		t.Fatalf("expected Fedora /usr/lib64/xorg/modules/drivers/nvidia_drv.so: %v", err)
+	}
+	if got, err := h.Readlink("/usr/lib64/xorg/modules/extensions/libglxserver_nvidia.so"); err != nil || got != "libglxserver_nvidia.so.620.73.04" {
+		t.Fatalf("Fedora libglxserver_nvidia.so symlink = %q (err=%v)", got, err)
+	}
+	if _, err := h.Stat("/usr/lib/xorg/modules/drivers/nvidia_drv.so"); err == nil {
+		t.Fatalf("should not install Xorg driver into /usr/lib/xorg/modules on Fedora /usr/lib64 host")
+	}
+
+	// Preexisting regular file and symlink were both backed up across EXDEV.
+	if b, err := h.ReadFile("/var/lib/geforce-sriov/backup/usr/lib64/libcuda.so.620.73.04"); err != nil || string(b) != "preexisting-fedora-libcuda" {
+		t.Fatalf("EXDEV regular-file backup = %q (err=%v)", string(b), err)
+	}
+	if tgt, err := h.Readlink("/var/lib/geforce-sriov/backup/usr/lib64/libcuda.so.1"); err != nil || tgt != "libcuda.so.old" {
+		t.Fatalf("EXDEV symlink backup = %q (err=%v)", tgt, err)
+	}
+
+	// Rollback restores both regular file and symlink cleanly across EXDEV and removes /usr/lib64/xorg/modules files.
+	offRes, err := SyncHostLibs(context.Background(), h, NVLibsOptions{
+		HostCUDA:    false,
+		HostDesktop: false,
+	})
+	if err != nil {
+		t.Fatalf("SyncHostLibs rollback EXDEV: %v", err)
+	}
+	if len(offRes.Warnings) != 0 {
+		t.Fatalf("unexpected rollback warnings under EXDEV: %v", offRes.Warnings)
+	}
+	if b, err := h.ReadFile("/usr/lib64/libcuda.so.620.73.04"); err != nil || string(b) != "preexisting-fedora-libcuda" {
+		t.Fatalf("EXDEV rollback regular file = %q (err=%v)", string(b), err)
+	}
+	if tgt, err := h.Readlink("/usr/lib64/libcuda.so.1"); err != nil || tgt != "libcuda.so.old" {
+		t.Fatalf("EXDEV rollback symlink = %q (err=%v)", tgt, err)
+	}
+	if _, err := h.Stat("/usr/lib64/xorg/modules/drivers/nvidia_drv.so"); err == nil {
+		t.Fatalf("expected Fedora Xorg driver removed on rollback")
 	}
 }

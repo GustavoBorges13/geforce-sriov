@@ -124,7 +124,7 @@ func resolveStockForBuild(
 		}
 	}
 
-	raw, err := readDecompressedModule(ctx, h, installedPath, installedExt)
+	raw, err := ReadDecompressedModule(ctx, h, installedPath, installedExt)
 	if err != nil {
 		return out, fmt.Errorf("read stock module %s: %w", installedPath, err)
 	}
@@ -210,11 +210,11 @@ func saveCompanionStockBackup(ctx context.Context, h sys.Host, targetKernel, dri
 		}
 	}
 
-	installedPath, installedExt := findInstalledModule(h, targetKernel, modName)
+	installedPath, installedExt := FindInstalledModule(h, targetKernel, modName)
 	if installedPath == "" {
 		return nil
 	}
-	raw, err := readDecompressedModule(ctx, h, installedPath, installedExt)
+	raw, err := ReadDecompressedModule(ctx, h, installedPath, installedExt)
 	if err != nil {
 		return fmt.Errorf("read stock %s module %s: %w", modName, installedPath, err)
 	}

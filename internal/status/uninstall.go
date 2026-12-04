@@ -53,6 +53,7 @@ var kernelHooksToRemove = []string{
 	driver.HeaderPostinstPath,
 	driver.AptConfHookPath,
 	driver.KernelInstallHook,
+	driver.LegacyKernelInstallHook,
 	driver.PacmanHookPath,
 }
 
@@ -548,7 +549,7 @@ func restoreStockModules(ctx context.Context, h sys.Host, defaultDriverVer strin
 		hadMismatch := false
 
 		backupPath, mismatchVer := selectStockModuleBackupForKernel(h, kStockDir, wantDriverVer, "nvidia")
-		installedPath, ext := findInstalledModule(h, kver, "nvidia")
+		installedPath, ext := driver.FindInstalledModule(h, kver, "nvidia")
 		if installedPath == "" {
 			installedPath = h.RootPath("lib", "modules", kver, "updates", "dkms", "nvidia.ko")
 			ext = ".ko"
@@ -558,7 +559,7 @@ func restoreStockModules(ctx context.Context, h sys.Host, defaultDriverVer strin
 				fmt.Fprintf(stdout, "[dry-run] would restore stock nvidia.ko for kernel %s -> %s\n", kver, installedPath)
 				kernelRestored = true
 			} else {
-				payload, err := encodeModuleForExt(ctx, h, backupPath, ext)
+				payload, err := driver.CompressModuleForExt(ctx, h, backupPath, ext)
 				if err != nil {
 					return restored, fmt.Errorf("prepare stock nvidia.ko for %s: %w", kver, err)
 				}
@@ -581,7 +582,7 @@ func restoreStockModules(ctx context.Context, h sys.Host, defaultDriverVer strin
 		// Also restore stock nvidia-vgpu-vfio.ko when backed up for this kernel/driver.
 		vfioBackup, vfioMismatch := selectStockModuleBackupForKernel(h, kStockDir, wantDriverVer, "nvidia-vgpu-vfio")
 		if vfioBackup != "" {
-			vfioInstalled, vfioExt := findInstalledModule(h, kver, "nvidia-vgpu-vfio")
+			vfioInstalled, vfioExt := driver.FindInstalledModule(h, kver, "nvidia-vgpu-vfio")
 			if vfioInstalled == "" {
 				vfioInstalled = filepath.Join(filepath.Dir(installedPath), "nvidia-vgpu-vfio"+ext)
 				vfioExt = ext
@@ -590,7 +591,7 @@ func restoreStockModules(ctx context.Context, h sys.Host, defaultDriverVer strin
 				fmt.Fprintf(stdout, "[dry-run] would restore stock nvidia-vgpu-vfio.ko for kernel %s -> %s\n", kver, vfioInstalled)
 				kernelRestored = true
 			} else {
-				payload, err := encodeModuleForExt(ctx, h, vfioBackup, vfioExt)
+				payload, err := driver.CompressModuleForExt(ctx, h, vfioBackup, vfioExt)
 				if err != nil {
 					return restored, fmt.Errorf("prepare stock nvidia-vgpu-vfio.ko for %s: %w", kver, err)
 				}
@@ -688,33 +689,6 @@ func selectStockModuleBackupForKernel(h sys.Host, kernelStockDir, wantDriverVer,
 		return "", ""
 	}
 	return "", versioned[0].ver
-}
-
-func encodeModuleForExt(ctx context.Context, h sys.Host, rawPath, ext string) ([]byte, error) {
-	switch ext {
-	case "", ".ko":
-		return h.ReadFile(rawPath)
-	case ".ko.zst":
-		res, err := h.Run(ctx, "zstd", "-q", "-c", rawPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("zstd compress %s: %v (%s)", rawPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	case ".ko.xz":
-		res, err := h.Run(ctx, "xz", "-c", rawPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("xz compress %s: %v (%s)", rawPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	case ".ko.gz":
-		res, err := h.Run(ctx, "gzip", "-c", rawPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("gzip compress %s: %v (%s)", rawPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	default:
-		return h.ReadFile(rawPath)
-	}
 }
 
 func removeManifestOwnedFiles(h sys.Host, dryRun bool, stdout, stderr io.Writer) {

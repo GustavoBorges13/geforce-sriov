@@ -235,6 +235,25 @@ func vermagicEqual(actual, expected string) bool {
 	return false
 }
 
+func vermagicHasModversions(vermagic string) bool {
+	for _, tok := range strings.Fields(vermagic) {
+		if tok == "modversions" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasModversionSection(im *modImage) bool {
+	for i := 1; i < len(im.obj.sections); i++ {
+		switch im.obj.sections[i].name {
+		case "__kcrctab", "__kcrctab_gpl", "__versions", "__version_ext_names", "__version_ext_crcs":
+			return true
+		}
+	}
+	return false
+}
+
 func loadModImage(path string) (*modImage, int, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -346,7 +365,7 @@ func addExport(table map[string]modExport, name, provider, license string, crc u
 	return nil
 }
 
-func readModuleExports(im *modImage, table map[string]modExport, provider string, isCore bool) error {
+func readModuleExports(im *modImage, table map[string]modExport, provider string, isCore, modversions bool) error {
 	le := binary.LittleEndian
 	for gplIdx := 0; gplIdx < 2; gplIdx++ {
 		gpl := gplIdx == 1
@@ -365,14 +384,13 @@ func readModuleExports(im *modImage, table map[string]modExport, provider string
 		if !kfound && !cfound {
 			continue
 		}
-		if !kfound || !cfound {
-			present, absent := kn, cn
-			if !kfound {
-				present, absent = cn, kn
-			}
-			return fmt.Errorf("%s: %s present without %s (core not built with MODVERSIONS?)", im.path, present, absent)
+		if !kfound {
+			return fmt.Errorf("%s: %s present without %s (core not built with MODVERSIONS?)", im.path, cn, kn)
 		}
-		if len(kp)%12 != 0 || len(cp) != (len(kp)/12)*4 {
+		if !cfound && modversions {
+			return fmt.Errorf("%s: %s present without %s (core not built with MODVERSIONS?)", im.path, kn, cn)
+		}
+		if len(kp)%12 != 0 || (cfound && len(cp) != (len(kp)/12)*4) {
 			return fmt.Errorf("%s: inconsistent %s/%s sizes", im.path, kn, cn)
 		}
 		entries := len(kp) / 12
@@ -409,7 +427,10 @@ func readModuleExports(im *modImage, table map[string]modExport, provider string
 			if !ok || symName == "" {
 				return fmt.Errorf("%s: malformed relocation %d in %s", im.path, rel.entryIdx, kn)
 			}
-			crc := le.Uint32(cp[entry*4 : entry*4+4])
+			var crc uint32
+			if cfound {
+				crc = le.Uint32(cp[entry*4 : entry*4+4])
+			}
 			if err := addExport(table, symName, provider, im.license, crc, gpl, isCore); err != nil {
 				return err
 			}
@@ -424,7 +445,7 @@ func readModuleExports(im *modImage, table map[string]modExport, provider string
 	return nil
 }
 
-func readSymversFile(path string, table map[string]modExport) (int, error) {
+func readSymversFile(path string, table map[string]modExport, modversions bool) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 1, fmt.Errorf("%s: %w", path, err)
@@ -465,7 +486,7 @@ func readSymversFile(path string, table map[string]modExport) (int, error) {
 		symName := fields[1]
 		provider := fields[2]
 		if existing, ok := table[symName]; ok && existing.core {
-			if existing.crc != uint32(crcVal) {
+			if modversions && existing.crc != uint32(crcVal) {
 				return 3, fmt.Errorf("%s:%d: %s CRC disagrees with the core export", path, nr, symName)
 			}
 		} else {
@@ -480,7 +501,7 @@ func readSymversFile(path string, table map[string]modExport) (int, error) {
 	return 0, nil
 }
 
-func readModImports(im *modImage) ([]modImport, error) {
+func readModImports(im *modImage, modversions bool) ([]modImport, error) {
 	le := binary.LittleEndian
 	seen := make(map[string]uint32)
 	var imports []modImport
@@ -495,6 +516,34 @@ func readModImports(im *modImage) ([]modImport, error) {
 		seen[name] = crc
 		imports = append(imports, modImport{name: name, crc: crc})
 		return nil
+	}
+
+	if !modversions {
+		for secIdx := 1; secIdx < len(im.obj.sections); secIdx++ {
+			sh := im.obj.sections[secIdx]
+			if sh.flags&elf.SHF_ALLOC == 0 || sh.typ == elf.SHT_NULL || sh.typ == elf.SHT_NOBITS {
+				continue
+			}
+			relas, err := im.obj.relasForSection(secIdx)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", im.path, err)
+			}
+			for _, rel := range relas {
+				if rel.typ == elf.R_X86_64_NONE || rel.sym == 0 {
+					continue
+				}
+				if int(rel.sym) >= len(im.obj.syms) {
+					return nil, fmt.Errorf("%s: relocation %d symbol index %d out of range", im.path, rel.entryIdx, rel.sym)
+				}
+				sym := im.obj.syms[rel.sym]
+				if sym.stShndx == uint16(elf.SHN_UNDEF) && sym.bind == elf.STB_GLOBAL && sym.name != "" {
+					if err := addImp(sym.name, 0); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		return imports, nil
 	}
 
 	_, vp, vfound, err := modSection(im, "__versions")
@@ -588,14 +637,19 @@ func hasModDependency(hasDeps bool, depsList, provider string) bool {
 	return false
 }
 
-func checkOneModule(path string, core *modImage, table map[string]modExport, expectedVermagic string, vermagicOnly bool, stdout io.Writer) (int, string, error) {
-	im, rc, err := loadModImage(path)
-	if err != nil {
-		return rc, "", err
+func checkOneModule(im *modImage, path string, core *modImage, table map[string]modExport, expectedVermagic string, vermagicOnly, modversions bool, stdout io.Writer) (int, string, error) {
+	if im == nil {
+		var rc int
+		var err error
+		im, rc, err = loadModImage(path)
+		if err != nil {
+			return rc, "", err
+		}
 	}
 	var imports []modImport
 	if !vermagicOnly {
-		imports, err = readModImports(im)
+		var err error
+		imports, err = readModImports(im, modversions)
 		if err != nil {
 			return 3, "", err
 		}
@@ -633,7 +687,7 @@ func checkOneModule(path string, core *modImage, table map[string]modExport, exp
 		} else {
 			fromKernel++
 		}
-		if exp.crc != imp.crc {
+		if modversions && exp.crc != imp.crc {
 			mismatched++
 			bad = true
 			fmt.Fprintf(&details, "failure=crc_mismatch module=%s symbol=%s provider=%s expected=%08x actual=%08x\n",
@@ -664,7 +718,7 @@ func checkOneModule(path string, core *modImage, table map[string]modExport, exp
 				name, imp.name, exp.provider, depsStr)
 		}
 	}
-	if !hasLayout && !vermagicOnly {
+	if modversions && !hasLayout && !vermagicOnly {
 		bad = true
 		fmt.Fprintf(&details, "failure=missing_module_layout module=%s\n", name)
 	}
@@ -700,30 +754,45 @@ func runABICheck(opts abiCheckOpts, stdout io.Writer) (int, error) {
 	}
 
 	table := make(map[string]modExport)
+	modImages := make([]*modImage, len(opts.modules))
+	modversions := vermagicHasModversions(core.vermagic) || hasModversionSection(core)
 	if !opts.vermagicOnly {
-		if err := readModuleExports(core, table, coreName, true); err != nil {
-			return 3, err
-		}
-		// Companion modules in the same build (e.g. nvidia-modeset.ko exporting
-		// nvKmsKapiGetFunctionsTable to nvidia-drm.ko) also provide symbols.
-		for _, modPath := range opts.modules {
-			if filepath.Clean(modPath) == filepath.Clean(opts.corePath) {
+		cleanCore := filepath.Clean(opts.corePath)
+		for i, modPath := range opts.modules {
+			if filepath.Clean(modPath) == cleanCore {
+				modImages[i] = core
 				continue
 			}
 			im, rc, err := loadModImage(modPath)
 			if err != nil {
 				return rc, err
 			}
+			modImages[i] = im
+			if hasModversionSection(im) {
+				modversions = true
+			}
+		}
+
+		if err := readModuleExports(core, table, coreName, true, modversions); err != nil {
+			return 3, err
+		}
+		// Companion modules in the same build (e.g. nvidia-modeset.ko exporting
+		// nvKmsKapiGetFunctionsTable to nvidia-drm.ko) also provide symbols.
+		for i, modPath := range opts.modules {
+			if filepath.Clean(modPath) == cleanCore {
+				continue
+			}
+			im := modImages[i]
 			modName := im.name
 			if modName == "" {
 				modName = strings.TrimSuffix(filepath.Base(modPath), ".ko")
 			}
-			if err := readModuleExports(im, table, modName, false); err != nil {
+			if err := readModuleExports(im, table, modName, false, modversions); err != nil {
 				return 3, err
 			}
 		}
 		if opts.symversPath != "" {
-			if rc, err := readSymversFile(opts.symversPath, table); err != nil {
+			if rc, err := readSymversFile(opts.symversPath, table, modversions); err != nil {
 				return rc, err
 			}
 		}
@@ -743,8 +812,8 @@ func runABICheck(opts abiCheckOpts, stdout io.Writer) (int, error) {
 
 	finalRC := 0
 	var failures []string
-	for _, modPath := range opts.modules {
-		mrc, detail, err := checkOneModule(modPath, core, table, expectedVermagic, opts.vermagicOnly, stdout)
+	for i, modPath := range opts.modules {
+		mrc, detail, err := checkOneModule(modImages[i], modPath, core, table, expectedVermagic, opts.vermagicOnly, modversions, stdout)
 		if err != nil {
 			return mrc, err
 		}

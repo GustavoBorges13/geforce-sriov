@@ -1656,6 +1656,19 @@ func TestVMISOBuildAutoDetectsShareDir(t *testing.T) {
 			t.Fatalf("expected actionable --guest-tools-dir hint in stderr, got:\n%s", errOut)
 		}
 	})
+
+	t.Run("missing_iso_tool_mentions_apt_dnf_pacman", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		_, err := findISOTool(h)
+		if err == nil {
+			t.Fatalf("expected error when neither xorriso nor genisoimage is installed")
+		}
+		for _, pm := range []string{"apt", "dnf", "pacman"} {
+			if !strings.Contains(err.Error(), pm) {
+				t.Errorf("findISOTool error %q should mention %s", err.Error(), pm)
+			}
+		}
+	})
 }
 
 // --- test helpers for simulating Proxmox config mutations ---

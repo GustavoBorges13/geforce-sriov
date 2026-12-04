@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.2] - 2026-12-04
+
+Adds support for kernels built without `CONFIG_MODVERSIONS` (such as Fedora 44), fixes silent 4 MiB truncation on compressed NVIDIA kernel modules (`.ko.xz`, `.ko.zst`, `.ko.gz`), and fixes Fedora and Arch host integration paths; existing `0.6.x` hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).
+
+### Highlights
+
+- **Kernels without `CONFIG_MODVERSIONS` (Issue #8, thanks to @RibShark):** Automatically detects whether the target kernel enables `CONFIG_MODVERSIONS` from module vermagic and ELF version sections, validates symbol exports without requiring `__kcrctab*`, accepts `0x00000000` `Module.symvers` entries cleanly, and extracts unresolved module imports directly from allocated `SHT_RELA` sections while keeping `vermagic`, unresolved-symbol, GPL-only, and `depends=` checks enforced in both modes.
+- **File-based compressed module handling (`.ko.xz`, `.ko.zst`, `.ko.gz`):** Replaces stdout-captured decompression and compression (which silently truncated `nvidia.ko` at 4 MiB during install and uninstall) with pure-Go `compress/gzip` and temporary file-to-file `xz` and `zstd` I/O shared across driver build, stock backup, and `uninstall`.
+- **Direct ELF build-ID extraction on compressed installs:** Parses `.note.gnu.build-id` directly from the uncompressed built `nvidia.ko` bytes in pure Go instead of invoking `readelf` on compressed installed `.ko.xz`/`.ko.zst`/`.ko.gz` files.
+
+### Fixes and polish
+
+- **Fedora `kernel-install` hook priority and gating:** Moves the systemd `kernel-install` plugin to `/etc/kernel/install.d/45-geforce-sriov.install` (running after `40-dkms.install` and before `50-dracut.install`), installs it whenever `/etc/kernel/install.d` is present regardless of `/etc/kernel/postinst.d`, and cleans up legacy `/etc/kernel/install.d/90-geforce-sriov.install` on upgrade and `uninstall`.
+- **Fedora Xorg modules path and cross-filesystem backups:** Installs host desktop Xorg modules into `/usr/lib64/xorg/modules` on `/usr/lib64` systems, adds `kernel/drivers/video` to the shared installed-module search paths, and falls back to atomic copy-and-remove when moving host library backups across filesystems (`EXDEV`).
+- **Distro-aware package hints:** Suggests `kernel-devel-<release>` on Fedora and RHEL kernels (`.fc`/`.el`) instead of `linux-headers-`, and lists `apt`, `dnf`, and `pacman` when `xorriso` or `genisoimage` is missing.
+
+---
+
 ## [0.6.1] - 2026-12-03
 
 Fixes Blackwell Windows HAGS and DLSS Frame Generation on CPU-RM hosts, adds bare-metal NVENC/CUDA P0/workstation OpenGL unlocks, improves Linux guest frame pacing and multi-kernel DKMS handling, pre-builds the static host binary in release tarballs, and hardens host recovery; existing 0.6.0 hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).

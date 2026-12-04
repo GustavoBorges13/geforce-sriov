@@ -1039,20 +1039,6 @@ func detectDriverVersion(h sys.Host, rec config.BuildRecord, hasRec bool) string
 	return ""
 }
 
-func findInstalledModule(h sys.Host, kernel, modName string) (path string, ext string) {
-	searchDirs := []string{"updates/dkms", "extra", "updates"}
-	exts := []string{".ko", ".ko.zst", ".ko.xz", ".ko.gz"}
-	for _, dir := range searchDirs {
-		for _, e := range exts {
-			cand := h.RootPath("lib", "modules", kernel, dir, modName+e)
-			if fi, err := h.Stat(cand); err == nil && fi.Mode().IsRegular() {
-				return cand, e
-			}
-		}
-	}
-	return "", ""
-}
-
 func detectModuleDrift(h sys.Host, kver string, rec config.BuildRecord, hasRec bool) (bool, string) {
 	if !hasRec || kver == "" || kver == "unknown" {
 		return false, ""
@@ -1063,7 +1049,7 @@ func detectModuleDrift(h sys.Host, kver string, rec config.BuildRecord, hasRec b
 	if rec.ModuleSHA256 == "" {
 		return false, ""
 	}
-	modPath, _ := findInstalledModule(h, kver, "nvidia")
+	modPath, _ := driver.FindInstalledModule(h, kver, "nvidia")
 	if modPath == "" {
 		return true, fmt.Sprintf("nvidia kernel module is missing for kernel %s (run 'sudo geforce-sriov rebuild')", kver)
 	}

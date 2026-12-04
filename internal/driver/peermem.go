@@ -385,7 +385,7 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 		destExt = ".ko"
 	}
 
-	payload, err := compressModule(ctx, h, builtKO, destExt)
+	payload, err := CompressModuleForExt(ctx, h, builtKO, destExt)
 	if err != nil {
 		return &PeermemResult{
 			Skipped:     true,
@@ -399,7 +399,7 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 
 	dst := filepath.Join(destDir, "nvidia-peermem"+destExt)
 	preExisting := false
-	if existingPath, _ := findInstalledModule(h, opts.TargetKernel, "nvidia-peermem"); existingPath != "" {
+	if existingPath, _ := FindInstalledModule(h, opts.TargetKernel, "nvidia-peermem"); existingPath != "" {
 		preExisting = true
 	} else if _, statErr := h.Lstat(dst); statErr == nil {
 		preExisting = true
@@ -415,7 +415,7 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 		}
 	}
 	_ = recordInstalledHostModule(h, opts.TargetKernel, "nvidia-peermem", dst, payload, preExisting)
-	for _, otherExt := range moduleExtensions {
+	for _, otherExt := range ModuleExtensions {
 		if otherExt == destExt {
 			continue
 		}

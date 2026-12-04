@@ -2,10 +2,13 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
@@ -188,6 +191,23 @@ func DetectLibDir(ctx context.Context, h sys.Host) (string, error) {
 	return "", fmt.Errorf("no 64-bit library directory found (%s)", strings.Join(candidates, ", "))
 }
 
+// DetectXorgModulesDir selects the host Xorg modules directory. On Fedora/RHEL
+// (where 64-bit libraries live in /usr/lib64 or /usr/lib64/xorg/modules exists),
+// Xorg loads drivers and extensions from /usr/lib64/xorg/modules; otherwise it
+// falls back to /usr/lib/xorg/modules.
+func DetectXorgModulesDir(h sys.Host, libDir string) string {
+	const lib64Xorg = "/usr/lib64/xorg/modules"
+	if libDir == "/usr/lib64" {
+		return lib64Xorg
+	}
+	if h != nil {
+		if fi, err := h.Stat(h.RootPath(strings.TrimPrefix(lib64Xorg, "/"))); err == nil && fi.IsDir() {
+			return lib64Xorg
+		}
+	}
+	return xorgModulesDir
+}
+
 type nvlibRecord struct {
 	Kind string // "f" file, "l" link, "v" dpkg-divert, "b" backup
 	Meta string // sha256, link target, or dpkg package
@@ -324,6 +344,7 @@ func SyncHostLibs(ctx context.Context, h sys.Host, opts NVLibsOptions) (*NVLibsR
 		queueLibs(HostDesktopExtraLibs)
 
 		// Phase 0: Xorg modules + Vulkan ICD.
+		xorgModDir := DetectXorgModulesDir(h, libDir)
 		entries, _ := h.ReadDir(extractDir)
 		for _, mod := range HostDesktopXorgModules {
 			sub := "drivers"
@@ -332,15 +353,15 @@ func SyncHostLibs(ctx context.Context, h sys.Host, opts NVLibsOptions) (*NVLibsR
 			}
 			src := filepath.Join(extractDir, mod)
 			if _, err := h.Stat(src); err == nil {
-				addOp(installOp{phase: 0, srcPath: src, dstPath: filepath.Join(xorgModulesDir, sub, mod), perm: 0o755})
+				addOp(installOp{phase: 0, srcPath: src, dstPath: filepath.Join(xorgModDir, sub, mod), perm: 0o755})
 				continue
 			}
 			// NVIDIA ships versioned libglxserver_nvidia.so.<ver> with an unversioned symlink.
 			prefix := mod + "."
 			for _, de := range entries {
 				if strings.HasPrefix(de.Name(), prefix) {
-					addOp(installOp{phase: 0, srcPath: filepath.Join(extractDir, de.Name()), dstPath: filepath.Join(xorgModulesDir, sub, de.Name()), perm: 0o755})
-					addOp(installOp{phase: 0, dstPath: filepath.Join(xorgModulesDir, sub, mod), linkTo: de.Name()})
+					addOp(installOp{phase: 0, srcPath: filepath.Join(extractDir, de.Name()), dstPath: filepath.Join(xorgModDir, sub, de.Name()), perm: 0o755})
+					addOp(installOp{phase: 0, dstPath: filepath.Join(xorgModDir, sub, mod), linkTo: de.Name()})
 					break
 				}
 			}
@@ -567,7 +588,7 @@ func RestoreHostLibs(ctx context.Context, h sys.Host, res *NVLibsResult) error {
 			changed = true
 		} else if r.Kind == "b" {
 			backupPath := h.RootPath(strings.TrimPrefix(filepath.Join(config.BackupDir, r.Path), "/"))
-			if err := h.Rename(backupPath, full); err != nil {
+			if err := moveFile(h, backupPath, full); err != nil {
 				remaining = append(remaining, r)
 				continue
 			}
@@ -620,10 +641,41 @@ func setAsideExisting(ctx context.Context, h sys.Host, logicalPath, fullPath str
 	} else if sum, err := sys.FileSHA256(h, fullPath); err == nil {
 		meta = sum
 	}
-	if err := h.Rename(fullPath, backupPath); err != nil {
+	if err := moveFile(h, fullPath, backupPath); err != nil {
 		return nvlibRecord{}, err
 	}
 	return nvlibRecord{Kind: "b", Meta: meta, Path: logicalPath}, nil
+}
+
+// moveFile renames src to dst, falling back to a copy + atomic write + remove
+// (or symlink recreation) when src and dst reside on different filesystems
+// (EXDEV, for example /usr and /var on separate mounts).
+func moveFile(h sys.Host, src, dst string) error {
+	if err := h.Rename(src, dst); err == nil || !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	if err := h.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if target, err := h.Readlink(src); err == nil {
+		_ = h.Remove(dst)
+		if err := h.Symlink(target, dst); err != nil {
+			return err
+		}
+		return h.Remove(src)
+	}
+	data, err := h.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	perm := fs.FileMode(0o644)
+	if fi, serr := h.Lstat(src); serr == nil && fi.Mode().Perm() != 0 {
+		perm = fi.Mode().Perm()
+	}
+	if err := h.AtomicWriteFile(dst, data, perm); err != nil {
+		return err
+	}
+	return h.Remove(src)
 }
 
 func parseDpkgOwner(out, wantPath string) string {

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"encoding/hex"
 	"strings"
@@ -22,6 +23,36 @@ func ReadLiveModuleBuildID(h sys.Host, mod string) string {
 		return ""
 	}
 	return ParseELFBuildIDNote(raw)
+}
+
+// ReadModuleBuildIDFromELF extracts the lowercase hex GNU build ID directly
+// from an uncompressed ELF kernel module's .note.gnu.build-id (or SHT_NOTE)
+// section, or returns "" if unavailable or not a valid ELF file.
+func ReadModuleBuildIDFromELF(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	f, err := elf.NewFile(bytes.NewReader(data))
+	if err != nil {
+		return ""
+	}
+	if sec := f.Section(".note.gnu.build-id"); sec != nil {
+		if raw, err := sec.Data(); err == nil && len(raw) > 0 {
+			if id := ParseELFBuildIDNote(raw); id != "" {
+				return id
+			}
+		}
+	}
+	for _, sec := range f.Sections {
+		if sec.Type == elf.SHT_NOTE {
+			if raw, err := sec.Data(); err == nil && len(raw) > 0 {
+				if id := ParseELFBuildIDNote(raw); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // ParseELFBuildIDNote extracts the lowercase hex GNU build ID from raw ELF

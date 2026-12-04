@@ -50,9 +50,22 @@ type PrepareResult struct {
 }
 
 var (
-	moduleSearchDirs = []string{"updates/dkms", "extra", "updates"}
-	moduleExtensions = []string{".ko", ".ko.zst", ".ko.xz", ".ko.gz"}
+	ModuleSearchDirs = []string{"updates/dkms", "extra", "updates", "kernel/drivers/video"}
+	ModuleExtensions = []string{".ko", ".ko.zst", ".ko.xz", ".ko.gz"}
 )
+
+// HeaderPackageName returns the distro-appropriate kernel headers package hint
+// for kernel release kver.
+func HeaderPackageName(kver string) string {
+	switch {
+	case strings.Contains(kver, "-pve"):
+		return "pve-headers-" + kver
+	case strings.Contains(kver, ".fc") || strings.Contains(kver, ".el"):
+		return "kernel-devel-" + kver
+	default:
+		return "linux-headers-" + kver
+	}
+}
 
 // InstalledKernel summarizes one kernel release found under /lib/modules/.
 type InstalledKernel struct {
@@ -87,7 +100,7 @@ func ListInstalledKernels(h sys.Host) []InstalledKernel {
 				hasBuild = nil
 			}
 		}
-		modPath, _ := findInstalledModule(h, kver, "nvidia")
+		modPath, _ := FindInstalledModule(h, kver, "nvidia")
 		recOK := false
 		if modPath != "" {
 			if rec, ok := loadBuildRecordForKernel(h, kver); ok && rec.ModuleSHA256 != "" {
@@ -137,10 +150,7 @@ func Preflight(ctx context.Context, h sys.Host, targetKernel string, checkActive
 	// 1. Kernel headers must exist.
 	makefilePath := h.RootPath("lib", "modules", targetKernel, "build", "Makefile")
 	if _, err := h.Stat(makefilePath); err != nil {
-		pkg := "linux-headers-" + targetKernel
-		if strings.Contains(targetKernel, "-pve") {
-			pkg = "pve-headers-" + targetKernel
-		}
+		pkg := HeaderPackageName(targetKernel)
 		extra := ""
 		if installed := ListInstalledKernels(h); len(installed) > 0 {
 			extra = fmt.Sprintf("; installed kernels under /lib/modules: %s", FormatInstalledKernels(installed))
@@ -402,7 +412,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	warnings = append(warnings, VFCountClampWarnings(opts.Cards, opts.Config)...)
 	wantRows := TypeTableRowsForMajor(major)
 	wantedMods := wantedKernelModules(opts.Config)
-	installedPath, installedExt := findInstalledModule(h, targetKernel, "nvidia")
+	installedPath, installedExt := FindInstalledModule(h, targetKernel, "nvidia")
 	modprobeCfg := opts.Config
 	modprobeCfg.P2P = plan.P2P
 
@@ -685,7 +695,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 		modDestExt := destExt
 		preExisting := false
 		if mod != "nvidia" {
-			if existingModPath, existingModExt := findInstalledModule(h, targetKernel, mod); existingModPath != "" {
+			if existingModPath, existingModExt := FindInstalledModule(h, targetKernel, mod); existingModPath != "" {
 				preExisting = true
 				modDestDir = filepath.Dir(existingModPath)
 				if existingModExt != "" {
@@ -697,7 +707,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 			return nil, fmt.Errorf("create module destination %s: %w", modDestDir, err)
 		}
 		builtPath := filepath.Join(scratchDir, mod+".ko")
-		payload, err := compressModule(ctx, h, builtPath, modDestExt)
+		payload, err := CompressModuleForExt(ctx, h, builtPath, modDestExt)
 		if err != nil {
 			return nil, fmt.Errorf("prepare %s%s: %w", mod, modDestExt, err)
 		}
@@ -715,7 +725,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 				res.Warnings = append(res.Warnings, fmt.Sprintf("record host module %s: %v", mod, err))
 			}
 		}
-		for _, otherExt := range moduleExtensions {
+		for _, otherExt := range ModuleExtensions {
 			if otherExt == modDestExt {
 				continue
 			}
@@ -787,7 +797,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	// 10. Write config.BuildRecord.
 	srcPatchHash := computeSourcePatchesHashFor(opts.Config.KeepBootDisplay(), clientAcceptApplied, openCSchedApplied, hagsGFXPWFIApplied, osFreeMemGuardApplied, true, linuxGuestVer, opts.SourcePatchReader)
 	combinedPatchsetHash := CombinePatchsetHash(patchRes.PatchsetHash, srcPatchHash)
-	buildID := readModuleBuildID(ctx, h, installedCorePath)
+	buildID := readModuleBuildID(ctx, h, builtCoreBytes, builtCoreKO)
 	rec := config.BuildRecord{
 		Kernel:              targetKernel,
 		DriverVersion:       driverVer,
@@ -830,9 +840,12 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	return res, nil
 }
 
-func findInstalledModule(h sys.Host, kernel, modName string) (path string, ext string) {
-	for _, dir := range moduleSearchDirs {
-		for _, e := range moduleExtensions {
+// FindInstalledModule searches ModuleSearchDirs under /lib/modules/<kernel> for
+// modName with any extension in ModuleExtensions and returns its full path and
+// matched extension, or ("", "") if not found.
+func FindInstalledModule(h sys.Host, kernel, modName string) (path string, ext string) {
+	for _, dir := range ModuleSearchDirs {
+		for _, e := range ModuleExtensions {
 			cand := h.RootPath("lib", "modules", kernel, dir, modName+e)
 			if fi, err := h.Stat(cand); err == nil && fi.Mode().IsRegular() {
 				return cand, e
@@ -842,65 +855,14 @@ func findInstalledModule(h sys.Host, kernel, modName string) (path string, ext s
 	return "", ""
 }
 
-func readDecompressedModule(ctx context.Context, h sys.Host, modPath, ext string) ([]byte, error) {
-	switch ext {
-	case "", ".ko":
-		return h.ReadFile(modPath)
-	case ".ko.zst":
-		res, err := h.Run(ctx, "zstd", "-d", "-q", "-c", modPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("zstd decompress %s: %v (%s)", modPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	case ".ko.xz":
-		res, err := h.Run(ctx, "xz", "-d", "-c", modPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("xz decompress %s: %v (%s)", modPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	case ".ko.gz":
-		res, err := h.Run(ctx, "gzip", "-d", "-c", modPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("gzip decompress %s: %v (%s)", modPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	default:
-		return h.ReadFile(modPath)
+func readModuleBuildID(ctx context.Context, h sys.Host, rawELF []byte, rawKOPath string) string {
+	if id := ReadModuleBuildIDFromELF(rawELF); id != "" {
+		return id
 	}
-}
-
-func compressModule(ctx context.Context, h sys.Host, rawKOPath, ext string) ([]byte, error) {
-	switch ext {
-	case "", ".ko":
-		return h.ReadFile(rawKOPath)
-	case ".ko.zst":
-		res, err := h.Run(ctx, "zstd", "-q", "-c", rawKOPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("zstd compress %s: %v (%s)", rawKOPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	case ".ko.xz":
-		res, err := h.Run(ctx, "xz", "-c", rawKOPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("xz compress %s: %v (%s)", rawKOPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	case ".ko.gz":
-		res, err := h.Run(ctx, "gzip", "-c", rawKOPath)
-		if err != nil || res.ExitCode != 0 {
-			return nil, fmt.Errorf("gzip compress %s: %v (%s)", rawKOPath, err, strings.TrimSpace(res.Stderr))
-		}
-		return []byte(res.Stdout), nil
-	default:
-		return h.ReadFile(rawKOPath)
-	}
-}
-
-func readModuleBuildID(ctx context.Context, h sys.Host, modPath string) string {
-	if modPath == "" {
+	if rawKOPath == "" {
 		return ""
 	}
-	if idRes, err := h.Run(ctx, "readelf", "-n", modPath); err == nil && idRes.ExitCode == 0 {
+	if idRes, err := h.Run(ctx, "readelf", "-n", rawKOPath); err == nil && idRes.ExitCode == 0 {
 		for _, line := range strings.Split(idRes.Stdout, "\n") {
 			if _, after, ok := strings.Cut(line, "Build ID:"); ok {
 				return strings.TrimSpace(after)
@@ -1036,7 +998,7 @@ func buildRecordMatches(h sys.Host, rec config.BuildRecord, kernel, driverVer st
 		if mod == "nvidia" {
 			continue
 		}
-		if p, _ := findInstalledModule(h, kernel, mod); p == "" {
+		if p, _ := FindInstalledModule(h, kernel, mod); p == "" {
 			return false
 		}
 	}

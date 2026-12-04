@@ -1425,6 +1425,244 @@ func TestABICheck(t *testing.T) {
 	}
 }
 
+func buildNoModversionsCoreKO(vermagic, license string, exports []struct {
+	name string
+	gpl  bool
+}, undefSyms []string) []byte {
+	b := newRelBuilder()
+	b.padText(0x80)
+	b.addSection(".modinfo", elf.SHT_PROGBITS, elf.SHF_ALLOC, makeModInfo(
+		"name=nvidia",
+		"vermagic="+vermagic,
+		"license="+license,
+		"depends=",
+	))
+
+	for i, name := range undefSyms {
+		symIdx := b.addUndef(name)
+		b.addRelaText(uint64(i*8), elf.R_X86_64_PLT32, symIdx, -4)
+	}
+
+	var ksym, ksymGPL, symStrs []byte
+	type krel struct {
+		sec    string
+		entry  int
+		strOff uint64
+	}
+	var krels []krel
+	var stdIdx, gplIdx int
+	for _, ex := range exports {
+		strOff := uint64(len(symStrs))
+		symStrs = append(symStrs, ex.name...)
+		symStrs = append(symStrs, 0)
+		if ex.gpl {
+			ksymGPL = append(ksymGPL, make([]byte, 12)...)
+			krels = append(krels, krel{sec: "__ksymtab_gpl", entry: gplIdx, strOff: strOff})
+			gplIdx++
+		} else {
+			ksym = append(ksym, make([]byte, 12)...)
+			krels = append(krels, krel{sec: "__ksymtab", entry: stdIdx, strOff: strOff})
+			stdIdx++
+		}
+	}
+	if len(symStrs) > 0 {
+		b.rodata = append(b.rodata, symStrs...)
+		roSym := b.addSym(synthSym{name: "", typ: elf.STT_SECTION, bind: elf.STB_LOCAL, shndx: 0xff00})
+		if len(ksym) > 0 {
+			b.addSection("__ksymtab", elf.SHT_PROGBITS, elf.SHF_ALLOC, ksym)
+		}
+		if len(ksymGPL) > 0 {
+			b.addSection("__ksymtab_gpl", elf.SHT_PROGBITS, elf.SHF_ALLOC, ksymGPL)
+		}
+		for _, kr := range krels {
+			b.relas = append(b.relas, synthRela{
+				targetSec: kr.sec,
+				offset:    uint64(kr.entry*12 + 4),
+				typ:       elf.R_X86_64_PC32,
+				symIdx:    roSym,
+				addend:    int64(kr.strOff),
+			})
+		}
+	}
+	return b.build()
+}
+
+func buildNoModversionsClientKO(name, vermagic, license, depends string, undefSyms []string) []byte {
+	b := newRelBuilder()
+	b.padText(0x80)
+	b.addSection(".modinfo", elf.SHT_PROGBITS, elf.SHF_ALLOC, makeModInfo(
+		"name="+name,
+		"vermagic="+vermagic,
+		"license="+license,
+		"depends="+depends,
+	))
+	for i, s := range undefSyms {
+		symIdx := b.addUndef(s)
+		b.addRelaText(uint64(i*8), elf.R_X86_64_PLT32, symIdx, -4)
+	}
+	return b.build()
+}
+
+func TestABICheck_NoModversions(t *testing.T) {
+	dir := t.TempDir()
+	// Fedora 44 (!CONFIG_MODVERSIONS): vermagic has no "modversions" token,
+	// no __kcrctab* and no __versions / __version_ext_* sections.
+	vm := "7.3.6-200.fc44.x86_64 SMP preempt mod_unload"
+
+	coreBytes := buildNoModversionsCoreKO(vm+" ", "NVIDIA", []struct {
+		name string
+		gpl  bool
+	}{
+		{"nv_export_sym", false},
+		{"nv_gpl_sym", true},
+	}, []string{"_printk", "dma_buf_export"})
+	corePath := filepath.Join(dir, "nvidia.ko")
+	if err := os.WriteFile(corePath, coreBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Module.symvers with 0x00000000 CRCs and a 5-column namespace entry.
+	symvers := "0x00000000\t_printk\tvmlinux\tEXPORT_SYMBOL\n" +
+		"0x00000000\tdma_buf_export\tvmlinux\tEXPORT_SYMBOL\tDMA_BUF\n" +
+		"0x00000000\tdrm_helper\tdrm\tEXPORT_SYMBOL_GPL\n" +
+		"0x00000000\tnv_export_sym\tnvidia\tEXPORT_SYMBOL\n"
+	symversPath := filepath.Join(dir, "Module.symvers")
+	if err := os.WriteFile(symversPath, []byte(symvers), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid companion modules (including duplicate symbol relocations and a 0-import module).
+	modesetPath := filepath.Join(dir, "nvidia-modeset.ko")
+	if err := os.WriteFile(modesetPath, buildNoModversionsClientKO(
+		"nvidia_modeset", vm, "NVIDIA", "nvidia",
+		[]string{"nv_export_sym", "_printk", "nv_export_sym"},
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drmPath := filepath.Join(dir, "nvidia-drm.ko")
+	if err := os.WriteFile(drmPath, buildNoModversionsClientKO(
+		"nvidia_drm", vm, "Dual MIT/GPL", "nvidia,drm",
+		[]string{"nv_export_sym", "nv_gpl_sym", "drm_helper", "dma_buf_export"},
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyImpPath := filepath.Join(dir, "nvidia-empty.ko")
+	if err := os.WriteFile(emptyImpPath, buildNoModversionsClientKO(
+		"nvidia_empty", vm, "NVIDIA", "", nil,
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ABICheck(corePath, []string{corePath, modesetPath, drmPath, emptyImpPath}, symversPath, vm); err != nil {
+		t.Fatalf("ABICheck valid !CONFIG_MODVERSIONS set failed: %v", err)
+	}
+	if err := ABICheck(corePath, []string{corePath, modesetPath, drmPath, emptyImpPath}, symversPath, "7.3.6-200.fc44.x86_64"); err != nil {
+		t.Fatalf("ABICheck !CONFIG_MODVERSIONS release-only wantVermagic failed: %v", err)
+	}
+
+	// 2. Unresolved symbol failure.
+	badUnres := filepath.Join(dir, "bad-unres.ko")
+	if err := os.WriteFile(badUnres, buildNoModversionsClientKO(
+		"bad_unres", vm, "NVIDIA", "nvidia",
+		[]string{"nv_export_sym", "missing_kernel_symbol"},
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ABICheck(corePath, []string{badUnres}, symversPath, vm); err == nil || !strings.Contains(err.Error(), "failure=unresolved") {
+		t.Fatalf("expected unresolved failure, got %v", err)
+	}
+
+	// 3. GPL-only violation failure.
+	badGPL := filepath.Join(dir, "bad-gpl.ko")
+	if err := os.WriteFile(badGPL, buildNoModversionsClientKO(
+		"bad_gpl", vm, "NVIDIA", "nvidia,drm",
+		[]string{"drm_helper"},
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ABICheck(corePath, []string{badGPL}, symversPath, vm); err == nil || !strings.Contains(err.Error(), "failure=gpl_only") {
+		t.Fatalf("expected gpl_only failure, got %v", err)
+	}
+
+	// 4. Missing depends= failure.
+	badDep := filepath.Join(dir, "bad-dep.ko")
+	if err := os.WriteFile(badDep, buildNoModversionsClientKO(
+		"bad_dep", vm, "NVIDIA", "",
+		[]string{"nv_export_sym"},
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ABICheck(corePath, []string{badDep}, symversPath, vm); err == nil || !strings.Contains(err.Error(), "failure=dependency") {
+		t.Fatalf("expected dependency failure, got %v", err)
+	}
+
+	// 5. R_X86_64_NONE, STB_WEAK, and non-SHF_ALLOC relocations must be ignored.
+	b := newRelBuilder()
+	b.padText(0x80)
+	b.addSection(".modinfo", elf.SHT_PROGBITS, elf.SHF_ALLOC, makeModInfo(
+		"name=nvidia_filter",
+		"vermagic="+vm,
+		"license=NVIDIA",
+		"depends=nvidia",
+	))
+	b.addSection(".debug_info", elf.SHT_PROGBITS, 0, make([]byte, 0x20)) // non-SHF_ALLOC
+	okSym := b.addUndef("nv_export_sym")
+	noneSym := b.addUndef("zeroed_reloc_symbol_not_in_symvers")
+	weakSym := b.addSym(synthSym{name: "optional_weak_symbol", typ: elf.STT_NOTYPE, bind: elf.STB_WEAK, shndx: uint16(elf.SHN_UNDEF)})
+	dbgSym := b.addUndef("debug_only_symbol_not_in_symvers")
+	b.addRelaText(0x00, elf.R_X86_64_PLT32, okSym, -4)
+	b.addRelaText(0x08, elf.R_X86_64_NONE, noneSym, 0)
+	b.addRelaText(0x10, elf.R_X86_64_PLT32, weakSym, -4)
+	b.relas = append(b.relas, synthRela{
+		targetSec: ".debug_info",
+		offset:    0x00,
+		typ:       elf.R_X86_64_64,
+		symIdx:    dbgSym,
+		addend:    0,
+	})
+	filterPath := filepath.Join(dir, "nvidia-filter.ko")
+	if err := os.WriteFile(filterPath, b.build(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ABICheck(corePath, []string{corePath, filterPath}, symversPath, vm); err != nil {
+		t.Fatalf("expected R_X86_64_NONE / STB_WEAK / non-SHF_ALLOC relocations to be ignored, got %v", err)
+	}
+
+	// 6. Regression: vermagic WITH "modversions" + __ksymtab without __kcrctab MUST STILL FAIL.
+	vmWithModver := "7.0.14-16-pve SMP preempt mod_unload modversions"
+	badCorePath := filepath.Join(dir, "bad-modver-core.ko")
+	badCoreBytes := buildNoModversionsCoreKO(vmWithModver, "NVIDIA", []struct {
+		name string
+		gpl  bool
+	}{
+		{"nv_export_sym", false},
+	}, nil)
+	if err := os.WriteFile(badCorePath, badCoreBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ABICheck(badCorePath, []string{badCorePath}, symversPath, vmWithModver); err == nil || !strings.Contains(err.Error(), "__ksymtab present without __kcrctab") {
+		t.Fatalf("expected __ksymtab without __kcrctab error when vermagic has modversions, got %v", err)
+	}
+
+	// 7. Regression: __kcrctab without __ksymtab MUST ALWAYS FAIL.
+	bKcrc := newRelBuilder()
+	bKcrc.padText(0x40)
+	bKcrc.addSection(".modinfo", elf.SHT_PROGBITS, elf.SHF_ALLOC, makeModInfo(
+		"name=nvidia",
+		"vermagic="+vm,
+		"license=NVIDIA",
+		"depends=",
+	))
+	bKcrc.addSection("__kcrctab", elf.SHT_PROGBITS, elf.SHF_ALLOC, make([]byte, 4))
+	badKcrcPath := filepath.Join(dir, "bad-kcrc-core.ko")
+	if err := os.WriteFile(badKcrcPath, bKcrc.build(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ABICheck(badKcrcPath, []string{badKcrcPath}, symversPath, vm); err == nil || !strings.Contains(err.Error(), "__kcrctab present without __ksymtab") {
+		t.Fatalf("expected __kcrctab without __ksymtab error, got %v", err)
+	}
+}
+
 // ------------------------------------------------------------ RunCLI Tests
 
 func TestRunCLI(t *testing.T) {

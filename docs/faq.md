@@ -5,6 +5,7 @@ Short, direct answers to common questions.
 ## Contents
 
 - [General](#general)
+- [Security, signatures, and safety](#security-signatures-and-safety)
 - [Hardware and drivers](#hardware-and-drivers)
 - [VMs and performance](#vms-and-performance)
 - [Host usage and maintenance](#host-usage-and-maintenance)
@@ -19,11 +20,32 @@ It lets multiple Linux KVM virtual machines share one NVIDIA Ampere, Ada, or Bla
 - **mdev:** NVIDIA's legacy mediated-device path for Maxwell, Pascal, and Turing.
 - **geforce-sriov (SR-IOV):** 1 GPU -> up to 16 native VFs on Ampere (32 with PCI helper), up to 32 on Ada via ARI, and up to 32 on Blackwell (falling back to 4 VFs in legacy non-ARI mode). Proxmox's `mdev=nvidia-<id>` syntax on a VF selects the vGPU profile; the underlying transport is still SR-IOV.
 
-### Does it flash my GPU or make permanent changes?
-No. Everything is software-only on the host (and user-space config inside guests). VFs reset on reboot, and `sudo geforce-sriov uninstall` restores stock NVIDIA files.
-
 ### Does it bypass NVIDIA vGPU licensing?
 No. You supply your own NVIDIA vGPU software download and license each guest through NVIDIA License System. The guest tools only adjust guest components so NVIDIA's driver works with a CPU-RM host.
+
+## Security, signatures, and safety
+
+### Do I have to disable Secure Boot?
+- **Inside guest VMs (Windows and Linux): No.** `geforce-sriov` does not patch guest kernel drivers, so every guest keeps original NVIDIA digital signatures. Windows 10 and 11 VMs keep Secure Boot, BitLocker, and Windows Hello enabled, and Linux guests work normally with standard MOK-signed NVIDIA DKMS modules.
+- **On the Linux host:** Only if you do not sign out-of-tree kernel modules yourself. Because `geforce-sriov` builds a patched `nvidia.ko` (and optional DKMS PCI helper) on the host, either disable **host** BIOS Secure Boot or enroll a Machine Owner Key (MOK) to sign host kernel modules.
+
+### Do I have to turn off Driver Signature Enforcement or enable Test Signing Mode in Windows guests?
+No. On Windows R620 (`621.x`) guests, no driver files are modified: every `.sys` and `.dll` keeps its original NVIDIA WHQL/EV signature, using only reversible registry settings from `install.cmd`. On Windows R580 (`582.x`) guests, `nvlddmkm.sys` is untouched and keeps its original WHQL signature. Test Signing Mode and `bcdedit` overrides are not required.
+
+### Does it flash firmware, run background services, patch live memory, or install runtime kernel hooks?
+- **No firmware flashing:** Everything is software-only. Pre-driver PCIe, Tensor, and Tier 2 BAR1 settings are written to volatile registers and reset on power-off; the GPU vBIOS is never modified.
+- **No extra background services or polling loops:** VFs are configured once at boot by standard oneshot systemd units, and the open-C scheduler runs inside `nvidia/nv.c` without background worker processes. (On Proxmox VE, an event-driven systemd `.path` unit handles per-VF sysfs settings such as `--fps-cap=off` or `--vf-bar1` when a VM stops or starts.)
+- **No live memory patching or runtime kernel hooks:** Host driver edits are applied once to `nv-kernel.o_binary` at install time before linking `nvidia.ko`. `CONFIG_LIVEPATCH`, `ftrace`, and `kprobes` are not used.
+- **Reversible:** Stock NVIDIA files are backed up on the host and restored by `sudo geforce-sriov uninstall`.
+
+### How do I verify that the pre-built release binary is safe?
+Release tarballs are built on GitHub-hosted runners directly from the tagged commit. `go.mod` uses only the Go standard library (no third-party Go dependencies), and public releases are signed with GitHub SLSA Build Provenance. Verify any release tarball with `sha256sum -c SHA256SUMS` and:
+
+```sh
+gh attestation verify geforce-sriov-<version>.tar.gz -R noon-at-cgn/geforce-sriov
+```
+
+You can also ignore the pre-built binary and build from source with `make clean && make && sudo make install` (requires Go 1.23+).
 
 ## Hardware and drivers
 
@@ -57,10 +79,10 @@ sudo geforce-sriov setup --fps-cap=off
 ```
 
 ### Does live migration or VF Resizable BAR work?
-Yes. Both are enabled by default in `0.6.0` (`--live-migration on` with native hardware VAB pre-copy across Ampere, Ada, and Blackwell; `--vf-bar1 auto` for `64 MiB` to `16 GiB` on Blackwell and `64 MiB` to `32 GiB` on Ada and Ampere). For 16 GiB+ VF BAR1 or multi-vGPU VMs, set OVMF `X-PciMmio64Mb=65536`. For QMP checkpointing to disk, run `migrate "exec:cat > <file>"` while the VM is running; do not pause it first ([VMs and guests](vms.md#live-migration-and-checkpointing)).
+Yes. Both are enabled by default (`--live-migration on` with native hardware VAB pre-copy across Ampere, Ada, and Blackwell; `--vf-bar1 auto` for `64 MiB` to `16 GiB` on Blackwell and `64 MiB` to `32 GiB` on Ada and Ampere). For 16 GiB+ VF BAR1 or multi-vGPU VMs, set OVMF `X-PciMmio64Mb=65536`. For QMP checkpointing to disk, run `migrate "exec:cat > <file>"` while the VM is running; do not pause it first ([VMs and guests](vms.md#live-migration-and-checkpointing)).
 
 ### What about MIG?
-`--mig on` defaults to **on** on R620+ hosts with a selected Blackwell (`GB202..GB207`) GPU (13 bytes across 6 rows, supporting resetless `-mig 1`/`-mig 0` toggling and VRAM-scaled Universal MIG profiles in `vgpuConfig.xml`; opt out with `--mig off`; skipped on R580). Ampere and Ada are single-GR architectures and do not use MIG; use CUDA MPS or CUDA Green Contexts for compute partitioning on those GPUs.
+`--mig on` defaults to **on** on R620+ hosts with a selected Blackwell (`GB202..GB207`) GPU (supporting resetless `-mig 1`/`-mig 0` toggling, `+gfx` GPU Instances, and VRAM-scaled Universal MIG profiles in `vgpuConfig.xml`; opt out with `--mig off`; skipped on R580). Ampere and Ada are single-GR architectures and do not use MIG; use CUDA MPS or CUDA Green Contexts for compute partitioning on those GPUs.
 
 ### Why does my Windows guest show Code 43?
 Usually `RMSetVgpuGspPluginOffloadMode=0` is missing on the adapter's current PCI slot (common after adding/removing virtual hardware or switching VFs). Re-run `install.cmd` from the guest-tools CD and reboot Windows ([Recovery](recovery.md#symptoms-and-fixes)).

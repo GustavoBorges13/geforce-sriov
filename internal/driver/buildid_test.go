@@ -1,11 +1,68 @@
 package driver
 
 import (
+	"debug/elf"
+	"encoding/binary"
 	"strings"
 	"testing"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
+
+// buildMinimalELFWithBuildIDNote constructs a minimal valid ELF64 little-endian
+// relocatable object containing a .note.gnu.build-id section holding noteBytes.
+func buildMinimalELFWithBuildIDNote(noteBytes []byte) []byte {
+	le := binary.LittleEndian
+	shstr := []byte("\x00.shstrtab\x00.note.gnu.build-id\x00")
+	noteNameOff := uint32(1 + len(".shstrtab") + 1)
+
+	const ehdrSize = 64
+	const shdrSize = 64
+	noteOff := uint64(ehdrSize)
+	shstrOff := noteOff + uint64(len(noteBytes))
+	if rem := shstrOff % 8; rem != 0 {
+		shstrOff += 8 - rem
+	}
+	shOff := shstrOff + uint64(len(shstr))
+	if rem := shOff % 8; rem != 0 {
+		shOff += 8 - rem
+	}
+
+	buf := make([]byte, shOff+3*shdrSize)
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	buf[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	buf[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	le.PutUint16(buf[16:18], uint16(elf.ET_REL))
+	le.PutUint16(buf[18:20], uint16(elf.EM_X86_64))
+	le.PutUint32(buf[20:24], uint32(elf.EV_CURRENT))
+	le.PutUint64(buf[40:48], shOff)
+	le.PutUint16(buf[52:54], ehdrSize)
+	le.PutUint16(buf[58:60], shdrSize)
+	le.PutUint16(buf[60:62], 3) // null, .shstrtab, .note.gnu.build-id
+	le.PutUint16(buf[62:64], 1) // shstrndx = 1
+
+	copy(buf[noteOff:], noteBytes)
+	copy(buf[shstrOff:], shstr)
+
+	// Section 1: .shstrtab
+	s1 := shOff + shdrSize
+	le.PutUint32(buf[s1+0:s1+4], 1)
+	le.PutUint32(buf[s1+4:s1+8], uint32(elf.SHT_STRTAB))
+	le.PutUint64(buf[s1+24:s1+32], shstrOff)
+	le.PutUint64(buf[s1+32:s1+40], uint64(len(shstr)))
+
+	// Section 2: .note.gnu.build-id
+	s2 := shOff + 2*shdrSize
+	le.PutUint32(buf[s2+0:s2+4], noteNameOff)
+	le.PutUint32(buf[s2+4:s2+8], uint32(elf.SHT_NOTE))
+	le.PutUint64(buf[s2+8:s2+16], uint64(elf.SHF_ALLOC))
+	le.PutUint64(buf[s2+24:s2+32], noteOff)
+	le.PutUint64(buf[s2+32:s2+40], uint64(len(noteBytes)))
+	le.PutUint64(buf[s2+48:s2+56], 4)
+
+	return buf
+}
 
 func TestParseELFBuildIDNoteAndReadLiveModuleBuildID(t *testing.T) {
 	// Real Linux /sys/module/nvidia/notes/.note.gnu.build-id raw ELF note bytes:
@@ -59,5 +116,13 @@ func TestParseELFBuildIDNoteAndReadLiveModuleBuildID(t *testing.T) {
 	fh.AddFileBytes("/sys/module/nvidia/notes/.note.gnu.build-id", rawNote, 0o444)
 	if got := ReadLiveModuleBuildID(fh, "nvidia"); got != wantID {
 		t.Fatalf("ReadLiveModuleBuildID(nvidia ELF note) = %q, want %q", got, wantID)
+	}
+
+	elfBytes := buildMinimalELFWithBuildIDNote(rawNote)
+	if got := ReadModuleBuildIDFromELF(elfBytes); got != wantID {
+		t.Fatalf("ReadModuleBuildIDFromELF(valid ELF) = %q, want %q", got, wantID)
+	}
+	if got := ReadModuleBuildIDFromELF([]byte("not an ELF")); got != "" {
+		t.Fatalf("ReadModuleBuildIDFromELF(non-ELF) = %q, want empty", got)
 	}
 }

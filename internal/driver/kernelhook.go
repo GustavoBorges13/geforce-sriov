@@ -17,12 +17,13 @@ const (
 	DKMSModuleName    = "geforce-sriov"
 	DKMSPLMModuleName = "geforce-sriov-plm"
 
-	KernelHookBinName  = "geforce-sriov-kernel-hook"
-	PostinstHookPath   = "/etc/kernel/postinst.d/geforce-sriov"
-	HeaderPostinstPath = "/etc/kernel/header_postinst.d/geforce-sriov"
-	AptConfHookPath    = "/etc/apt/apt.conf.d/99geforce-sriov"
-	KernelInstallHook  = "/etc/kernel/install.d/90-geforce-sriov.install"
-	PacmanHookPath     = "/etc/pacman.d/hooks/90-geforce-sriov.hook"
+	KernelHookBinName       = "geforce-sriov-kernel-hook"
+	PostinstHookPath        = "/etc/kernel/postinst.d/geforce-sriov"
+	HeaderPostinstPath      = "/etc/kernel/header_postinst.d/geforce-sriov"
+	AptConfHookPath         = "/etc/apt/apt.conf.d/99geforce-sriov"
+	KernelInstallHook       = "/etc/kernel/install.d/45-geforce-sriov.install"
+	LegacyKernelInstallHook = "/etc/kernel/install.d/90-geforce-sriov.install"
+	PacmanHookPath          = "/etc/pacman.d/hooks/90-geforce-sriov.hook"
 )
 
 // KernelHookResult summarizes which distro kernel hooks were installed.
@@ -279,22 +280,25 @@ func InstallKernelHooks(h sys.Host, binDir string) (*KernelHookResult, error) {
 		}
 	}
 
-	// Fedora / systemd kernel-install (when postinst.d is absent).
-	if !hasPostinst {
-		etcKI := h.RootPath("etc", "kernel", "install.d")
-		usrKI := h.RootPath("usr", "lib", "kernel", "install.d")
-		_, errEtc := h.Stat(etcKI)
-		_, errUsr := h.Stat(usrKI)
-		if errEtc == nil || errUsr == nil {
-			if err := h.MkdirAll(etcKI, 0o755); err != nil {
-				return nil, fmt.Errorf("create %s: %w", etcKI, err)
-			}
-			kiFull := h.RootPath(strings.TrimPrefix(KernelInstallHook, "/"))
-			if err := h.AtomicWriteFile(kiFull, []byte(kernelInstallSnippet(helperLogical)), 0o755); err != nil {
-				return nil, fmt.Errorf("write %s: %w", kiFull, err)
-			}
-			res.Installed = append(res.Installed, KernelInstallHook)
+	// Fedora / systemd kernel-install (independent of postinst.d; priority 45
+	// runs after 40-dkms.install and before 50-dracut.install).
+	etcKI := h.RootPath("etc", "kernel", "install.d")
+	usrKI := h.RootPath("usr", "lib", "kernel", "install.d")
+	_, errEtc := h.Stat(etcKI)
+	_, errUsr := h.Stat(usrKI)
+	if errEtc == nil || errUsr == nil {
+		if err := h.MkdirAll(etcKI, 0o755); err != nil {
+			return nil, fmt.Errorf("create %s: %w", etcKI, err)
 		}
+		kiFull := h.RootPath(strings.TrimPrefix(KernelInstallHook, "/"))
+		if err := h.AtomicWriteFile(kiFull, []byte(kernelInstallSnippet(helperLogical)), 0o755); err != nil {
+			return nil, fmt.Errorf("write %s: %w", kiFull, err)
+		}
+		res.Installed = append(res.Installed, KernelInstallHook)
+	}
+	legacyKI := h.RootPath(strings.TrimPrefix(LegacyKernelInstallHook, "/"))
+	if _, err := h.Lstat(legacyKI); err == nil {
+		_ = h.Remove(legacyKI)
 	}
 
 	// Arch pacman hook.

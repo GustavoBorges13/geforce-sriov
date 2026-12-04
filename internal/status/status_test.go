@@ -4,10 +4,12 @@ package status
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -2678,5 +2680,49 @@ func TestUninstallRefusesLiveUnloadOnFailedNVIDIAProbe(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUninstall_RemovesLegacyKernelInstallHookAndRestoresGzipInVideoDir(t *testing.T) {
+	ctx := context.Background()
+	h := sys.NewFakeHost()
+	h.Kernel = "7.3.6-200.fc44.x86_64"
+
+	h.AddFile(driver.KernelInstallHook, "#!/bin/sh\n")
+	h.AddFile(driver.LegacyKernelInstallHook, "#!/bin/sh\n")
+
+	// Stock backup and installed .ko.gz module under kernel/drivers/video.
+	const stockPayload = "STOCK-FEDORA-NVIDIA-KO-BYTES"
+	h.AddFile(driver.StockBackupPath(h, h.Kernel, "620.70.04"), stockPayload)
+	h.AddSymlink(driver.LegacyStockBackupPath(h, h.Kernel), "620.70.04/nvidia.ko")
+	installedPath := "/lib/modules/" + h.Kernel + "/kernel/drivers/video/nvidia.ko.gz"
+	h.AddFile(installedPath, "PATCHED-GZIP-PLACEHOLDER")
+	h.AddFile(config.DriverBuildPath, "kernel="+h.Kernel+"\ndriver_version=620.70.04\n")
+
+	var out, errBuf bytes.Buffer
+	rc := RunUninstall(ctx, h, UninstallOptions{}, &out, &errBuf)
+	if rc != ExitOK {
+		t.Fatalf("uninstall rc=%d stdout=%s stderr=%s", rc, out.String(), errBuf.String())
+	}
+
+	if pathExists(h, driver.KernelInstallHook) {
+		t.Errorf("expected %s removed on uninstall", driver.KernelInstallHook)
+	}
+	if pathExists(h, driver.LegacyKernelInstallHook) {
+		t.Errorf("expected legacy %s removed on uninstall", driver.LegacyKernelInstallHook)
+	}
+
+	gotGZ, err := h.ReadFile(installedPath)
+	if err != nil {
+		t.Fatalf("read restored %s: %v", installedPath, err)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gotGZ))
+	if err != nil {
+		t.Fatalf("restored %s is not valid gzip: %v", installedPath, err)
+	}
+	defer gr.Close()
+	gotRaw, err := io.ReadAll(gr)
+	if err != nil || string(gotRaw) != stockPayload {
+		t.Fatalf("restored gzip payload = %q (err=%v), want %q", string(gotRaw), err, stockPayload)
 	}
 }

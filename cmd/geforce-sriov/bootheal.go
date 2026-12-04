@@ -53,7 +53,7 @@ func bootHealIfNeeded(
 	}
 
 	// Fast path: if module exists and matches the recorded SHA-256 for kver, nothing to do.
-	modPath := findModulePath(h, kver, "nvidia")
+	modPath, _ := driver.FindInstalledModule(h, kver, "nvidia")
 	if hasKernelRec && modPath != "" && rec.ModuleSHA256 != "" {
 		if sum, serr := sys.FileSHA256(h, modPath); serr == nil && sum == rec.ModuleSHA256 {
 			return false, nil
@@ -141,10 +141,7 @@ func bootHealIfNeeded(
 }
 
 func headerPackageName(kver string) string {
-	if strings.Contains(kver, "-pve") {
-		return "pve-headers-" + kver
-	}
-	return "linux-headers-" + kver
+	return driver.HeaderPackageName(kver)
 }
 
 func readBuildRecord(h sys.Host, logicalPath string) (config.BuildRecord, bool) {
@@ -157,18 +154,6 @@ func readBuildRecord(h sys.Host, logicalPath string) (config.BuildRecord, bool) 
 		return config.BuildRecord{}, false
 	}
 	return rec, true
-}
-
-func findModulePath(h sys.Host, kver, modName string) string {
-	for _, dir := range []string{"updates/dkms", "extra", "updates"} {
-		for _, ext := range []string{".ko", ".ko.zst", ".ko.xz", ".ko.gz"} {
-			p := h.RootPath("lib", "modules", kver, dir, modName+ext)
-			if fi, err := h.Stat(p); err == nil && fi.Mode().IsRegular() {
-				return p
-			}
-		}
-	}
-	return ""
 }
 
 func readModuleHWTotalVFs(h sys.Host) map[devices.BDF]int {
