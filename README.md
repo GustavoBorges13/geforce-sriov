@@ -42,7 +42,7 @@ flowchart LR
 
 ## Features
 
-- **Share one GPU across multiple VMs:** SR-IOV vGPU on Ampere, Ada, and Blackwell with up to 32 VFs via PCIe ARI, supporting stock Linux and Windows guests (including R620 Linux Wayland).
+- **Share one GPU across multiple VMs:** SR-IOV vGPU on Ampere, Ada, and Blackwell with up to 32 VFs via PCIe ARI, supporting stock Linux and Windows guests (including R620 Linux Wayland and Blackwell Windows HAGS with DLSS Frame Generation).
 - **Secure Boot and signed guest drivers:** Guest kernel drivers preserve original NVIDIA signatures with no need to disable Secure Boot or driver signature enforcement.
 - **Unlock datacenter and workstation performance on GeForce cards:** Removes artificial consumer limits out of the box, restoring 2x FP32 Tensor throughput (Ampere/Ada), full CUDA P0 memory clocks, hardware-isolated Universal MIG (R620+ Blackwell), multi-GPU BAR1 P2P, unlimited NVENC streams, workstation OpenGL acceleration, GPUDirect RDMA, and GPUDirect Storage.
 - **Flexible VRAM sizing and profiles:** Automatic VRAM scaling, mixed-size vGPUs, multi-vGPU VMs, selectable schedulers, and optional 60 FPS cap removal.
@@ -84,7 +84,7 @@ Any minor version in NVIDIA's **R580** (vGPU 19.x) or **R620** (vGPU 21.x) branc
 
 ## Quick start
 
-Download your NVIDIA vGPU software for Linux KVM `.zip` (for example `NVIDIA-GRID-Linux-KVM-620.70.04-620.73.04-621.40.zip`) into your home folder or `~/Downloads`, then:
+Download the [latest release tarball](https://github.com/noon-at-cgn/geforce-sriov/releases/latest) (verifiable with `SHA256SUMS` or `gh attestation verify`) and place your NVIDIA vGPU software for Linux KVM `.zip` (for example `NVIDIA-GRID-Linux-KVM-620.70.04-620.73.04-621.40.zip`) in your home folder or `~/Downloads`, then:
 
 ```sh
 # 1. Install geforce-sriov (release tarball ships pre-built static binary; compiles minimal C hook)
@@ -95,7 +95,7 @@ sudo make install
 sudo geforce-sriov setup
 ```
 
-Building from a git clone instead of a release tarball? Run `make && sudo make install` (requires Go 1.23+).
+`make install` also installs `gsriov` (and `gs` when no existing `gs` binary such as Ghostscript is present) as short aliases. Building from a git clone instead of a release tarball? Run `make && sudo make install` (requires Go 1.23+).
 
 Then reboot, verify, and attach a VM:
 
@@ -110,7 +110,7 @@ sudo geforce-sriov vm attach <VM>
 
 Start the VM, run `install.cmd` (Windows) or `sudo sh /mnt/linux/install.sh` (Linux) from the attached CD drive, and configure your NVIDIA license.
 
-Full walkthrough: [Getting started](docs/getting-started.md).
+Upgrading from an earlier `0.6.x` release? Unpack the new tarball, run `sudo make install && sudo geforce-sriov setup`, and reboot. Full walkthrough: [Getting started](docs/getting-started.md) | [Upgrades and uninstall](docs/upgrade-uninstall.md).
 
 ## How it works
 
