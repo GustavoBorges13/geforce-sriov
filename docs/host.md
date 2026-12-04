@@ -104,7 +104,7 @@ Several datacenter and workstation capabilities work on the host with zero extra
 | **Blackwell PCIe outbound atomics and CTO widening** | Enables Blackwell PCIe outbound atomic operations (`dc-bw-atomics`) and widens PCIe completion timeout to `260-900 ms` (`dc-bw-cto`, auto-applied on `580.178+` and mandatory on `R620+`). |
 
 > [!NOTE]
-> **GPUDirect `dma-buf` (`attr 124`) requires an open kernel module:** Linux exports `dma_buf_export` as `EXPORT_SYMBOL_GPL` only, so `dma-buf` cannot be used with NVIDIA's proprietary `nvidia.ko` (`Dual MIT/GPL` open modules are required for `dma-buf`). Closed `nvidia.ko` supports GPUDirect RDMA, GPUDirect Storage (GDS), and GDRCopy without `dma-buf`.
+> **Kernel GPL symbol rules (`dma-buf` and GDS `nvidia-fs.ko`):** Linux exports `dma_buf_export` as `EXPORT_SYMBOL_GPL` only, so `dma-buf` (`attr 124`) requires NVIDIA's `Dual MIT/GPL` open kernel modules on all kernels. Starting with Linux 6.6, the kernel also blocks `nvidia-fs.ko` (GPUDirect Storage, installed separately via NVIDIA's CUDA `nvidia-gds` package) from loading against proprietary `nvidia.ko`. On closed `nvidia.ko`, GPUDirect RDMA (`nvidia-peermem.ko`) and GDRCopy work across kernels, while kernel-mode GDS (`nvidia-fs.ko`) requires either a Linux kernel older than 6.6 or an open kernel module.
 
 To disable all surgical datacenter unlocks and return to stock behavior:
 
