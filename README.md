@@ -44,11 +44,11 @@ flowchart LR
 
 - **Share one GPU across multiple VMs:** SR-IOV vGPU on Ampere, Ada, and Blackwell with up to 32 VFs via PCIe ARI, supporting stock Linux and Windows guests (including R620 Linux Wayland).
 - **Secure Boot and signed guest drivers:** Guest kernel drivers preserve original NVIDIA signatures with no need to disable Secure Boot or driver signature enforcement.
+- **Unlock datacenter and workstation performance on GeForce cards:** Removes artificial consumer limits out of the box, restoring 2x FP32 Tensor throughput (Ampere/Ada), full CUDA P0 memory clocks, hardware-isolated Universal MIG (R620+ Blackwell), multi-GPU BAR1 P2P, unlimited NVENC streams, workstation OpenGL acceleration, GPUDirect RDMA, and GPUDirect Storage.
 - **Flexible VRAM sizing and profiles:** Automatic VRAM scaling, mixed-size vGPUs, multi-vGPU VMs, selectable schedulers, and optional 60 FPS cap removal.
 - **Optional host desktop, CUDA, and LXC containers:** Keep using the GPU on the host for console or desktop display, CUDA, NVENC, or LXC containers alongside active VMs.
 - **vGPU live migration and checkpoint/resume:** Migrate or snapshot running vGPU VMs across compatible hosts with native hardware pre-copy.
 - **Full Resizable BAR for host and VMs:** Zero-patch VF ReBAR and automatic two-tier host PF BAR1 resize, including early 256 MiB vBIOS and VRAM-modded cards.
-- **Workstation and datacenter unlocks on by default:** 2x FP32 Tensor Cores on Ampere and Ada, R620+ Blackwell Universal MIG, host BAR1 P2P, unlimited NVENC, Quadro and workstation OpenGL, and GPUDirect RDMA.
 - **Interactive setup and guest-tools ISO:** Single Go CLI for Proxmox VE, libvirt, and plain QEMU with automated Linux and Windows guest installers.
 - **Kernel-update safe and reversible:** Automatic rebuilds across kernel updates, and clean `uninstall` back to stock NVIDIA files.
 
