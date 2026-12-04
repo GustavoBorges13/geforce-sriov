@@ -1190,14 +1190,19 @@ type VFParam struct {
 const (
 	vfParamFRLKey          = "frame_rate_limiter"
 	vfParamFRLOff          = "0"
+	vfParamLinuxIntOptKey  = "linux_interrupt_optimization"
+	vfParamLinuxIntOptOn   = "1"
 	vfParamBAR1OverrideKey = "override_bar1_size"
 	vfParamBAR1OverrideOn  = "1"
 )
 
 // VFParamsForCard returns the deterministic, key-sorted list of nvidia/vgpu_params
-// entries configured for card pf.
+// entries configured for card pf. Always includes linux_interrupt_optimization=1
+// (enables Linux guest RM interrupt event FDs; ignored safely by Windows guests).
 func (c Config) VFParamsForCard(pf devices.BDF) []VFParam {
-	var params []VFParam
+	params := []VFParam{
+		{Key: vfParamLinuxIntOptKey, Value: vfParamLinuxIntOptOn},
+	}
 	if c.FRLFor(pf) == FRLOff {
 		params = append(params, VFParam{Key: vfParamFRLKey, Value: vfParamFRLOff})
 	}
@@ -1252,11 +1257,10 @@ func (c Config) FormatDefaultVGPUParams() string {
 	return strings.Join(clauses, ";")
 }
 
-// HasAnyVFParams reports whether any selected card requires vgpu_params
-// (frame_rate_cap=off or VF BAR1 ReBAR enabled).
+// HasAnyVFParams reports whether any selected card requires vgpu_params.
 func (c Config) HasAnyVFParams() bool {
 	for _, bdf := range c.BDFs {
-		if c.FRLFor(bdf) == FRLOff || c.VFBAR1Enabled(bdf) {
+		if len(c.VFParamsForCard(bdf)) > 0 {
 			return true
 		}
 	}

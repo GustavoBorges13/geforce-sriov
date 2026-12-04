@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this ARI (>4 VFs) and VF Resizable BAR mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
+
 package activate
 
 import (

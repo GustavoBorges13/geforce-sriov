@@ -270,7 +270,7 @@ func configureCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, ca
 		for idx, vf := range vfs {
 			if active, reason := IsVFActiveInVM(host, vf); active {
 				wantType := expectedVFType(cfg, c.BDF, idx)
-				if wantType != 0 || len(cardParams) > 0 {
+				if wantType != 0 || cfg.FRLFor(c.BDF) == config.FRLOff || cfg.VFBAR1Enabled(c.BDF) {
 					return exitErr(ExitRefused, "%s: refusing to modify VF while active: %s", vf, reason)
 				}
 				opts.logf("%s: skipping active VM VF (%s)", vf, reason)

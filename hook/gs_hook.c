@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 /*
  * geforce-sriov identity hook: an LD_PRELOAD ioctl wrapper for nvidia-vgpud.
  *

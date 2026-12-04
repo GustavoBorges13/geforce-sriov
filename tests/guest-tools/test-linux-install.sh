@@ -76,36 +76,82 @@ stub nvidia-uninstall <<EOF
 echo "nvidia-uninstall \$* gridd=\$(tail -n1 $t/nvidia-gridd)" >>$ev
 rm -f $t/have-driver
 EOF
+stub dkms <<EOF
+#!/bin/sh
+echo "dkms \$*" >>$ev
+[ -n "\${GS_TEST_DKMS_RC:-}" ] && exit "\$GS_TEST_DKMS_RC"
+exit 0
+EOF
 # provide: what a package manager's install brings (the build tools, the headers, the 32-bit C library)
 cat >"$t/provide" <<EOF
 mkdir -p $t/pre $t/mod/\$GS_KERNEL/build
 for b in cc make dkms python3; do printf '#!/bin/sh\n' >$t/pre/\$b; chmod +x $t/pre/\$b; done
 [ -e $t/noheaders ] || : >$t/mod/\$GS_KERNEL/build/Makefile
+for arg in "\$@"; do
+	case \$arg in
+	linux-headers-*)
+		kv=\${arg#linux-headers-}
+		[ -e $t/noheaders ] && [ "\$kv" = "\$GS_KERNEL" ] && continue
+		mkdir -p "$t/mod/\$kv/build"
+		: >"$t/mod/\$kv/build/Makefile" ;;
+	kernel-devel-*)
+		kv=\${arg#kernel-devel-}
+		[ -e $t/noheaders ] && [ "\$kv" = "\$GS_KERNEL" ] && continue
+		mkdir -p "$t/mod/\$kv/build"
+		: >"$t/mod/\$kv/build/Makefile" ;;
+	kernel-*-devel | *-headers)
+		if [ -d "\${GS_BOOT_DIR:-}" ]; then
+			for img in "\$GS_BOOT_DIR"/vmlinuz-*; do
+				[ -f "\$img" ] || continue
+				kv=\$(basename -- "\$img")
+				kv=\${kv#vmlinuz-}
+				case \$kv in *.old | *rescue* | *.bak) continue ;; esac
+				[ -e $t/noheaders ] && [ "\$kv" = "\$GS_KERNEL" ] && continue
+				mkdir -p "$t/mod/\$kv/build"
+				: >"$t/mod/\$kv/build/Makefile"
+			done
+		fi ;;
+	esac
+done
 : >$t/libc32
+EOF
+stub apt-cache <<EOF
+#!/bin/sh
+if [ "\$1" = policy ]; then
+	shift
+	[ "\$1" = "--" ] && shift
+	if [ -e $t/apt-missing ] && grep -qxF "\$1" $t/apt-missing; then
+		printf 'N: Unable to locate package %s\n' "\$1" >&2
+		exit 0
+	fi
+	printf '%s:\n  Installed: (none)\n  Candidate: 1.0-1\n' "\$1"
+	exit 0
+fi
+exit 0
 EOF
 stub apt-get <<EOF
 #!/bin/sh
 echo "apt-get \$*" >>$ev
-[ "\$1" = install ] && sh $t/provide
+[ "\$1" = install ] && sh $t/provide "\$@"
 exit 0
 EOF
 stub dnf <<EOF
 #!/bin/sh
 echo "dnf \$*" >>$ev
-[ "\$1" = install ] && sh $t/provide
+[ "\$1" = install ] && sh $t/provide "\$@"
 exit 0
 EOF
 stub zypper <<EOF
 #!/bin/sh
 echo "zypper \$*" >>$ev
-[ "\$2" = install ] && sh $t/provide
+[ "\$2" = install ] && sh $t/provide "\$@"
 exit 0
 EOF
 stub pacman <<EOF
 #!/bin/sh
 case \$1 in -Qoq) echo linux-lts; exit 0 ;; esac
 echo "pacman \$*" >>$ev
-[ "\$1" = -S ] && sh $t/provide
+[ "\$1" = -S ] && sh $t/provide "\$@"
 exit 0
 EOF
 stub dpkg <<EOF
@@ -143,14 +189,15 @@ mkdisc() {   # mkdisc <version>: the disc's nvidia/ folder with the Linux driver
 }
 export PATH=$t/bin:$PATH GS_STATE_DIR=$t/state GS_GRIDD=$t/nvidia-gridd GS_DRIVER_VERSION=999.1 GS_MODPROBE_DIR=$t/modprobe \
 	GS_XMODDIRS=$t/xnone GS_DISC_DIR=$t/disc GS_PKG=none GS_PCI_DEVICES_DIR=$t/empty \
-	GS_KERNEL=9.9.9-test GS_MODULES_DIR=$t/mod GS_PREREQ_PATH=$t/pre GS_SESSION_TYPE=tty GS_SYSMOD=$t/sysmod \
+	GS_KERNEL=9.9.9-test GS_BOOT_DIR=$t/boot GS_MODULES_DIR=$t/mod GS_PREREQ_PATH=$t/pre GS_SESSION_TYPE=tty GS_SYSMOD=$t/sysmod \
 	GS_INSTALLER_LOG=$t/nvidia-installer.log GS_USR_SRC=$t/usrsrc
 conf=$t/modprobe/nvidia-vgpu-guest.conf
 state=$t/state
 mkdir -p "$t/xnone"
 fresh() {
-	rm -rf "$conf" "$state" "$ev" "$t/disc" "$t/dm" "$t/pkgdrv" "$t/pre" "$t/mod" "$t/sysmod" "$t/noheaders" "$t"/libcuda.so.* \
+	rm -rf "$conf" "$state" "$ev" "$t/disc" "$t/dm" "$t/pkgdrv" "$t/pre" "$t/mod" "$t/boot" "$t/apt-missing" "$t/sysmod" "$t/noheaders" "$t"/libcuda.so.* \
 		"$t/license" "$t/nvidia-installer.log" "$t/usrsrc"
+	mkdir -p "$t/boot"
 	: >"$ev"
 	GS_KERNEL=9.9.9-test sh "$t/provide"
 	printf 'gridd\n' >"$t/nvidia-gridd"
@@ -566,6 +613,168 @@ env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/ou
 rc=$?
 check "no apt, dnf, zypper or pacman: the missing tools are named and nothing changes" \
 	'[ "$rc" = 1 ] && grep -q "install them with your package manager" "$t/out" && ! grep -q "^installer" "$ev"'
+
+# ---- multi-kernel headers for staged /boot/vmlinuz-* kernels (UX Gap (b))
+
+# apt: running kernel + newly staged kernel in GS_BOOT_DIR; ignores *.old, *rescue*, *.bak, non-version symlinks, and deduplicates
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/pre" "$t/mod" "$t/libc32"
+: >"$t/boot/vmlinuz-6.1.0-30-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-32-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-29-cloud-amd64.old"
+: >"$t/boot/vmlinuz-0-rescue-abcdef012345"
+: >"$t/boot/vmlinuz-6.1.0-28-cloud-amd64.bak"
+: >"$t/boot/vmlinuz-linux"
+: >"$t/boot/custom-image"
+ln -s vmlinuz-6.1.0-32-cloud-amd64 "$t/boot/vmlinuz-current"
+ln -s custom-image "$t/boot/vmlinuz-badlink"
+ln -s nonexistent-target "$t/boot/vmlinuz-dangling"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt multi-kernel: installs headers for both running and staged kernels, skips old/rescue/bak/bad symlinks without duplicates" \
+	'[ "$rc" = 0 ] &&
+	grep -q "Missing: python3, a C compiler and make, the headers of the running kernel 6.1.0-30-cloud-amd64, the headers of staged kernel 6.1.0-32-cloud-amd64, dkms, the 32-bit C library" "$t/out" &&
+	grep -qx "apt-get install -y python3 build-essential linux-headers-6.1.0-30-cloud-amd64 linux-headers-6.1.0-32-cloud-amd64 dkms libc6:i386" "$ev" &&
+	[ -f "$t/mod/6.1.0-30-cloud-amd64/build/Makefile" ] && [ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] &&
+	grep -q "^installer" "$ev"'
+
+# apt: running kernel already has headers, only staged kernel is missing headers
+fresh
+nodrv
+mkdisc 999.1
+mkdir -p "$t/mod/6.1.0-30-cloud-amd64/build"
+: >"$t/mod/6.1.0-30-cloud-amd64/build/Makefile"
+: >"$t/boot/vmlinuz-6.1.0-30-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-32-cloud-amd64"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt multi-kernel: installs only staged kernel headers when running kernel headers are already present" \
+	'[ "$rc" = 0 ] && grep -qx "apt-get install -y linux-headers-6.1.0-32-cloud-amd64" "$ev" &&
+	[ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] && grep -q "^installer" "$ev"'
+
+# apt: unavailable custom staged kernel header package warns cleanly without failing the running kernel's install
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+: >"$t/boot/vmlinuz-6.1.0-30-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-32-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-99-custom"
+printf 'linux-headers-6.1.0-99-custom\n' >"$t/apt-missing"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt multi-kernel: unavailable staged kernel header warns cleanly and installs running + available staged headers" \
+	'[ "$rc" = 0 ] &&
+	grep -q "Warning: staged kernel header package linux-headers-6.1.0-99-custom is not available in apt cache; skipping it." "$t/out" &&
+	grep -qx "apt-get install -y linux-headers-6.1.0-30-cloud-amd64 linux-headers-6.1.0-32-cloud-amd64" "$ev" &&
+	[ -f "$t/mod/6.1.0-30-cloud-amd64/build/Makefile" ] && [ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] &&
+	grep -q "^installer" "$ev"'
+
+# apt: running kernel headers missing after install while staged kernel headers succeed still exits 1 with existing guidance
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+: >"$t/noheaders"
+: >"$t/boot/vmlinuz-6.1.0-30-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-32-cloud-amd64"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt multi-kernel: missing running kernel headers still exits 1 even when staged headers succeed" \
+	'[ "$rc" = 1 ] && [ -f "$t/mod/6.1.0-32-cloud-amd64/build/Makefile" ] &&
+	grep -q "The headers of the running kernel 6.1.0-30-cloud-amd64 are still not installed" "$t/out" &&
+	grep -q "Update the system, restart the VM into the new kernel" "$t/out" && ! grep -q "^installer" "$ev"'
+
+# dnf: running + staged kernel both request kernel-devel-<kv>, rescue skipped
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+: >"$t/boot/vmlinuz-6.9.0-100.fc40.x86_64"
+: >"$t/boot/vmlinuz-6.9.0-200.fc40.x86_64"
+: >"$t/boot/vmlinuz-0-rescue-123456"
+env -u GS_DRIVER_VERSION GS_PKG=dnf GS_KERNEL=6.9.0-100.fc40.x86_64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "dnf multi-kernel: requests kernel-devel for both running and staged kernels" \
+	'[ "$rc" = 0 ] && grep -qx "dnf install -y kernel-devel-6.9.0-100.fc40.x86_64 kernel-devel-6.9.0-200.fc40.x86_64" "$ev" &&
+	grep -q "^installer" "$ev"'
+
+# zypper: deduplicates identical flavor package across two kernels while adding a distinct flavor
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+: >"$t/boot/vmlinuz-6.4.0-150600.23-default"
+: >"$t/boot/vmlinuz-6.4.0-150600.25-default"
+: >"$t/boot/vmlinuz-6.4.0-150600.25-rt"
+env -u GS_DRIVER_VERSION GS_PKG=zypper GS_KERNEL=6.4.0-150600.23-default sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "zypper multi-kernel: deduplicates flavor header packages across staged kernels" \
+	'[ "$rc" = 0 ] && grep -qx "zypper -n install kernel-default-devel kernel-rt-devel" "$ev" &&
+	grep -q "^installer" "$ev"'
+
+# ---- staged-kernel DKMS autoinstall after NVIDIA's .run installer
+
+# staged kernel with headers installed gets dkms autoinstall AFTER the installer (and before update-initramfs);
+# running kernel ($kver) and a staged kernel missing $moddir/$kv/build/Makefile are skipped
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/mod"
+mkdir -p "$t/usrsrc/nvidia-999.1"
+printf '#!/bin/sh\n' >"$t/usrsrc/nvidia-999.1/pahole.sh"
+chmod 0644 "$t/usrsrc/nvidia-999.1/pahole.sh"
+: >"$t/boot/vmlinuz-6.1.0-30-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-32-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-99-custom"
+printf 'linux-headers-6.1.0-99-custom\n' >"$t/apt-missing"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "staged kernel DKMS: runs dkms autoinstall for staged kernel after installer, skips running kernel and missing headers" \
+	'[ "$rc" = 0 ] &&
+	grep -qx "dkms autoinstall -k 6.1.0-32-cloud-amd64" "$ev" &&
+	! grep -q "dkms autoinstall -k 6.1.0-30-cloud-amd64" "$ev" &&
+	! grep -q "dkms autoinstall -k 6.1.0-99-custom" "$ev" &&
+	[ "$(grep -n "^installer NVIDIA-Linux-x86_64-999.1-grid.run" "$ev" | cut -d: -f1)" -lt "$(grep -n "^dkms autoinstall -k 6.1.0-32-cloud-amd64$" "$ev" | cut -d: -f1)" ] &&
+	[ "$(grep -n "^dkms autoinstall -k 6.1.0-32-cloud-amd64$" "$ev" | cut -d: -f1)" -lt "$(grep -n "^update-initramfs -u -k all$" "$ev" | cut -d: -f1)" ] &&
+	[ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] &&
+	grep -q "Building DKMS modules for staged kernel 6.1.0-32-cloud-amd64: dkms autoinstall -k 6.1.0-32-cloud-amd64" "$t/out" &&
+	grep -q "DKMS modules built for staged kernel 6.1.0-32-cloud-amd64" "$t/out"'
+
+# second run (driver already installed, action=patch): does not re-run dkms autoinstall for staged kernels
+: >"$ev"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "staged kernel DKMS: second run (already installed) does not re-run dkms autoinstall" \
+	'[ "$rc" = 0 ] && ! grep -q "^dkms " "$ev"'
+
+# replace path (--existing=replace): runs dkms autoinstall for staged kernel after installer
+: >"$ev"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.1.0-30-cloud-amd64 sh "$t/tools/linux/install.sh" --yes --existing=replace </dev/null >"$t/out" 2>&1
+rc=$?
+check "staged kernel DKMS: --existing=replace also runs dkms autoinstall for staged kernel after installer" \
+	'[ "$rc" = 0 ] &&
+	grep -qx "dkms autoinstall -k 6.1.0-32-cloud-amd64" "$ev" &&
+	[ "$(grep -n "^installer NVIDIA-Linux-x86_64-999.1-grid.run" "$ev" | cut -d: -f1)" -lt "$(grep -n "^dkms autoinstall -k 6.1.0-32-cloud-amd64$" "$ev" | cut -d: -f1)" ]'
+
+# failed dkms autoinstall for a staged kernel: non-fatal warning with sudo dkms autoinstall guidance, running kernel install succeeds
+fresh
+nodrv
+mkdisc 999.1
+mkdir -p "$t/mod/6.1.0-30-cloud-amd64/build" "$t/mod/6.1.0-32-cloud-amd64/build"
+: >"$t/mod/6.1.0-30-cloud-amd64/build/Makefile"
+: >"$t/mod/6.1.0-32-cloud-amd64/build/Makefile"
+: >"$t/boot/vmlinuz-6.1.0-30-cloud-amd64"
+: >"$t/boot/vmlinuz-6.1.0-32-cloud-amd64"
+env -u GS_DRIVER_VERSION GS_KERNEL=6.1.0-30-cloud-amd64 GS_TEST_DKMS_RC=1 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "staged kernel DKMS: failed dkms autoinstall warns cleanly without aborting the running kernel install" \
+	'[ "$rc" = 0 ] &&
+	grep -qx "dkms autoinstall -k 6.1.0-32-cloud-amd64" "$ev" &&
+	grep -q "Warning: dkms autoinstall -k 6.1.0-32-cloud-amd64 failed; after rebooting into 6.1.0-32-cloud-amd64, run .sudo dkms autoinstall." "$t/out" &&
+	[ -f "$conf" ] && patched "$t/nvidia-gridd"'
 
 # ---- the desktop
 

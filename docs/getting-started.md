@@ -28,7 +28,7 @@ Check these before you start:
 | **BIOS / UEFI** | Enable **VT-d** (Intel) or **AMD-Vi** (AMD), plus **Above 4G Decoding**. Disable Secure Boot unless you sign DKMS modules yourself |
 | **IOMMU active** | `ls /sys/kernel/iommu_groups` shows numbered directories |
 | **No open drivers** | `lsmod \| grep -E 'nouveau\|nova'` returns empty |
-| **Build tools** | Go 1.23+, `gcc`, `make`, `dkms`, `pciutils`, kernel headers, plus `genisoimage` or `xorriso` (for building the guest-tools ISO) |
+| **Build tools** | `gcc`, `make`, `dkms`, `pciutils`, kernel headers, plus `genisoimage` or `xorriso` (for building the guest-tools ISO). Go 1.23+ is only required when building from source |
 | **Remote access** | Working SSH access and a way to hard power-cycle the host (IPMI, smart plug, or physical button) |
 
 ### Install host packages
@@ -36,12 +36,12 @@ Check these before you start:
 **Proxmox VE:**
 
 ```sh
-apt install pve-nvidia-vgpu-helper make pciutils golang-go
+apt install pve-nvidia-vgpu-helper make pciutils
 pve-nvidia-vgpu-helper setup
 reboot
 ```
 
-`pve-nvidia-vgpu-helper setup` installs `dkms`, `gcc`, `libc6-dev`, and `proxmox-default-headers`, and blacklists `nouveau`, `nova`, and `nova_core`. If Debian's packaged `golang-go` is older than 1.23, install Go 1.23+ from [go.dev/dl](https://go.dev/dl/).
+`pve-nvidia-vgpu-helper setup` installs `dkms`, `gcc`, `libc6-dev`, and `proxmox-default-headers`, and blacklists `nouveau`, `nova`, and `nova_core`. Release tarballs include the pre-built static `linux/amd64` `geforce-sriov` binary, so Go is not required on the host; install Go 1.23+ from [go.dev/dl](https://go.dev/dl/) only when building from source.
 
 **Debian / Ubuntu:**
 
@@ -49,7 +49,7 @@ reboot
 sudo apt install build-essential dkms pciutils genisoimage linux-headers-$(uname -r)
 ```
 
-**Fedora / Arch:** install `gcc`, `make`, `dkms`, `pciutils`, `xorriso`, `golang` (1.23+), and your kernel headers (`kernel-devel` or `linux-headers`).
+**Fedora / Arch:** install `gcc`, `make`, `dkms`, `pciutils`, `xorriso`, and your kernel headers (`kernel-devel` or `linux-headers`). Add `golang` (1.23+) only when building from source.
 
 If `nouveau` or `nova` is loaded on a non-Proxmox host, blacklist them and reboot:
 
@@ -80,19 +80,18 @@ Any minor build in the **R580** (19.x) or **R620** (21.x) branch is accepted. Al
 
 ## Build and install
 
-Download `geforce-sriov-0.6.0.tar.gz` from [Releases](https://github.com/noon-at-cgn/geforce-sriov/releases/latest), verify its SHA-256 against the release notes, then build and install:
+Download `geforce-sriov-0.6.1.tar.gz` and `SHA256SUMS` from [Releases](https://github.com/noon-at-cgn/geforce-sriov/releases/latest), verify the archive with `sha256sum -c SHA256SUMS` (or `gh attestation verify geforce-sriov-0.6.1.tar.gz -R noon-at-cgn/geforce-sriov`), then install:
 
 ```sh
-sha256sum geforce-sriov-0.6.0.tar.gz
-tar xzf geforce-sriov-0.6.0.tar.gz
-cd geforce-sriov-0.6.0
-make
+sha256sum -c SHA256SUMS
+tar xzf geforce-sriov-0.6.1.tar.gz
+cd geforce-sriov-0.6.1
 sudo make install
 ```
 
-`make` compiles the single static Go binary (`build/geforce-sriov`) and the minimal C identity hook (`hook/libgeforce_sriov.so`). `sudo make install` installs them under `/usr/local/` along with the DKMS PCI helper source, guest-tools files, and the `gsriov` short alias (plus `gs` when no existing `gs` binary such as Ghostscript is present).
+Release tarballs include the pre-built static `linux/amd64` `geforce-sriov` binary (built by GitHub Actions with SLSA build provenance), so `sudo make install` does not require Go on the host; it compiles only the minimal C identity hook (`hook/libgeforce_sriov.so`) with host `gcc` and installs everything under `/usr/local/` along with the DKMS PCI helper source, guest-tools files, and the `gsriov` short alias (plus `gs` when no existing `gs` binary such as Ghostscript is present). To rebuild the Go binary from source (or from a git clone with Go 1.23+), run `make clean && make && sudo make install`.
 
-Upgrading from 0.5.x? Uninstall 0.5.x first, reboot, then install 0.6.0. See [Upgrades and uninstall](upgrade-uninstall.md).
+Upgrading from 0.5.x? Uninstall 0.5.x first, reboot, then install 0.6.x. See [Upgrades and uninstall](upgrade-uninstall.md).
 
 ## Run setup
 
@@ -180,7 +179,7 @@ What the guest tools do (asking before each step, or unattended with `--yes` / `
 1. **Install NVIDIA's vGPU guest driver** from the disc (proprietary kernel module on Linux; stock installer on Windows).
 2. **Write required guest settings:** `RMSetVgpuGspPluginOffloadMode=0` on Ada and Blackwell guests, plus `Rm4598628=0xbf5ae9c6` on Blackwell (or mixed/pre-attach) Linux guests (Ampere-only guests skip unnecessary offload overrides and binary patches; Ada-only Linux guests omit `Rm4598628`; Windows never uses `Rm4598628`).
 3. **Patch user-space guest files:** patches `nvidia-gridd`, `libcuda`, `libnvidia-opencl`, and `nvidia_drv.so` on Ada/Blackwell Linux guests, and `nvxdapix.dll` on R580 Ada/Blackwell Windows guests (R620 Windows and Ampere-only guests need zero binary file edits).
-4. **Windows R620 Blackwell HAGS:** disables hardware-accelerated GPU scheduling (`HwSchMode=1`) and sets `RmDisableVgpuHwsBypass=1` on 21.x Blackwell guests (both standard and MIG-backed profiles) to prevent hardware-scheduled 3D/WGL faults while keeping CUDA working on CPU-RM hosts.
+4. **Windows R620 Blackwell HAGS and DLSS Frame Generation:** enables Hardware-Accelerated GPU Scheduling (`HwSchMode=2`) and sets `RmDisableVgpuHwsBypass=1` on 21.x Blackwell guests (both standard and MIG-backed profiles), backed by host `gs_gb20x_gfxp_wfi=1`, enabling DLSS Frame Generation and Multi Frame Generation while keeping 3D/WGL and CUDA working on CPU-RM hosts.
 5. **Windows stability guards:** offers to turn off Fast Startup and block Windows Update from overwriting the vGPU driver.
 
 Restart the VM when prompted, then verify:

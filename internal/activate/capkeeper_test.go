@@ -106,7 +106,7 @@ func TestCapkeeper_Defect2B_TypeAutoPreservesTypedVFAndAppliesParams(t *testing.
 	if got, _ := sys.ReadTrimmed(rh, "/sys/bus/pci/devices/0000:04:00.2/nvidia/current_vgpu_type"); got != "1525" {
 		t.Fatalf("VF0 must keep type 1525, got %q", got)
 	}
-	if raw, _ := rh.ReadFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,override_bar1_size=1\n" {
+	if raw, _ := rh.ReadFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
 		t.Fatalf("VF0 expected vgpu_params applied, got %q", string(raw))
 	}
 }
@@ -206,7 +206,7 @@ func TestCapkeeper_SingleVFAssignErrorWarnsAndContinues(t *testing.T) {
 	if got, _ := sys.ReadTrimmed(rh, "/sys/bus/pci/devices/0000:04:00.3/nvidia/current_vgpu_type"); got != "1525" {
 		t.Fatalf("expected VF1 restored to 1525 despite VF0 error, got %q", got)
 	}
-	if raw, _ := rh.ReadFile("/sys/bus/pci/devices/0000:04:00.3/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,override_bar1_size=1\n" {
+	if raw, _ := rh.ReadFile("/sys/bus/pci/devices/0000:04:00.3/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
 		t.Fatalf("expected VF1 vgpu_params applied despite VF0 error, got %q", string(raw))
 	}
 

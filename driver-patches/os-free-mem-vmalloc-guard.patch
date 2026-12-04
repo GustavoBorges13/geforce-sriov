@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 # geforce-sriov: defense-in-depth vmalloc guard in nvidia/os-interface.c (os_free_mem).
 #
 # Valid vmalloc blocks allocated by os_alloc_mem() carry VMALLOC_ALLOCATION_SIZE_FLAG

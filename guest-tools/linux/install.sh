@@ -11,15 +11,16 @@
 #     installed: [r]eplace (default when the versions differ), [p]atch it (default when they are equal; no question
 #     when it is already patched) or [s]kip; --existing chooses without a question. Replace puts the saved originals
 #     back, removes the installed driver (with the package manager when a package installed it, else nvidia-uninstall)
-#     and installs the source. Before NVIDIA's installer runs, missing prerequisites (C compiler, make, the running
-#     kernel's headers, dkms, the 32-bit C library, python3) are installed with apt, dnf, zypper or pacman after one
+#     and installs the source. Before NVIDIA's installer runs, missing prerequisites (C compiler, make, the headers of
+#     the running and staged kernels, dkms, the 32-bit C library, python3) are installed with apt, dnf, zypper or pacman after one
 #     confirmation that lists the packages, and a running desktop is stopped after one confirmation and started again
 #     afterwards. NVIDIA's installer runs with --silent --kernel-module-type=proprietary (NVIDIA's open kernel module
 #     cannot work with this host): it registers the module with DKMS when dkms is installed and puts the 32-bit
 #     libraries in the folder of the 32-bit C library. An installed open kernel module is replaced with the disc's
 #     driver (the default, also with --yes); without a driver on the disc, or with patch or skip, the run stops (exit 1).
 #     When NVIDIA's installer fails on a kernel header the guest kernel no longer has, the message says which kernel
-#     to use. With the driver in place, the execute bit NVIDIA's installer leaves off its DKMS source's pahole.sh is set.
+#     to use. With the driver in place, the execute bit NVIDIA's installer leaves off its DKMS source's pahole.sh is set,
+#     and dkms autoinstall is run for any staged kernels whose headers are installed.
 #  2. Every driver file is checked against driver-rows.tsv before anything changes. A file that does not hold the code
 #     of its rows (a newer build) is skipped with a warning and stays as it is; when one holds it but not as the rows
 #     expect, nothing changes (all or nothing).
@@ -35,7 +36,7 @@
 # Exit: 0 done (also when the guest tools do not recognize the driver version and have nothing to apply), 1 failed,
 # 2 usage; NVIDIA's installer's exit code when it fails.
 # Test overrides: GS_MODPROBE_DIR, GS_DISC_DIR, GS_PCI_DEVICES_DIR, GS_PCI_IDS,
-# GS_PKG (apt, dnf, zypper, pacman or none), GS_KERNEL, GS_MODULES_DIR, GS_PREREQ_PATH (where the build tools are
+# GS_PKG (apt, dnf, zypper, pacman or none), GS_KERNEL, GS_BOOT_DIR, GS_MODULES_DIR, GS_PREREQ_PATH (where the build tools are
 # looked up), GS_SESSION_TYPE, GS_SYSMOD, GS_INSTALLER_LOG, GS_USR_SRC, and those of driver-files.sh.
 set -u
 PATH=$PATH:/usr/sbin:/sbin   # update-initramfs and ldconfig, also when root's PATH lacks them (Debian's su)
@@ -44,6 +45,7 @@ conf=${GS_MODPROBE_DIR:-/etc/modprobe.d}/nvidia-vgpu-guest.conf
 disc=${GS_DISC_DIR:-$here/../nvidia}
 state=${GS_STATE_DIR:-/var/lib/geforce-sriov/driver-file}
 kver=${GS_KERNEL:-$(uname -r)}
+bootdir=${GS_BOOT_DIR:-/boot}
 moddir=${GS_MODULES_DIR:-/lib/modules}
 ilog=${GS_INSTALLER_LOG:-/var/log/nvidia-installer.log}
 usrsrc=${GS_USR_SRC:-/usr/src}
@@ -198,11 +200,98 @@ pkg_family() {
 have() { (PATH=${GS_PREREQ_PATH:-$PATH}; command -v "$1") >/dev/null 2>&1; }
 has_libc32() { ldconfig -p 2>/dev/null | awk '$1 == "libc.so.6" && $2 == "(libc6)" { f = 1 } END { exit !f }'; }
 
-# missing_prereqs <driver>: sets miss (what is missing, for people) and pkgs (the packages of $fam that provide it).
+# target_kernels: deduplicated kernel versions to ensure headers for: running kernel ($kver) first,
+# followed by staged kernels found under ${GS_BOOT_DIR:-/boot}/vmlinuz-*.
+target_kernels() {
+	{
+		printf '%s\n' "$kver"
+		if [ -d "$bootdir" ]; then
+			for img in "$bootdir"/vmlinuz-*; do
+				[ -e "$img" ] || continue
+				bname=$(basename -- "$img")
+				case $bname in *.old | *rescue* | *.bak) continue ;; esac
+				if [ -L "$img" ]; then
+					target=$(readlink -f -- "$img" 2>/dev/null) || continue
+					[ -f "$target" ] || continue
+					bname=$(basename -- "$target")
+					case $bname in vmlinuz-*) ;; *) continue ;; esac
+					case $bname in *.old | *rescue* | *.bak) continue ;; esac
+				elif [ ! -f "$img" ]; then
+					continue
+				fi
+				kv=${bname#vmlinuz-}
+				case $kv in
+				'' | *[!A-Za-z0-9._+-]*) continue ;;
+				[0-9]*.*) printf '%s\n' "$kv" ;;
+				esac
+			done
+		fi
+	} | awk 'NF && !seen[$0]++'
+}
+
+# build_staged_dkms: after NVIDIA's installer registers its DKMS module for the running kernel ($kver),
+# build DKMS modules for any staged kernels whose headers are installed.
+build_staged_dkms() {
+	command -v dkms >/dev/null 2>&1 || return 0
+	for kv in $(target_kernels); do
+		[ "$kv" = "$kver" ] && continue
+		[ -f "$moddir/$kv/build/Makefile" ] || continue
+		note "Building DKMS modules for staged kernel $kv: dkms autoinstall -k $kv"
+		if dkms autoinstall -k "$kv"; then
+			add applied "DKMS modules built for staged kernel $kv"
+		else
+			note "Warning: dkms autoinstall -k $kv failed; after rebooting into $kv, run 'sudo dkms autoinstall'."
+			add notes "DKMS build for staged kernel $kv failed: after rebooting into $kv, run 'sudo dkms autoinstall'"
+		fi
+	done
+	return 0
+}
+
+kernel_header_pkg() {
+	case $fam in
+	apt) printf 'linux-headers-%s\n' "$1" ;;
+	dnf) printf 'kernel-devel-%s\n' "$1" ;;
+	zypper) printf 'kernel-%s-devel\n' "${1##*-}" ;;   # the kernel flavour: 6.4.0-150600.23-default -> kernel-default-devel
+	pacman) printf '%s-headers\n' "$(pacman -Qoq -- "$moddir/$1/vmlinuz" 2>/dev/null || echo linux)" ;;
+	*) printf '%s\n' - ;;
+	esac
+}
+
+apt_pkg_available() {
+	command -v apt-cache >/dev/null 2>&1 || return 0
+	cand=$(LC_ALL=C apt-cache policy -- "$1" 2>/dev/null | awk '/^[[:space:]]*Candidate:/ { print $2; exit }')
+	[ -n "$cand" ] && [ "$cand" != "(none)" ]
+}
+
+# missing_prereqs <driver>: sets miss (what is missing, for people) and pkgs (the packages of $fam that provide it),
+# plus req_miss/staged_miss and req_pkgs/staged_pkgs separating running-kernel/required items from extra staged kernels.
 # python3 always (the driver file step needs it); with <driver> 1 also what NVIDIA's installer needs.
 missing_prereqs() {
-	miss='' pkgs='' i386=0
-	need() { miss="$miss${miss:+, }$1"; pkgs="$pkgs $2"; }
+	miss='' req_miss='' staged_miss='' pkgs='' req_pkgs='' staged_pkgs='' i386=0
+	add_pkg() {
+		# shellcheck disable=SC2086
+		for _p in $1; do
+			case " $pkgs " in *" $_p "*) ;; *) pkgs="$pkgs $_p" ;; esac
+		done
+	}
+	need() {
+		miss="$miss${miss:+, }$1"
+		req_miss="$req_miss${req_miss:+, }$1"
+		add_pkg "$2"
+		# shellcheck disable=SC2086
+		for _p in $2; do
+			case " $req_pkgs " in *" $_p "*) ;; *) req_pkgs="$req_pkgs $_p" ;; esac
+		done
+	}
+	need_staged() {
+		miss="$miss${miss:+, }$1"
+		staged_miss="$staged_miss${staged_miss:+, }$1"
+		add_pkg "$2"
+		# shellcheck disable=SC2086
+		for _p in $2; do
+			case " $req_pkgs $staged_pkgs " in *" $_p "*) ;; *) staged_pkgs="$staged_pkgs $_p" ;; esac
+		done
+	}
 	if ! have python3; then
 		case $fam in pacman) need python3 python ;; *) need python3 python3 ;; esac
 	fi
@@ -211,16 +300,15 @@ missing_prereqs() {
 		case $fam in apt) need "a C compiler and make" build-essential ;; pacman) need "a C compiler and make" base-devel ;;
 		*) need "a C compiler and make" "gcc make" ;; esac
 	fi
-	if [ ! -f "$moddir/$kver/build/Makefile" ]; then
-		case $fam in
-		apt) h=linux-headers-$kver ;;
-		dnf) h=kernel-devel-$kver ;;
-		zypper) h=kernel-${kver##*-}-devel ;;   # the kernel flavour: 6.4.0-150600.23-default -> kernel-default-devel
-		pacman) h=$(pacman -Qoq -- "$moddir/$kver/vmlinuz" 2>/dev/null || echo linux)-headers ;;
-		*) h=- ;;
-		esac
-		need "the headers of the running kernel $kver" "$h"
-	fi
+	for kv in $(target_kernels); do
+		[ -f "$moddir/$kv/build/Makefile" ] && continue
+		h=$(kernel_header_pkg "$kv")
+		if [ "$kv" = "$kver" ]; then
+			need "the headers of the running kernel $kv" "$h"
+		else
+			need_staged "the headers of staged kernel $kv" "$h"
+		fi
+	done
 	have dkms || need dkms dkms
 	if ! has_libc32; then
 		case $fam in
@@ -244,12 +332,27 @@ pm_line() {   # the commands pm_install runs, for the question
 }
 
 pm_install() {
+	installed_pkgs=''
 	# shellcheck disable=SC2086
 	case $fam in
-	apt) { [ "$i386" = 0 ] || dpkg --add-architecture i386; } && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs ;;
-	dnf) dnf install -y $pkgs ;;
-	zypper) zypper -n install $pkgs ;;
-	pacman) pacman -S --needed --noconfirm $pkgs ;;
+	apt)
+		{ [ "$i386" = 0 ] || dpkg --add-architecture i386; } && apt-get update || return 1
+		for p in $pkgs; do
+			case " $staged_pkgs " in
+			*" $p "*)
+				if ! apt_pkg_available "$p"; then
+					note "Warning: staged kernel header package $p is not available in apt cache; skipping it."
+					add notes "staged kernel header package $p is not available in apt cache (skipped)"
+					continue
+				fi ;;
+			esac
+			installed_pkgs="$installed_pkgs $p"
+		done
+		[ -n "$installed_pkgs" ] || return 0
+		DEBIAN_FRONTEND=noninteractive apt-get install -y $installed_pkgs ;;
+	dnf) installed_pkgs=$pkgs; dnf install -y $pkgs ;;
+	zypper) installed_pkgs=$pkgs; zypper -n install $pkgs ;;
+	pacman) installed_pkgs=$pkgs; pacman -S --needed --noconfirm $pkgs ;;
 	esac
 }
 
@@ -261,6 +364,11 @@ prerequisites() {
 	note "Step: prerequisites"
 	note "Missing: $miss."
 	if [ "$fam" = none ]; then
+		if [ -z "$req_miss" ]; then
+			note "Warning: no apt, dnf, zypper or pacman found; staged kernel headers are missing ($staged_miss). Continuing with the running kernel $kver."
+			add notes "staged kernel headers missing: $staged_miss"
+			return 0
+		fi
 		note "No apt, dnf, zypper or pacman found: install them with your package manager, then run this again. Nothing was changed."
 		return 1
 	fi
@@ -268,14 +376,19 @@ prerequisites() {
 	note "Runs: $(pm_line)"
 	yn "Install them now?" || { note "Install them yourself, then run this again. Nothing was changed."; return 1; }
 	pm_install || { note "Installing the packages failed (see above). Nothing else was changed."; return 1; }
-	add applied "packages installed:$pkgs"
+	[ -z "$installed_pkgs" ] || add applied "packages installed:$installed_pkgs"
 	missing_prereqs "$1"
 	[ -n "$miss" ] || return 0
-	case $miss in
+	if [ -z "$req_miss" ]; then
+		note "Warning: staged kernel headers are still missing ($staged_miss); continuing with the running kernel $kver."
+		add notes "staged kernel headers still missing: $staged_miss"
+		return 0
+	fi
+	case $req_miss in
 	*"headers of the running kernel"*)
 		note "The headers of the running kernel $kver are still not installed: the package manager offers only those of a newer kernel."
 		note "Update the system, restart the VM into the new kernel, then run this again." ;;
-	*) note "Still missing: $miss. Install them yourself, then run this again." ;;
+	*) note "Still missing: $req_miss. Install them yourself, then run this again." ;;
 	esac
 	return 1
 }
@@ -537,6 +650,9 @@ if [ "$un" = 0 ] && [ "$action" != skip ]; then
 	if [ -f "$f" ] && [ ! -x "$f" ]; then
 		chmod a+x -- "$f" || die "cannot make $f executable"
 		add applied "NVIDIA's DKMS source: pahole.sh made executable (NVIDIA's installer leaves it 0644; kernels with BTF headers fail the module rebuild without it)"
+	fi
+	if [ "$action" = install ] || [ "$action" = replace ]; then
+		build_staged_dkms
 	fi
 fi
 

@@ -40,6 +40,8 @@ var systemdUnitsToRemove = []string{
 
 var systemdDropInsToRemove = []string{
 	"/etc/systemd/system/nvidia-vgpud.service.d/geforce-sriov.conf",
+	"/etc/systemd/system/nvidia-vgpu-mgr.service.d/geforce-sriov.conf",
+	"/etc/systemd/system/nvidia-xid-logd.service.d/geforce-sriov.conf",
 	"/etc/systemd/system/display-manager.service.d/geforce-sriov.conf",
 	"/etc/systemd/system/pve-guests.service.d/geforce-sriov.conf",
 	"/etc/systemd/system/libvirt-guests.service.d/geforce-sriov.conf",
@@ -116,9 +118,10 @@ func RunUninstall(ctx context.Context, h sys.Host, opts UninstallOptions, stdout
 
 	// 1. Optional live unload (--unload): refuse if ANY running VM holds a VF.
 	deferredUnload := false
+	probeFailedUnload := false
 	if opts.Unload {
 		var rc int
-		rc, deferredUnload = unloadLiveSRIOV(ctx, h, cfg, opts, stdout, stderr)
+		rc, deferredUnload, probeFailedUnload = unloadLiveSRIOV(ctx, h, cfg, opts, stdout, stderr)
 		if rc != ExitOK {
 			return rc
 		}
@@ -310,7 +313,9 @@ func RunUninstall(ctx context.Context, h sys.Host, opts UninstallOptions, stdout
 	}
 
 	fmt.Fprintln(stdout, "Uninstall complete.")
-	if !opts.DryRun && (!opts.Unload || deferredUnload) && (moduleLoaded(h, "nvidia") || moduleLoaded(h, "geforce_sriov")) {
+	if !opts.DryRun && probeFailedUnload {
+		fmt.Fprintln(stdout, "Note: a GPU failed probe-time initialization (RmInitAdapter/-EIO) on this boot; live module unload was skipped to prevent a kernel Oops. Perform a cold reboot to finish returning to the stock driver.")
+	} else if !opts.DryRun && (!opts.Unload || deferredUnload) && (moduleLoaded(h, "nvidia") || moduleLoaded(h, "geforce_sriov")) {
 		fmt.Fprintln(stdout, "Note: nvidia is still loaded; run 'sudo reboot' to finish returning to the stock driver.")
 	}
 	fmt.Fprintf(stdout, "Preserved %s, %s, and %s.\n",
@@ -320,7 +325,33 @@ func RunUninstall(ctx context.Context, h sys.Host, opts UninstallOptions, stdout
 	return ExitOK
 }
 
-func unloadLiveSRIOV(ctx context.Context, h sys.Host, cfg config.Config, opts UninstallOptions, stdout, stderr io.Writer) (int, bool) {
+// DetectFailedNVIDIAProbe inspects the current boot's kernel ring buffer (dmesg)
+// for probe-time RmInitAdapter or -EIO GPU initialization failures while nvidia
+// is loaded. Unloading nvidia after a failed probe dereferences unmapped adapter
+// memory inside nv_shutdown_adapter and triggers a kernel page-fault Oops.
+func DetectFailedNVIDIAProbe(ctx context.Context, h sys.Host) (bool, string) {
+	if !moduleLoaded(h, "nvidia") {
+		return false, ""
+	}
+	res, err := h.Run(ctx, "dmesg")
+	if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) == "" {
+		return false, ""
+	}
+	for _, raw := range strings.Split(res.Stdout, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "RmInitAdapter failed") ||
+			strings.Contains(line, "open returning -EIO") ||
+			strings.Contains(line, "GPU failed probe-time init") {
+			return true, line
+		}
+	}
+	return false, ""
+}
+
+func unloadLiveSRIOV(ctx context.Context, h sys.Host, cfg config.Config, opts UninstallOptions, stdout, stderr io.Writer) (int, bool, bool) {
 	// Collect every PF with active VFs (selected or discovered).
 	pfsMap := make(map[devices.BDF]bool)
 	for _, b := range cfg.BDFs {
@@ -342,8 +373,18 @@ func unloadLiveSRIOV(ctx context.Context, h sys.Host, cfg config.Config, opts Un
 		for _, vf := range activate.ListVFs(h, pf) {
 			if active, reason := activate.IsVFActiveInVM(h, vf); active {
 				fmt.Fprintf(stderr, "geforce-sriov uninstall: refused (--unload): %s; stop running VMs first\n", reason)
-				return ExitRefused, false
+				return ExitRefused, false, false
 			}
+		}
+	}
+
+	// Safety check: if any bound GPU failed probe-time RmInitAdapter (-EIO) on
+	// this boot, refuse live module unload to avoid a kernel Oops in
+	// nv_shutdown_adapter, complete safe on-disk restore, and prompt a cold reboot.
+	if !opts.DryRun {
+		if failed, detail := DetectFailedNVIDIAProbe(ctx, h); failed {
+			fmt.Fprintf(stderr, "geforce-sriov uninstall: warning: detected failed NVIDIA GPU probe on this boot (%s); refusing live rmmod/modprobe -r to prevent a kernel Oops (completing safe on-disk restore; cold reboot required)\n", detail)
+			return ExitOK, true, true
 		}
 	}
 
@@ -403,7 +444,7 @@ func unloadLiveSRIOV(ctx context.Context, h sys.Host, cfg config.Config, opts Un
 			}
 		}
 	}
-	return ExitOK, deferredUnload
+	return ExitOK, deferredUnload, false
 }
 
 func nonEmptySlice(s string) []string {

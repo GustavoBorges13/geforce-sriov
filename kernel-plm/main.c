@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 /*
  * geforce_sriov_plm: Minimal one-shot SEC2 Booter PLM unlock helper for
  * Ampere (GA102..GA107) and Ada (AD102..AD107) GPUs.
@@ -202,4 +204,4 @@ module_exit(geforce_sriov_plm_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("geforce-sriov contributors (adapted from Zagitta/gpu-unlock)");
 MODULE_DESCRIPTION("One-shot Ampere/Ada SEC2 Booter PLM unlock helper for geforce-sriov");
-MODULE_VERSION("0.6.0");
+MODULE_VERSION("0.6.1");

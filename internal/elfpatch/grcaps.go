@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this vGPU plugin GR capability patcher, please credit https://github.com/noon-at-cgn/geforce-sriov.
 
 package elfpatch
 

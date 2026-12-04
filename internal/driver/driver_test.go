@@ -232,7 +232,7 @@ func TestObs1_FastPathAlwaysRepairsMissingModprobe(t *testing.T) {
 
 	// Verify modprobe.d files created on first run (D-DEFAULT-DC-WS defaults dc_unlocks=on, p2p=on, vf_bar1=auto).
 	wantNVConf := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine +
-		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=override_bar1_size=1;0000:04:00.0=override_bar1_size=1\"\n"
+		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=linux_interrupt_optimization=1,override_bar1_size=1\"\n"
 	nvConf, err := fh.ReadFile(ModprobeNvidiaPath)
 	if err != nil || string(nvConf) != wantNVConf {
 		t.Fatalf("geforce-sriov-nvidia.conf = %q (err=%v)", string(nvConf), err)
@@ -1051,6 +1051,20 @@ const sampleNVC = "" +
 	"static void __exit nvidia_exit_module(void)\n" +
 	"{\n" +
 	"}\n" +
+	"\n" +
+	"int\n" +
+	"nvidia_ioctl(\n" +
+	"    struct inode *inode,\n" +
+	"    struct file *file,\n" +
+	"    unsigned int cmd,\n" +
+	"    unsigned long i_arg)\n" +
+	"{\n" +
+	"        goto done;\n" +
+	"    }\n" +
+	"\n" +
+	"    switch (arg_cmd)\n" +
+	"    {\n" +
+	"        case NV_ESC_QUERY_DEVICE_INTR:\n" +
 	"        case NV_ESC_CHECK_VERSION_STR:\n" +
 	"        {\n" +
 	"            NV_CTL_DEVICE_ONLY(nv);\n" +
@@ -1596,6 +1610,10 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded cprm-nostall-nvc.patch: %v", err)
 	}
+	hagsGFXPWFIPatchV1, err := defaultSourcePatchReader("hags-gb20x-gfxp-wfi.patch")
+	if err != nil {
+		t.Fatalf("read embedded hags-gb20x-gfxp-wfi.patch: %v", err)
+	}
 	osFreeMemPatchV1, err := defaultSourcePatchReader("os-free-mem-vmalloc-guard.patch")
 	if err != nil {
 		t.Fatalf("read embedded os-free-mem-vmalloc-guard.patch: %v", err)
@@ -1609,6 +1627,7 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 		"client-accept.patch":             clientPatchV1,
 		"gpu-allow.patch":                 gpuAllowPatchV1,
 		"cprm-nostall-nvc.patch":          openCPatchV1,
+		"hags-gb20x-gfxp-wfi.patch":       hagsGFXPWFIPatchV1,
 		"os-free-mem-vmalloc-guard.patch": osFreeMemPatchV1,
 		"vgpu-vfio-default-params.patch":  vgpuVFIOPatchV1,
 	}
@@ -1629,6 +1648,12 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 		t.Fatalf("changing gpu-allow.patch did not change patchset_sha256")
 	}
 	patches["gpu-allow.patch"] = gpuAllowPatchV1
+	patches["hags-gb20x-gfxp-wfi.patch"] = append(append([]byte(nil), hagsGFXPWFIPatchV1...), []byte("\n")...)
+	hHagsGFXPChanged := CombinePatchsetHash("binhash", ComputeSourcePatchesHash(cfg, "620.70.04", "620.73.04", reader))
+	if hHagsGFXPChanged == hBase {
+		t.Fatalf("changing hags-gb20x-gfxp-wfi.patch did not change patchset_sha256")
+	}
+	patches["hags-gb20x-gfxp-wfi.patch"] = hagsGFXPWFIPatchV1
 	patches["os-free-mem-vmalloc-guard.patch"] = append(append([]byte(nil), osFreeMemPatchV1...), []byte("\n")...)
 	hOSFreeMemChanged := CombinePatchsetHash("binhash", ComputeSourcePatchesHash(cfg, "620.70.04", "620.73.04", reader))
 	if hOSFreeMemChanged == hBase {
@@ -2171,8 +2196,9 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		if err != nil || string(got) != NvidiaCPUModprobeLine {
-			t.Fatalf("got %q (err=%v), want %q", string(got), err, NvidiaCPUModprobeLine)
+		want := NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n"
+		if err != nil || string(got) != want {
+			t.Fatalf("got %q (err=%v), want %q", string(got), err, want)
 		}
 		if !HasGPUGSPDisabled(fh) {
 			t.Fatalf("expected HasGPUGSPDisabled=true")
@@ -2191,7 +2217,8 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		want := NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine
+		want := NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine +
+			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("got %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2212,7 +2239,8 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		want := NvidiaCPUModprobeLine + NvidiaUVMDisableHMMLine
+		want := NvidiaCPUModprobeLine + NvidiaUVMDisableHMMLine +
+			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("got %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2236,8 +2264,9 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		if err != nil || string(got) != NvidiaCPUModprobeLine {
-			t.Fatalf("single-GPU P2P nvidia.conf = %q (err=%v), want %q", string(got), err, NvidiaCPUModprobeLine)
+		want := NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:04:00.0=linux_interrupt_optimization=1\"\n"
+		if err != nil || string(got) != want {
+			t.Fatalf("single-GPU P2P nvidia.conf = %q (err=%v), want %q", string(got), err, want)
 		}
 		reg, err := fh.ReadFile(ModprobeRegistryPath)
 		if err != nil {
@@ -2266,7 +2295,8 @@ func TestSyncModprobeUVMDisableHMM(t *testing.T) {
 			t.Fatalf("SyncModprobe: %v", err)
 		}
 		got, err := fh.ReadFile(ModprobeNvidiaPath)
-		want := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine
+		want := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine +
+			"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n"
 		if err != nil || string(got) != want {
 			t.Fatalf("multi-GPU P2P nvidia.conf = %q (err=%v), want %q", string(got), err, want)
 		}
@@ -2298,7 +2328,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			dcUnlocks: false,
 			hostCUDA:  false,
 			p2p:       config.P2POff,
-			want:      NvidiaCPUModprobeLine,
+			want:      NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
 		},
 		{
 			name:      "dc_unlocks_only_single_gpu",
@@ -2306,7 +2336,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			dcUnlocks: true,
 			hostCUDA:  false,
 			p2p:       config.P2POff,
-			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine,
+			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
 		},
 		{
 			name:      "host_cuda_only_single_gpu",
@@ -2314,7 +2344,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			dcUnlocks: false,
 			hostCUDA:  true,
 			p2p:       config.P2POff,
-			want:      NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine,
+			want:      NvidiaCPUModprobeLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
 		},
 		{
 			name:      "p2p_on_single_gpu_dc_off",
@@ -2322,7 +2352,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			dcUnlocks: false,
 			hostCUDA:  false,
 			p2p:       config.P2POn,
-			want:      NvidiaCPUModprobeLine,
+			want:      NvidiaCPUModprobeLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1\"\n",
 		},
 		{
 			name:      "p2p_on_multi_gpu_dc_off",
@@ -2330,7 +2360,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			dcUnlocks: false,
 			hostCUDA:  false,
 			p2p:       config.P2POn,
-			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine,
+			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n",
 		},
 		{
 			name:      "p2p_cross_multi_gpu_host_cuda_and_dc_on",
@@ -2338,7 +2368,7 @@ func TestSyncModprobe_ResizableBarAndUnprivilegedProfiling(t *testing.T) {
 			dcUnlocks: true,
 			hostCUDA:  true,
 			p2p:       config.P2PCross,
-			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine,
+			want:      NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine + NvidiaUVMDisableHMMLine + "options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n",
 		},
 	}
 
@@ -2535,7 +2565,7 @@ func TestSyncModprobe_LiveMigrationDwordAndR580Gating(t *testing.T) {
 	}
 	nv580, _ := fh580.ReadFile(ModprobeNvidiaPath)
 	wantNV580 := NvidiaCPUModprobeLine + NvidiaResizableBarLine + NvidiaUnprivilegedProfilingLine +
-		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=override_bar1_size=1;0000:04:00.0=override_bar1_size=1\"\n"
+		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=linux_interrupt_optimization=1,override_bar1_size=1\"\n"
 	if string(nv580) != wantNV580 {
 		t.Fatalf("R580 SyncModprobe without host CUDA/display must omit uvm_disable_hmm=1, got %q want %q", string(nv580), wantNV580)
 	}
@@ -2548,8 +2578,10 @@ func TestSyncModprobe_LiveMigrationDwordAndR580Gating(t *testing.T) {
 		t.Fatalf("SyncModprobe R580 dc_unlocks=off p2p=on: %v", err)
 	}
 	nv580NoDC, _ := fh580.ReadFile(ModprobeNvidiaPath)
-	if string(nv580NoDC) != NvidiaCPUModprobeLine {
-		t.Fatalf("R580 dc_unlocks=off + p2p=on must omit NVreg_EnableResizableBar=1, got %q want %q", string(nv580NoDC), NvidiaCPUModprobeLine)
+	wantNV580NoDC := NvidiaCPUModprobeLine +
+		"options nvidia_vgpu_vfio default_vgpu_params=\"0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1\"\n"
+	if string(nv580NoDC) != wantNV580NoDC {
+		t.Fatalf("R580 dc_unlocks=off + p2p=on must omit NVreg_EnableResizableBar=1, got %q want %q", string(nv580NoDC), wantNV580NoDC)
 	}
 }
 
@@ -2920,7 +2952,7 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", ModprobeNvidiaPath, err)
 	}
-	wantLine := `options nvidia_vgpu_vfio default_vgpu_params="0000:03:00.0=override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,override_bar1_size=1"`
+	wantLine := `options nvidia_vgpu_vfio default_vgpu_params="0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"`
 	if !strings.Contains(string(nvConf), wantLine) {
 		t.Fatalf("geforce-sriov-nvidia.conf missing default_vgpu_params line %q:\n%s", wantLine, string(nvConf))
 	}

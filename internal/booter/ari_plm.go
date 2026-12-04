@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this SEC2 L3 PLM ARI unlock mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
+
 package booter
 
 import (

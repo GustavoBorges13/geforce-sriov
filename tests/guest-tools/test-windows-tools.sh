@@ -173,7 +173,7 @@ $record = Join-Path $PSScriptRoot 'data/hags.xml'
 function Get-HagsRecord { $record }
 $MODE = $HAGS_VALUES | Where-Object Name -eq 'HwSchMode'
 $BYPASS = $HAGS_VALUES | Where-Object Name -eq 'RmDisableVgpuHwsBypass'
-Check ($MODE.Key -eq 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -and $MODE.Value -eq 1) 'HwSchMode is not DWORD 1 in GraphicsDrivers'
+Check ($MODE.Key -eq 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -and $MODE.Value -eq 2) 'HwSchMode is not DWORD 2 in GraphicsDrivers'
 Check ($BYPASS.Key -eq 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters' -and $BYPASS.Value -eq 1) 'RmDisableVgpuHwsBypass is not DWORD 1 in nvlddmkm\Parameters'
 $global:typed = @{}; $global:writes = 0; $global:stuck = $null
 function Get-RegTyped($p, $n) { $global:typed["$p|$n"] }
@@ -197,7 +197,7 @@ Check ((Apply $true) -eq 'apply' -and (Both) -and $global:writes -eq 2 -and -not
 $first = Saved
 Check (-not (Apply $true) -and $global:writes -eq 2 -and (Saved) -eq $first) 'a second install touched the values or the record'
 $s = @(Get-HagsStatus)
-Check ($s.Count -eq 3 -and $s[0] -like 'HwSchMode: DWORD 1; set by the tools*' -and $s[1] -like 'RmDisableVgpuHwsBypass: DWORD 1; set by the tools*' -and $s[2] -eq $HAGS_SENTENCE) "status does not show both values and the sentence: $s"
+Check ($s.Count -eq 3 -and $s[0] -like 'HwSchMode: DWORD 2; set by the tools*' -and $s[1] -like 'RmDisableVgpuHwsBypass: DWORD 1; set by the tools*' -and $s[2] -eq $HAGS_SENTENCE) "status does not show both values and the sentence: $s"
 $r = Undo
 Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'undo did not remove both absent values and the record'
 $global:writes = 0
@@ -206,42 +206,42 @@ $s = @(Get-HagsStatus)
 Check ($s.Count -eq 2 -and $s[0] -like '*absent*not managed by the tools' -and $s -notcontains $HAGS_SENTENCE) "status of an unmanaged guest: $s"
 
 # Values of the user's own, of another type: replaced, then put back with their types.
-Put $MODE 'DWord' 2; Put $BYPASS 'String' '0'
+Put $MODE 'DWord' 1; Put $BYPASS 'String' '0'
 Check ((Apply $true) -eq 'apply' -and (Both)) 'existing values other than the targets were not replaced'
 $r = Undo
-Check ((Val $MODE).Kind -eq 'DWord' -and (Val $MODE).Value -eq 2 -and (Val $BYPASS).Kind -eq 'String' -and (Val $BYPASS).Value -ceq '0' -and -not $r.Failed.Count) 'undo did not restore the previous values and types'
+Check ((Val $MODE).Kind -eq 'DWord' -and (Val $MODE).Value -eq 1 -and (Val $BYPASS).Kind -eq 'String' -and (Val $BYPASS).Value -ceq '0' -and -not $r.Failed.Count) 'undo did not restore the previous values and types'
 
 # Test-HagsValue handles $null safely even under strict mode (B7c).
 Check (-not (Test-HagsValue $MODE $null)) 'Test-HagsValue did not return false for null'
 
 # One value already as needed: only the other is written, and undo skips rewriting the already-equal value (B7a).
-$global:typed = @{}; Put $MODE 'DWord' 1; $global:writes = 0
+$global:typed = @{}; Put $MODE 'DWord' 2; $global:writes = 0
 Check ((Apply $true) -eq 'apply' -and (Both) -and $global:writes -eq 1) 'a value that already held its target was written'
 $global:writes = 0
 $r = Undo
-Check ((Val $MODE).Value -eq 1 -and $null -eq (Val $BYPASS) -and $global:writes -eq 1 -and "$($r.Restored)" -eq 'RmDisableVgpuHwsBypass' -and -not $r.Kept.Count) 'undo rewrote or misreported a value that was already equal to saved original'
+Check ((Val $MODE).Value -eq 2 -and $null -eq (Val $BYPASS) -and $global:writes -eq 1 -and "$($r.Restored)" -eq 'RmDisableVgpuHwsBypass' -and -not $r.Kept.Count) 'undo rewrote or misreported a value that was already equal to saved original'
 
 # An ineligible guest keeps its own values, and both values set by the user before install are not taken over.
-$global:typed = @{}; Put $MODE 'DWord' 2; $global:writes = 0
-Check (-not (Apply $false) -and (Val $MODE).Value -eq 2 -and $global:writes -eq 0 -and -not (Test-Path -LiteralPath $record)) 'an ineligible guest had its own setting changed'
-Put $MODE 'DWord' 1; Put $BYPASS 'DWord' 1
+$global:typed = @{}; Put $MODE 'DWord' 1; $global:writes = 0
+Check (-not (Apply $false) -and (Val $MODE).Value -eq 1 -and $global:writes -eq 0 -and -not (Test-Path -LiteralPath $record)) 'an ineligible guest had its own setting changed'
+Put $MODE 'DWord' 2; Put $BYPASS 'DWord' 1
 Check (-not (Apply $true) -and -not (Test-Path -LiteralPath $record)) 'values the user had set were taken over'
 Check (-not (Undo) -and (Both)) 'unmanaged values were removed'
 
 # A value the user changes after install is the user's: status reflects it (B7d) and undo leaves it while restoring the other.
 $global:typed = @{}
 $null = Apply $true
-Put $MODE 'DWord' 2
+Put $MODE 'DWord' 1
 $s = @(Get-HagsStatus)
-Check ($s.Count -eq 2 -and $s[0] -eq 'HwSchMode: DWORD 2; changed since install, previous value saved' -and $s[1] -eq 'RmDisableVgpuHwsBypass: DWORD 1; set by the tools, previous value saved') "status did not distinguish a user-changed value: $s"
+Check ($s.Count -eq 2 -and $s[0] -eq 'HwSchMode: DWORD 1; changed since install, previous value saved' -and $s[1] -eq 'RmDisableVgpuHwsBypass: DWORD 1; set by the tools, previous value saved') "status did not distinguish a user-changed value: $s"
 $r = Undo
-Check ("$($r.Kept)" -eq 'HwSchMode' -and "$($r.Restored)" -eq 'RmDisableVgpuHwsBypass' -and (Val $MODE).Value -eq 2 -and $null -eq (Val $BYPASS) -and -not (Test-Path -LiteralPath $record)) 'undo overwrote a later user change'
+Check ("$($r.Kept)" -eq 'HwSchMode' -and "$($r.Restored)" -eq 'RmDisableVgpuHwsBypass' -and (Val $MODE).Value -eq 1 -and $null -eq (Val $BYPASS) -and -not (Test-Path -LiteralPath $record)) 'undo overwrote a later user change'
 
 # A rerun after such a change sets the value again but keeps the originals saved by the first run.
 $global:typed = @{}
 $null = Apply $true
 $first = Saved
-Put $MODE 'DWord' 2
+Put $MODE 'DWord' 1
 Check ((Apply $true) -eq 'apply' -and (Both) -and (Saved) -eq $first) 'a rerun did not set the value again or overwrote the saved originals'
 $null = Undo
 Check (-not $global:typed.Count) 'undo after a rerun did not restore the first originals'
@@ -267,7 +267,7 @@ Check (-not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'a s
 
 # End-to-end Blackwell 58x vs 62x matrix:
 # - 58x Blackwell: RMSetVgpuGspPluginOffloadMode=0 only (no HAGS, no Rm4598628)
-# - 62x Blackwell: RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=1 + RmDisableVgpuHwsBypass=1 (no Rm4598628)
+# - 62x Blackwell (standard and MIG): RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1 (no Rm4598628)
 function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1\3&0'; FriendlyName = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'OK' } }
 function Get-RegSubkeys($p) { @() }
 function Get-RegVal($p, $n) { $v = $global:typed["$p|$n"]; if ($v) { $v.Value } }
@@ -282,14 +282,25 @@ $hags58x = Apply (Needed @(Get-NvDisplayDevices))
 Check ($rc -eq 0 -and -not $hags58x -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0) 'Blackwell 58x did not write RMSetVgpuGspPluginOffloadMode=0 without HAGS'
 Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628") -and $null -eq (Val $MODE) -and $null -eq (Val $BYPASS)) 'Blackwell 58x wrote Rm4598628 or HAGS values'
 
-# 62x Blackwell
+# 62x Blackwell (standard)
 $global:typed = @{}; $global:writes = 0
 Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.16.2140'
 Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
 $rc = Quiet { Invoke-GspApply }
 $hags62x = Apply (Needed @(Get-NvDisplayDevices))
-Check ($rc -eq 0 -and $hags62x -eq 'apply' -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both)) 'Blackwell 62x did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=1 + RmDisableVgpuHwsBypass=1'
+Check ($rc -eq 0 -and $hags62x -eq 'apply' -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both)) 'Blackwell 62x did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1'
 Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628")) 'Blackwell 62x wrote Linux-only Rm4598628'
+$null = Undo
+
+# 62x Blackwell (MIG)
+function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1\3&0'; FriendlyName = 'NVIDIA RTX Pro 6000 Blackwell DC-4-4Q'; Status = 'OK' } }
+$global:typed = @{}; $global:writes = 0
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.16.2140'
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
+$rc = Quiet { Invoke-GspApply }
+$hags62xMig = Apply (Needed @(Get-NvDisplayDevices))
+Check ($rc -eq 0 -and $hags62xMig -eq 'apply' -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both)) 'Blackwell 62x MIG did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1'
+Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628")) 'Blackwell 62x MIG wrote Linux-only Rm4598628'
 $null = Undo
 # Test-AmpereOnlyDevices and Invoke-GspApply Ampere-only skip + -ForcePatch override:
 $amp1 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2204&SUBSYS_000010DE\0'; FriendlyName = 'NVIDIA RTX A6000'; Status = 'OK' }
@@ -315,25 +326,27 @@ Check ($rc -eq 0 -and $global:writes -eq 0 -and $global:restarts -eq 0 -and $txt
 $rc = Quiet { Invoke-GspApply -ForcePatch }
 Check ($rc -eq 0 -and $global:writes -eq 2 -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0011') $NAME) -eq 0) 'Invoke-GspApply -ForcePatch did not write RMSetVgpuGspPluginOffloadMode=0 on Ampere-only'
 
-# ---- Upgrade compatibility: existing hags.xml saved with Target=2 updates cleanly to HwSchMode=1 and still restores original Absent ----
+# ---- Upgrade compatibility: existing hags.xml saved with Target=1 (0.6.0) updates cleanly to HwSchMode=2 (0.6.1 standard and MIG) and still restores original Absent ----
 $global:typed = @{}
 $oldValues = @(
-	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 2 }
+	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 1 }
 	[pscustomobject]@{ Key = "$SVC\Parameters"; Name = 'RmDisableVgpuHwsBypass'; Value = 1 }
 )
 $null = Invoke-HagsApply $record $false (Get-HagsCurrent) $oldValues
-Check ((Val $MODE).Value -eq 2 -and (Val $BYPASS).Value -eq 1) 'legacy Target=2 setup failed before upgrade check'
+Check ((Val $MODE).Value -eq 1 -and (Val $BYPASS).Value -eq 1) 'legacy Target=1 setup failed before upgrade check'
+$sLegacy = @(Get-HagsStatus)
+Check ($sLegacy.Count -eq 3 -and $sLegacy[0] -like 'HwSchMode: DWORD 1; set by the tools*' -and $sLegacy[2] -eq $HAGS_OFF_SENTENCE) "status of legacy Target=1 record failed: $sLegacy"
 $a = Get-HagsAction $true $false (Test-Path -LiteralPath $record) (Get-HagsCurrent) $HAGS_VALUES
-Check ($a -eq 'apply') 'upgrade from legacy HwSchMode=2 did not request apply'
+Check ($a -eq 'apply') 'upgrade from legacy HwSchMode=1 did not request apply'
 $failed = @(Invoke-HagsApply $record $true (Get-HagsCurrent) $HAGS_VALUES)
-Check (-not $failed.Count -and (Val $MODE).Value -eq 1 -and (Val $BYPASS).Value -eq 1) 'upgrade from legacy HwSchMode=2 did not write HwSchMode=1 + RmDisableVgpuHwsBypass=1'
+Check (-not $failed.Count -and (Val $MODE).Value -eq 2 -and (Val $BYPASS).Value -eq 1) 'upgrade from legacy HwSchMode=1 did not write HwSchMode=2 + RmDisableVgpuHwsBypass=1'
 $r = Undo
-Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'undo after legacy Target=2 -> 1 upgrade did not restore original Absent'
-# Direct undo of an older hags.xml with Target=2 (without re-running install first) still restores original Absent
+Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'undo after legacy Target=1 -> 2 upgrade did not restore original Absent'
+# Direct undo of an older hags.xml with Target=1 (without re-running install first) still restores original Absent
 $global:typed = @{}
 $null = Invoke-HagsApply $record $false (Get-HagsCurrent) $oldValues
 $r = Undo
-Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'direct undo of legacy Target=2 record did not restore original Absent'
+Check ("$($r.Restored)" -eq 'HwSchMode RmDisableVgpuHwsBypass' -and -not $global:typed.Count -and -not (Test-Path -LiteralPath $record)) 'direct undo of legacy Target=1 record did not restore original Absent'
 
 exit $fail
 EOF

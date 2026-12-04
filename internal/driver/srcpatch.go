@@ -44,6 +44,7 @@ func defaultSourcePatchReader(name string) ([]byte, error) {
 // KeepBootDisplay is set; client-accept.patch and linuxGuestVer when
 // KeepBootDisplay or HostCUDA is set and linuxGuestVer differs from driverVer;
 // cprm-nostall-nvc.patch when OpenCScheduler is set;
+// hags-gb20x-gfxp-wfi.patch for nvidia.ko nv.c;
 // os-free-mem-vmalloc-guard.patch for nvidia.ko os-interface.c; and
 // vgpu-vfio-default-params.patch for nvidia-vgpu-vfio.ko).
 func ComputeSourcePatchesHash(cfg config.Config, driverVer, linuxGuestVer string, reader SourcePatchReader) string {
@@ -52,10 +53,11 @@ func ComputeSourcePatchesHash(cfg config.Config, driverVer, linuxGuestVer string
 		cfg.OpenCScheduler,
 		true,
 		true,
+		true,
 		linuxGuestVer, reader)
 }
 
-func computeSourcePatchesHashFor(wantGPUAllow, wantClientAccept, wantOpenCSched, wantOSFreeMemGuard, wantVGPUVFIOParams bool, linuxGuestVer string, reader SourcePatchReader) string {
+func computeSourcePatchesHashFor(wantGPUAllow, wantClientAccept, wantOpenCSched, wantHagsGFXPWFI, wantOSFreeMemGuard, wantVGPUVFIOParams bool, linuxGuestVer string, reader SourcePatchReader) string {
 	if reader == nil {
 		reader = defaultSourcePatchReader
 	}
@@ -73,6 +75,11 @@ func computeSourcePatchesHashFor(wantGPUAllow, wantClientAccept, wantOpenCSched,
 	if wantOpenCSched {
 		if raw, err := reader("cprm-nostall-nvc.patch"); err == nil {
 			parts = append(parts, "cprm-nostall-nvc.patch="+sha256Hex(raw))
+		}
+	}
+	if wantHagsGFXPWFI {
+		if raw, err := reader("hags-gb20x-gfxp-wfi.patch"); err == nil {
+			parts = append(parts, "hags-gb20x-gfxp-wfi.patch="+sha256Hex(raw))
 		}
 	}
 	if wantOSFreeMemGuard {

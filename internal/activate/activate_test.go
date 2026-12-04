@@ -451,8 +451,8 @@ func TestAdaAndBlackwellFullActivation(t *testing.T) {
 			t.Fatalf("%s: expected type 1521, got %q", vf, v)
 		}
 		raw, err := fh.ReadFile("/sys/bus/pci/devices/" + vf + "/nvidia/vgpu_params")
-		if err != nil || string(raw) != "frame_rate_limiter=0,override_bar1_size=1\n" {
-			t.Fatalf("%s: expected frame_rate_limiter=0,override_bar1_size=1\\n, got %q (err=%v)", vf, string(raw), err)
+		if err != nil || string(raw) != "frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
+			t.Fatalf("%s: expected frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\\n, got %q (err=%v)", vf, string(raw), err)
 		}
 	}
 
@@ -851,13 +851,32 @@ func TestD194LivepatchAndIdentitySkip(t *testing.T) {
 	if strings.Contains(dropInText, "LD_PRELOAD") {
 		t.Fatalf("D194 violated: drop-in must omit LD_PRELOAD when needIdentity=false:\n%s", dropInText)
 	}
+	// Companion skip drop-in for nvidia-vgpu-mgr.service must always be installed alongside nvidia-vgpud.
+	mgrDropInBytes, err := fh.ReadFile(vgpuMgrDropInPath)
+	if err != nil {
+		t.Fatalf("expected nvidia-vgpu-mgr skip drop-in installed: %v", err)
+	}
+	if !strings.Contains(string(mgrDropInBytes), "ConditionKernelCommandLine=!geforce_sriov.skip") {
+		t.Fatalf("nvidia-vgpu-mgr drop-in missing ConditionKernelCommandLine:\n%s", string(mgrDropInBytes))
+	}
+	// nvidia-xid-logd drop-in is installed when nvidia-xid-logd.service unit exists.
+	fh.AddFile("/usr/lib/systemd/system/nvidia-xid-logd.service", "[Unit]\nDescription=NVIDIA Xid Log Daemon\n")
+	if err := InstallVGPUDDropIn(context.Background(), fh, true, false, fastOpts(&out)); err != nil {
+		t.Fatalf("InstallVGPUDDropIn(with xid-logd) failed: %v", err)
+	}
+	xidDropInBytes, err := fh.ReadFile(xidLogdDropInPath)
+	if err != nil || !strings.Contains(string(xidDropInBytes), "ConditionKernelCommandLine=!geforce_sriov.skip") {
+		t.Fatalf("expected nvidia-xid-logd skip drop-in installed (err=%v): %s", err, string(xidDropInBytes))
+	}
 
-	// Only when zero GPUs are selected (hasSelectedCards=false) is the drop-in removed.
+	// Only when zero GPUs are selected (hasSelectedCards=false) are the drop-ins removed.
 	if err := InstallVGPUDDropIn(context.Background(), fh, false, false, fastOpts(&out)); err != nil {
 		t.Fatalf("InstallVGPUDDropIn(hasSelectedCards=false) failed: %v", err)
 	}
-	if _, err := fh.Stat(vgpudDropInPath); err == nil {
-		t.Fatalf("expected drop-in removed when hasSelectedCards=false")
+	for _, p := range []string{vgpudDropInPath, vgpuMgrDropInPath, xidLogdDropInPath} {
+		if _, err := fh.Stat(p); err == nil {
+			t.Fatalf("expected drop-in %s removed when hasSelectedCards=false", p)
+		}
 	}
 }
 
@@ -890,8 +909,8 @@ func TestRetypeAndCapkeeperFRL(t *testing.T) {
 	if v, _ := sys.ReadTrimmed(fh, "/sys/bus/pci/devices/0000:04:00.2/nvidia/current_vgpu_type"); v != "1521" {
 		t.Fatalf("capkeeper expected VF0 type 1521, got %q", v)
 	}
-	if raw, _ := fh.ReadFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,override_bar1_size=1\n" {
-		t.Fatalf("capkeeper expected VF0 frame_rate_limiter=0,override_bar1_size=1\\n, got %q", string(raw))
+	if raw, _ := fh.ReadFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
+		t.Fatalf("capkeeper expected VF0 frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\\n, got %q", string(raw))
 	}
 	if v, _ := sys.ReadTrimmed(fh, "/sys/bus/pci/devices/0000:04:00.2/power/control"); v != "on" {
 		t.Fatalf("capkeeper expected VF0 power/control=on, got %q", v)
@@ -909,8 +928,8 @@ func TestRetypeAndCapkeeperFRL(t *testing.T) {
 	if v, _ := sys.ReadTrimmed(fh, "/sys/bus/pci/devices/0000:04:00.2/nvidia/current_vgpu_type"); v != "1521" {
 		t.Fatalf("single-VF retype expected type 1521, got %q", v)
 	}
-	if raw, _ := fh.ReadFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,override_bar1_size=1\n" {
-		t.Fatalf("single-VF retype expected frame_rate_limiter=0,override_bar1_size=1\\n, got %q", string(raw))
+	if raw, _ := fh.ReadFile("/sys/bus/pci/devices/0000:04:00.2/nvidia/vgpu_params"); string(raw) != "frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\n" {
+		t.Fatalf("single-VF retype expected frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1\\n, got %q", string(raw))
 	}
 }
 
@@ -929,14 +948,20 @@ func TestSyncDefaultVGPUParamsAndKeeperWatchGating(t *testing.T) {
 
 	var out bytes.Buffer
 	syncDefaultVGPUParams(fh, cfg, fastOpts(&out))
-	want := "0000:03:00.0=override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,override_bar1_size=1"
+	want := "0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
 	if got, err := sys.ReadTrimmed(fh, paramPath); err != nil || got != want {
 		t.Fatalf("default_vgpu_params = %q (err=%v), want %q", got, err, want)
 	}
 
-	// Clearing all VF params clears live sysfs parameter cleanly.
+	// Clearing FRL and VFBAR1 keeps linux_interrupt_optimization=1; clearing BDFs clears live sysfs parameter cleanly.
 	cfg.FRLPerCard = map[devices.BDF]config.FRLMode{}
 	cfg.VFBAR1 = config.VFBAR1Off
+	syncDefaultVGPUParams(fh, cfg, fastOpts(&out))
+	wantIntOpt := "0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1"
+	if got, err := sys.ReadTrimmed(fh, paramPath); err != nil || got != wantIntOpt {
+		t.Fatalf("default_vgpu_params (vf_bar1=off) = %q (err=%v), want %q", got, err, wantIntOpt)
+	}
+	cfg.BDFs = nil
 	syncDefaultVGPUParams(fh, cfg, fastOpts(&out))
 	if got, err := sys.ReadTrimmed(fh, paramPath); err != nil || got != "" {
 		t.Fatalf("cleared default_vgpu_params = %q (err=%v), want empty", got, err)
@@ -1452,25 +1477,32 @@ func TestWriteVFParamsAndComposer(t *testing.T) {
 	t.Run("vfParamsForCard_and_HasAnyVFParams", func(t *testing.T) {
 		cfg := config.Default()
 		cfg.BDFs = []devices.BDF{pfBDF}
-		// Default VFBAR1 is "auto" (D-DEFAULT-DC-WS), so override_bar1_size=1 is emitted.
-		wantDefault := []VFParam{{Key: "override_bar1_size", Value: "1"}}
+		// Default VFBAR1 is "auto" (D-DEFAULT-DC-WS), so linux_interrupt_optimization=1 and override_bar1_size=1 are emitted.
+		wantDefault := []VFParam{
+			{Key: "linux_interrupt_optimization", Value: "1"},
+			{Key: "override_bar1_size", Value: "1"},
+		}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantDefault) {
-			t.Fatalf("expected override_bar1_size=1 for default config, got %+v", got)
+			t.Fatalf("expected linux_interrupt_optimization=1 + override_bar1_size=1 for default config, got %+v", got)
 		}
 		if !cfg.HasAnyVFParams() {
 			t.Fatalf("expected HasAnyVFParams=true when VFBAR1 is auto")
 		}
 
 		cfg.VFBAR1 = config.VFBAR1Off
-		if got := vfParamsForCard(cfg, pfBDF); len(got) != 0 {
-			t.Fatalf("expected empty params when VFBAR1=off and FRL=default, got %+v", got)
+		wantIntOpt := []VFParam{{Key: "linux_interrupt_optimization", Value: "1"}}
+		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantIntOpt) {
+			t.Fatalf("expected linux_interrupt_optimization=1 when VFBAR1=off and FRL=default, got %+v", got)
 		}
-		if cfg.HasAnyVFParams() {
-			t.Fatalf("expected HasAnyVFParams=false when VFBAR1=off and FRL=default")
+		if !cfg.HasAnyVFParams() {
+			t.Fatalf("expected HasAnyVFParams=true when a card is selected")
 		}
 
 		cfg.FRLPerCard[pfBDF] = config.FRLOff
-		wantFRL := []VFParam{{Key: "frame_rate_limiter", Value: "0"}}
+		wantFRL := []VFParam{
+			{Key: "frame_rate_limiter", Value: "0"},
+			{Key: "linux_interrupt_optimization", Value: "1"},
+		}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantFRL) {
 			t.Fatalf("vfParamsForCard(FRLOff, VFBAR1=off) = %+v, want %+v", got, wantFRL)
 		}
@@ -1481,6 +1513,7 @@ func TestWriteVFParamsAndComposer(t *testing.T) {
 		cfg.VFBAR1PerCard[pfBDF] = "4g"
 		wantBoth := []VFParam{
 			{Key: "frame_rate_limiter", Value: "0"},
+			{Key: "linux_interrupt_optimization", Value: "1"},
 			{Key: "override_bar1_size", Value: "1"},
 		}
 		if got := vfParamsForCard(cfg, pfBDF); !reflect.DeepEqual(got, wantBoth) {

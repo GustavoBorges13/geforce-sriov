@@ -79,6 +79,7 @@ func newHealthyTwoGPUHost() *sys.FakeHost {
 	h.AddFile("/etc/os-release", "PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n")
 	h.AddFile("/proc/driver/nvidia/params", "EnableGpuFirmware: 0\n")
 	h.AddFile("/sys/module/nvidia/version", "620.70.04\n")
+	h.AddFile("/sys/module/nvidia/parameters/gs_gb20x_gfxp_wfi", "1\n")
 	h.AddFile("/sys/module/geforce_sriov/refcnt", "0\n")
 	h.UnitsActive["nvidia-vgpud.service"] = true
 	h.UnitsActive["nvidia-vgpu-mgr.service"] = true
@@ -356,16 +357,43 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		if strings.Count(text, "set by the tools, previous value saved") != 2 {
 			t.Errorf("expected both values labeled set by the tools:\n%s", text)
 		}
-		if !strings.Contains(text, windowsHAGSGuestWideSentence) {
+		if !strings.Contains(text, windowsHAGSOffGuestWideSentence) {
 			t.Errorf("missing required guest-wide sentence:\n%s", text)
 		}
 		if strings.Contains(text, "Warning:") {
-			t.Errorf("unexpected warning on healthy non-MIG Blackwell guest:\n%s", text)
+			t.Errorf("unexpected warning on healthy non-MIG Blackwell guest (HwSchMode=1):\n%s", text)
 		}
 	})
 
-	t.Run("modified-individually", func(t *testing.T) {
+	t.Run("managed-nonmig-hwschmode2-with-host-guard-pass", func(t *testing.T) {
 		h := newHealthyTwoGPUHost()
+		h.LookPaths["qm"] = "/usr/sbin/qm"
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			return sys.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=1\nHwSchModeTarget=2\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=1\nBlackwell=1\nBlackwellMig=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4Q\n"}`,
+			}, nil
+		}
+		var out, errBuf bytes.Buffer
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("rc=%d stderr=%s", rc, errBuf.String())
+		}
+		text := out.String()
+		if strings.Count(text, "set by the tools, previous value saved") != 2 {
+			t.Errorf("expected both values labeled set by the tools:\n%s", text)
+		}
+		if !strings.Contains(text, windowsHAGSOnGuestWideSentence) {
+			t.Errorf("missing required HwSchMode=2 guest-wide sentence:\n%s", text)
+		}
+		if strings.Contains(text, "Warning:") {
+			t.Errorf("unexpected warning on non-MIG Blackwell HwSchMode=2 with host gs_gb20x_gfxp_wfi=1:\n%s", text)
+		}
+	})
+
+	t.Run("modified-individually-host-guard-disabled-warns", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.AddFile("/sys/module/nvidia/parameters/gs_gb20x_gfxp_wfi", "0\n")
 		h.LookPaths["qm"] = "/usr/sbin/qm"
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 			if name == "qm" {
@@ -377,7 +405,7 @@ func TestStatusO1WindowsVM(t *testing.T) {
 			return sys.ExecResult{ExitCode: 1}, nil
 		}
 		var out, errBuf bytes.Buffer
-		rc := RunStatusArgs(context.Background(), h, "0.6.0", []string{"--windows-vm", "210"}, &out, &errBuf)
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
 		if rc != ExitOK {
 			t.Fatalf("rc=%d", rc)
 		}
@@ -388,8 +416,8 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		if !strings.Contains(text, "RmDisableVgpuHwsBypass:") || !strings.Contains(text, "1 (set by the tools, previous value saved)") {
 			t.Errorf("O1: RmDisableVgpuHwsBypass should still be reported as set by the tools:\n%s", text)
 		}
-		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "HwSchMode=2 (HAGS on)") {
-			t.Errorf("expected warning for HwSchMode=2 on non-MIG Blackwell guest:\n%s", text)
+		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "gs_gb20x_gfxp_wfi=0") {
+			t.Errorf("expected warning for HwSchMode=2 when host gs_gb20x_gfxp_wfi=0:\n%s", text)
 		}
 	})
 
@@ -403,7 +431,7 @@ func TestStatusO1WindowsVM(t *testing.T) {
 			}, nil
 		}
 		var out, errBuf bytes.Buffer
-		rc := RunStatusArgs(context.Background(), h, "0.6.0", []string{"--windows-vm", "210"}, &out, &errBuf)
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
 		if rc != ExitOK {
 			t.Fatalf("rc=%d", rc)
 		}
@@ -411,8 +439,11 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		if strings.Count(text, "(not managed)") != 2 {
 			t.Errorf("expected both values 'not managed':\n%s", text)
 		}
-		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "HwSchMode=2 (HAGS on)") || !strings.Contains(text, "CUDA error 999 risk") {
-			t.Errorf("expected warnings for HwSchMode=2 and missing RmDisableVgpuHwsBypass=1:\n%s", text)
+		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "CUDA error 999 risk") {
+			t.Errorf("expected warning for missing RmDisableVgpuHwsBypass=1:\n%s", text)
+		}
+		if strings.Contains(text, "HwSchMode=2") {
+			t.Errorf("HwSchMode=2 with host gs_gb20x_gfxp_wfi=1 should not warn on non-MIG:\n%s", text)
 		}
 	})
 
@@ -426,12 +457,12 @@ func TestStatusO1WindowsVM(t *testing.T) {
 			}, nil
 		}
 		var out, errBuf bytes.Buffer
-		rc := RunStatusArgs(context.Background(), h, "0.6.0", []string{"--windows-vm", "210"}, &out, &errBuf)
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
 		if rc != ExitOK {
 			t.Fatalf("rc=%d", rc)
 		}
 		text := out.String()
-		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "HwSchMode=absent (expected 1, HAGS off)") {
+		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "HwSchMode=absent") {
 			t.Errorf("expected warning for absent HwSchMode on Blackwell guest:\n%s", text)
 		}
 	})
@@ -455,7 +486,39 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		}
 	})
 
-	t.Run("blackwell-mig-managed-pass", func(t *testing.T) {
+	t.Run("blackwell-mig-managed-hwschmode2-with-host-guard-pass", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.LookPaths["qm"] = "/usr/sbin/qm"
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			return sys.ExecResult{
+				ExitCode: 0,
+				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=1\nHwSchModeTarget=2\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=1\nBlackwell=1\nBlackwellMig=1\nAdapterName=NVIDIA RTX Pro 6000 Blackwell DC-4-4Q\n"}`,
+			}, nil
+		}
+		var out, errBuf bytes.Buffer
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
+		if rc != ExitOK {
+			t.Fatalf("Blackwell MIG HwSchMode=2 + RmDisableVgpuHwsBypass=1 must return 0, got %d (stderr=%s)", rc, errBuf.String())
+		}
+		text := out.String()
+		if !strings.Contains(text, "Adapter:                 NVIDIA RTX Pro 6000 Blackwell DC-4-4Q (Blackwell MIG)") {
+			t.Errorf("missing Blackwell MIG adapter label:\n%s", text)
+		}
+		if !strings.Contains(text, "HwSchMode:               2 (set by the tools, previous value saved)") {
+			t.Errorf("missing HwSchMode managed label:\n%s", text)
+		}
+		if !strings.Contains(text, "RmDisableVgpuHwsBypass:  1 (set by the tools, previous value saved)") {
+			t.Errorf("missing RmDisableVgpuHwsBypass managed label:\n%s", text)
+		}
+		if !strings.Contains(text, windowsHAGSOnGuestWideSentence) {
+			t.Errorf("missing guest-wide HwSchMode=2 sentence:\n%s", text)
+		}
+		if strings.Contains(text, "Warning:") {
+			t.Errorf("unexpected warning on healthy Blackwell MIG HwSchMode=2 guest with host gs_gb20x_gfxp_wfi=1:\n%s", text)
+		}
+	})
+
+	t.Run("blackwell-mig-managed-hwschmode1-legacy-pass", func(t *testing.T) {
 		h := newHealthyTwoGPUHost()
 		h.LookPaths["qm"] = "/usr/sbin/qm"
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
@@ -465,7 +528,7 @@ func TestStatusO1WindowsVM(t *testing.T) {
 			}, nil
 		}
 		var out, errBuf bytes.Buffer
-		rc := RunStatusArgs(context.Background(), h, "0.6.0", []string{"--windows-vm", "210"}, &out, &errBuf)
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
 		if rc != ExitOK {
 			t.Fatalf("Blackwell MIG HwSchMode=1 + RmDisableVgpuHwsBypass=1 must return 0, got %d (stderr=%s)", rc, errBuf.String())
 		}
@@ -479,11 +542,11 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		if !strings.Contains(text, "RmDisableVgpuHwsBypass:  1 (set by the tools, previous value saved)") {
 			t.Errorf("missing RmDisableVgpuHwsBypass managed label:\n%s", text)
 		}
-		if !strings.Contains(text, windowsHAGSGuestWideSentence) {
-			t.Errorf("missing guest-wide sentence:\n%s", text)
+		if !strings.Contains(text, windowsHAGSOffGuestWideSentence) {
+			t.Errorf("missing guest-wide HwSchMode=1 sentence:\n%s", text)
 		}
 		if strings.Contains(text, "Warning:") {
-			t.Errorf("unexpected warning on healthy Blackwell MIG guest:\n%s", text)
+			t.Errorf("unexpected warning on healthy Blackwell MIG HwSchMode=1 guest:\n%s", text)
 		}
 	})
 
@@ -493,43 +556,41 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 			return sys.ExecResult{
 				ExitCode: 0,
-				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=1\nHwSchModeManaged=0\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4-24Q\n"}`,
+				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=0\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=0\nAdapterName=NVIDIA RTX PRO 6000 Blackwell DC-4-24Q\n"}`,
 			}, nil
 		}
 		var out, errBuf bytes.Buffer
-		rc := RunStatusArgs(context.Background(), h, "0.6.0", []string{"--windows-vm", "210"}, &out, &errBuf)
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
 		if rc != ExitOK {
 			t.Fatalf("rc=%d", rc)
 		}
 		text := out.String()
-		if !strings.Contains(text, "(Blackwell MIG)") || !strings.Contains(text, "HwSchMode:               1 (not managed)") {
+		if !strings.Contains(text, "(Blackwell MIG)") || !strings.Contains(text, "HwSchMode:               2 (not managed)") {
 			t.Errorf("expected unmanaged Blackwell MIG output:\n%s", text)
 		}
 		if strings.Contains(text, "Warning:") {
-			t.Errorf("unexpected warning on HwSchMode=1 + RmDisableVgpuHwsBypass=1 MIG guest:\n%s", text)
+			t.Errorf("unexpected warning on HwSchMode=2 + RmDisableVgpuHwsBypass=1 MIG guest with host gs_gb20x_gfxp_wfi=1:\n%s", text)
 		}
 	})
 
-	t.Run("blackwell-mig-hwschmode2-warns", func(t *testing.T) {
+	t.Run("blackwell-mig-hwschmode2-host-guard-disabled-warns", func(t *testing.T) {
 		h := newHealthyTwoGPUHost()
+		h.AddFile("/sys/module/nvidia/parameters/gs_gb20x_gfxp_wfi", "0\n")
 		h.LookPaths["qm"] = "/usr/sbin/qm"
 		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 			return sys.ExecResult{
 				ExitCode: 0,
-				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=1\nHwSchModeTarget=1\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=1\nBlackwell=1\nBlackwellMig=1\nAdapterName=NVIDIA RTX Pro 6000 Blackwell DC-4-4Q\n"}`,
+				Stdout:   `{"exitcode":0,"exited":1,"out-data":"HwSchMode=2\nHwSchModeManaged=1\nHwSchModeTarget=2\nRmDisableVgpuHwsBypass=1\nRmDisableVgpuHwsBypassManaged=1\nBlackwell=1\nBlackwellMig=1\nAdapterName=NVIDIA RTX Pro 6000 Blackwell DC-4-4Q\n"}`,
 			}, nil
 		}
 		var out, errBuf bytes.Buffer
-		rc := RunStatusArgs(context.Background(), h, "0.6.0", []string{"--windows-vm", "210"}, &out, &errBuf)
+		rc := RunStatusArgs(context.Background(), h, "0.6.1", []string{"--windows-vm", "210"}, &out, &errBuf)
 		if rc != ExitOK {
 			t.Fatalf("rc=%d", rc)
 		}
 		text := out.String()
-		if !strings.Contains(text, "2 (changed since install, previous value saved)") {
-			t.Errorf("expected changed-since-install for HwSchMode=2 on MIG:\n%s", text)
-		}
-		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "HwSchMode=2 (HAGS on)") {
-			t.Errorf("expected warning for HwSchMode=2 on Blackwell MIG:\n%s", text)
+		if !strings.Contains(text, "Warning:") || !strings.Contains(text, "gs_gb20x_gfxp_wfi=0") {
+			t.Errorf("expected warning for HwSchMode=2 on Blackwell MIG when host gs_gb20x_gfxp_wfi=0:\n%s", text)
 		}
 	})
 }
@@ -2564,4 +2625,58 @@ func TestUninstallRemovesTrackedHostOnlyModulesAndKeepsPreExisting(t *testing.T)
 			t.Errorf("expected update-initramfs -u -k %s; calls:\n%s", kver, allCalls)
 		}
 	})
+}
+
+func TestUninstallRefusesLiveUnloadOnFailedNVIDIAProbe(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name      string
+		dmesgLine string
+	}{
+		{"RmInitAdapter_failed", "[   12.345678] NVRM: RmInitAdapter failed! (0x25:0x1f:1834)"},
+		{"open_returning_EIO", "[   14.123456] NVRM: GPU 0000:03:00.0: GPU failed probe-time init, open returning -EIO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHealthyTwoGPUHost()
+			h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "0\n")
+			h.AddFile("/sys/bus/pci/devices/0000:04:00.0/sriov_numvfs", "0\n")
+			h.AddFile("/etc/systemd/system/nvidia-vgpu-mgr.service.d/geforce-sriov.conf", "[Unit]\nConditionKernelCommandLine=!geforce_sriov.skip\n")
+			h.AddFile("/etc/systemd/system/nvidia-xid-logd.service.d/geforce-sriov.conf", "[Unit]\nConditionKernelCommandLine=!geforce_sriov.skip\n")
+
+			var calls []string
+			h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+				calls = append(calls, name+" "+strings.Join(args, " "))
+				if name == "dmesg" {
+					return sys.ExecResult{ExitCode: 0, Stdout: tc.dmesgLine + "\n"}, nil
+				}
+				return sys.ExecResult{ExitCode: 0}, nil
+			}
+
+			var out, errBuf bytes.Buffer
+			rc := RunUninstall(ctx, h, UninstallOptions{Unload: true}, &out, &errBuf)
+			if rc != ExitOK {
+				t.Fatalf("uninstall --unload with failed probe must complete safe on-disk restore (rc=0), got rc=%d stderr=%s", rc, errBuf.String())
+			}
+			for _, c := range calls {
+				if strings.HasPrefix(c, "modprobe -r ") || strings.HasPrefix(c, "rmmod ") {
+					t.Fatalf("must NOT invoke %q after failed NVIDIA GPU probe; calls=%v", c, calls)
+				}
+			}
+			if !strings.Contains(errBuf.String(), "refusing live rmmod/modprobe -r") {
+				t.Errorf("expected failed-probe live unload warning in stderr, got:\n%s", errBuf.String())
+			}
+			if !strings.Contains(out.String(), "cold reboot") {
+				t.Errorf("expected cold reboot prompt in stdout, got:\n%s", out.String())
+			}
+			for _, gone := range []string{
+				"/etc/systemd/system/nvidia-vgpu-mgr.service.d/geforce-sriov.conf",
+				"/etc/systemd/system/nvidia-xid-logd.service.d/geforce-sriov.conf",
+			} {
+				if pathExists(h, gone) {
+					t.Errorf("expected drop-in %s removed on uninstall", gone)
+				}
+			}
+		})
+	}
 }

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this heterogeneous mixed-size vGPU placement solver, please credit https://github.com/noon-at-cgn/geforce-sriov.
+
 package driver
 
 import (

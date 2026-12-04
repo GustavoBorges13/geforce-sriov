@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov 0.6.0 top-level build (static Go CLI + minimal C hook/livepatch).
+# geforce-sriov 0.6.1 top-level build (static Go CLI + minimal C hook/livepatch).
 
-VERSION := 0.6.0
+VERSION := 0.6.1
 
 GO      ?= go
+GOOS    ?= linux
+GOARCH  ?= amd64
 PREFIX  ?= /usr/local
 DESTDIR ?=
 BINDIR  := $(PREFIX)/bin
@@ -30,7 +32,7 @@ all: $(BIN) $(HOOK)
 
 $(BIN): $(shell find cmd internal -type f -name '*.go') assets.go go.mod
 	@mkdir -p $(dir $@)
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $@ ./cmd/geforce-sriov
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o $@ ./cmd/geforce-sriov
 
 hook: $(HOOK)
 
@@ -78,7 +80,8 @@ $(GT_ISO): scripts/build-guest-tools-iso.sh $(GUEST_TOOLS_PIN) $(GUEST_TOOLS_SRC
 	fi
 	mv $@.tmp $@
 
-install: all
+install: $(HOOK)
+	@if [ ! -x "$(BIN)" ]; then $(MAKE) $(BIN); fi
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" \
 		"$(DESTDIR)$(DATADIR)/kernel" "$(DESTDIR)$(DATADIR)/kernel-plm" \
 		"$(DESTDIR)$(DATADIR)/include" "$(DESTDIR)$(DATADIR)/guest-tools"
@@ -105,10 +108,15 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/geforce-sriov"
 	rm -rf "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DATADIR)"
 
-dist: $(GT_ISO)
+dist: $(BIN) $(GT_ISO)
 	rm -rf dist
-	mkdir -p dist/$(DIST_NAME)
+	mkdir -p dist/$(DIST_NAME)/build
 	git archive HEAD | tar -x -C dist/$(DIST_NAME)
+	install -m 0755 $(BIN) dist/$(DIST_NAME)/build/geforce-sriov
+	@if ldd dist/$(DIST_NAME)/build/geforce-sriov 2>&1 | grep -q '=>'; then \
+		echo "ERROR: dist/$(DIST_NAME)/build/geforce-sriov is dynamically linked" >&2; \
+		exit 1; \
+	fi
 	cp $(GT_ISO) dist/$(DIST_NAME)/
 	tar -C dist --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
 		--mode=u+rw,go=rX -cf - $(DIST_NAME) | gzip -n > dist/$(DIST_NAME).tar.gz

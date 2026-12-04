@@ -164,7 +164,7 @@ What `install.cmd` handles:
 - **Generation-aware scoping:** On **Ampere-only guests**, skips unnecessary offload registry overrides and binary patches while keeping Fast Startup and Windows Update driver-block hygiene (pass `/forcepatch` when building a pre-attach template image).
 - **Registry settings:** On Ada, Blackwell, mixed, or `/forcepatch` guests, sets `RMSetVgpuGspPluginOffloadMode=0` under `HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm` and every known NVIDIA display class key, then restarts the adapter (`Rm4598628` is Linux-only).
 - **User-space patches:** Patches `nvxdapix.dll` on R580 Ada/Blackwell drivers. On R620 (62x.xx) drivers and Ampere-only guests, zero file edits are needed.
-- **Blackwell 21.x HAGS:** Disables hardware-accelerated GPU scheduling (`HwSchMode=1`) and sets `RmDisableVgpuHwsBypass=1` on R620 Blackwell guests across both standard and MIG-backed profiles (see below).
+- **Blackwell 21.x HAGS:** Enables hardware-accelerated GPU scheduling (`HwSchMode=2`) alongside `RmDisableVgpuHwsBypass=1` across all R620 Blackwell Windows guests (both standard time-sliced and MIG-backed profiles), enabling DLSS Frame Generation when paired with host `gs_gb20x_gfxp_wfi=1` (see below).
 - **Fast Startup:** Offers `powercfg /h off` when Fast Startup and hibernation are both enabled (Fast Startup causes BSODs with vGPU on Proxmox VE).
 - **Windows Update driver block:** Sets Windows Group Policy `DenyDeviceIDs` for the vGPU hardware IDs only so Windows Update does not replace your vGPU driver. Pass `/allowdriverupdates` to skip or remove it.
 
@@ -180,20 +180,23 @@ What `install.cmd` handles:
 
 ## Hardware-accelerated GPU scheduling
 
-On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, across both standard time-sliced and MIG-backed profiles, `install.cmd` disables hardware-accelerated GPU scheduling (`HwSchMode=1`) to prevent hardware-scheduled 3D/WGL GPU faults on CPU-RM hosts and routes compute scheduling through NVIDIA's host CPU vGPU plugin (`RmDisableVgpuHwsBypass=1`) so CUDA and 3D work together:
+On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, `geforce-sriov 0.6.1+` applies a host-side open-C guard (`nvidia.gs_gb20x_gfxp_wfi=1` in `nvidia.ko`) that prevents `GB20x` `PE_FIRO` preemption faults across both standard time-sliced and MIG-backed profiles without modifying guest binaries or adding preemption registry keys. For all Blackwell 21.x Windows guests (standard and MIG), `install.cmd` sets:
 
 | Registry value | Key | Data |
 |---|---|---|
-| `HwSchMode` | `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` | `1` (disabled) |
+| `HwSchMode` | `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` | `2` (enabled, supports DLSS Frame Generation / Multi Frame Generation) |
 | `RmDisableVgpuHwsBypass` | `HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters` | `1` |
 
+- `RmDisableVgpuHwsBypass=1` routes compute scheduling through NVIDIA's host CPU vGPU plugin so CUDA and 3D work together reliably.
 - `install.cmd` backs up prior values to `%ProgramData%\geforce-sriov\hags.xml`, writes both DWORDs, and reads them back. **Restart Windows** for both values to take effect.
+- Upgrading a standard or MIG Blackwell guest from `0.6.0` (`HwSchMode=1`) to `0.6.1` (`HwSchMode=2`) updates `HwSchMode` cleanly while preserving the original pre-install backup for uninstall.
 - `HwSchMode` is guest-wide (applies to every display adapter in the VM). Ada, Ampere, and 19.x guests are not modified.
 - **Check from Proxmox host:** if the VM runs the QEMU guest agent, run:
   ```sh
   sudo geforce-sriov status --windows-vm <VMID>
   sudo geforce-sriov report --windows-vm <VMID>
   ```
+  `status --windows-vm` accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi=1` is active (as well as `HwSchMode=1`), and warns if `RmDisableVgpuHwsBypass=1` is missing or if `HwSchMode=2` is used without the host guard active.
 - **Revert:** run `uninstall.cmd /keepdriver` and accept the scheduling restore step (values you manually changed later are left untouched).
 
 ## Guest tools ISO

@@ -79,7 +79,7 @@ Any minor version in NVIDIA's **R580** (vGPU 19.x) or **R620** (vGPU 21.x) branc
 | **Blackwell** | RTX PRO 6000 Blackwell (`10de:2bb5`) | 32 | Host `620.70.04` / Linux `620.73.04` / Win `621.40` | Host `580.159.01` / Linux `580.159.03` / Win `582.53` |
 
 - **217 listed GPUs** plus automatic generation inference for unlisted PCI IDs. Run `geforce-sriov devices` to inspect installed GPUs (`geforce-sriov devices --supported` for the full catalog) or see [Supported cards](docs/devices.md).
-- **Host requirements:** x86_64 Linux KVM host, kernel 5.15+ with `CONFIG_PCI_IOV`, IOMMU (VT-d / AMD-Vi) + Above 4G Decoding, Go 1.23+, `gcc`, `make`, `dkms`, `pciutils`, kernel headers.
+- **Host requirements:** x86_64 Linux KVM host, kernel 5.15+ with `CONFIG_PCI_IOV`, IOMMU (VT-d / AMD-Vi) + Above 4G Decoding, `gcc`, `make`, `dkms`, `pciutils`, kernel headers (Go 1.23+ is only needed when building from source; release tarballs include the pre-built static `linux/amd64` binary).
 - **Guest drivers:** Stock NVIDIA vGPU guest drivers (matching the host release). No guest kernel driver edits.
 
 ## Quick start
@@ -87,13 +87,15 @@ Any minor version in NVIDIA's **R580** (vGPU 19.x) or **R620** (vGPU 21.x) branc
 Download your NVIDIA vGPU software for Linux KVM `.zip` (for example `NVIDIA-GRID-Linux-KVM-620.70.04-620.73.04-621.40.zip`) into your home folder or `~/Downloads`, then:
 
 ```sh
-# 1. Build and install geforce-sriov (Go CLI + minimal C hook)
-tar xzf geforce-sriov-0.6.0.tar.gz && cd geforce-sriov-0.6.0
-make && sudo make install
+# 1. Install geforce-sriov (release tarball ships pre-built static binary; compiles minimal C hook)
+tar xzf geforce-sriov-0.6.1.tar.gz && cd geforce-sriov-0.6.1
+sudo make install
 
 # 2. Run the interactive setup wizard (patches driver, sets up systemd, builds guest-tools ISO)
 sudo geforce-sriov setup
 ```
+
+Building from a git clone instead of a release tarball? Run `make && sudo make install` (requires Go 1.23+).
 
 Then reboot, verify, and attach a VM:
 

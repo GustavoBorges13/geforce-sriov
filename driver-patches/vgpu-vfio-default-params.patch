@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 # geforce-sriov: per-PF default vgpu_params injection in nvidia-vgpu-vfio.ko.
 #
 # Adds a writable default_vgpu_params module parameter

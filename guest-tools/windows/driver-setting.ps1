@@ -8,8 +8,10 @@
 # finds it; a device instance that Windows creates later has no value until the tools run again. Only present devices are
 # restarted. apply works while the device shows Code 43. uninstall.cmd offers to remove the value (Invoke-GspRemove); without
 # it the adapter shows Code 43 again.
-# On a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver, install.ps1 also disables hardware-accelerated GPU scheduling
-# and sets the CPU-serviced scheduling flag in $HAGS_VALUES (Invoke-HagsApply), saving what it found once; uninstall puts those back (Invoke-HagsRestore).
+# On a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver (standard time-sliced and MIG-backed profiles alike),
+# install.ps1 also enables hardware-accelerated GPU scheduling (HwSchMode=2) and sets the CPU-serviced
+# scheduling flag (RmDisableVgpuHwsBypass=1) via Invoke-HagsApply. The previous values are saved once;
+# uninstall puts them back (Invoke-HagsRestore).
 param(
 	[ValidateSet('apply', 'status')][string]$Action,
 	[switch]$ForcePatch
@@ -19,15 +21,16 @@ $NAME = 'RMSetVgpuGspPluginOffloadMode'
 $SVC = 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm'
 $CLASS = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'   # the display adapter class
 # GPU scheduling on a Blackwell vGPU with a 21.x driver (both standard time-sliced and MIG-backed profiles):
-# HwSchMode=1 keeps hardware-accelerated GPU scheduling (HAGS) off for the whole guest (one GraphicsDrivers value for every
-# adapter), preventing WDDM 3D/WGL GPU faults on CPU-RM hosts, and RmDisableVgpuHwsBypass=1 routes compute scheduling through
-# the host's CPU vGPU plugin instead of the VF doorbell so CUDA works reliably. Windows and the driver read both at boot, so
-# a change needs a restart.
+# Keep hardware-accelerated GPU scheduling on (HwSchMode=2), enabling DLSS Frame Generation and Windows 11
+# desktop stability when paired with the host's GB20x GFXP-to-WFI guard, alongside RmDisableVgpuHwsBypass=1
+# so compute scheduling routes through the host's CPU vGPU plugin.
+# Windows and the driver read both at boot, so a change needs a restart.
 $HAGS_VALUES = @(
-	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 1 }
+	[pscustomobject]@{ Key = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; Name = 'HwSchMode'; Value = 2 }
 	[pscustomobject]@{ Key = "$SVC\Parameters"; Name = 'RmDisableVgpuHwsBypass'; Value = 1 }
 )
-$HAGS_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
+$HAGS_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling on (HwSchMode=2) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
+$HAGS_OFF_SENTENCE = 'The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter.'
 function Get-RegVal($path, $name) { (Get-ItemProperty -LiteralPath $path -Name $name -ErrorAction SilentlyContinue).$name }
 function Set-RegVal($path, $name, $value, $type) {
 	if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }   # only for a missing key: -Force on an existing key clears its subkeys
@@ -57,6 +60,10 @@ function Get-GuestKeys($devs) {   # the service key, the present devices' class 
 function Restart-NvDevice($id) { $o = & pnputil.exe /restart-device "$id" 2>&1; if ($LASTEXITCODE -ne 0) { throw "pnputil /restart-device failed ($LASTEXITCODE): $o" } }
 function Test-BlackwellDevice($d) {   # the Blackwell PCI ID range of the host device table (2b00 to 2fff): the vGPU ID 2BB5 and native IDs alike
 	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_2[B-F][0-9A-F]{2}(?:&|\\|$)'
+}
+function Get-HagsSentenceForValues($values) {
+	$hw = $values | Where-Object Name -eq 'HwSchMode' | Select-Object -First 1
+	if ($hw -and $hw.Value -eq 1) { $HAGS_OFF_SENTENCE } else { $HAGS_SENTENCE }
 }
 function Test-AmpereDevice($d) {   # Ampere PCI IDs: GA10x (2200 to 25ff) and GA100 (20b0 to 20ff)
 	"$($d.InstanceId)" -match '^PCI\\VEN_10DE&DEV_(?:2[2-5][0-9A-F]{2}|20[B-F][0-9A-F])(?:&|\\|$)'
@@ -209,13 +216,22 @@ function Get-HagsStatus {
 	$current = Get-HagsCurrent
 	$record = Get-HagsRecord
 	$saved = Test-Path -LiteralPath $record
+	$savedByName = @{}
+	if ($saved) {
+		foreach ($p in @(Import-Clixml -LiteralPath $record)) {
+			if ($p.Name) { $savedByName[$p.Name] = $p }
+		}
+	}
+	$expectedValues = @()
 	foreach ($v in $HAGS_VALUES) {
+		$exp = if ($saved -and $savedByName.ContainsKey($v.Name)) { Get-HagsExpectedValue $v $savedByName[$v.Name] } else { $v }
+		$expectedValues += $exp
 		$owner = if (-not $saved) { 'not managed by the tools' }
-			elseif (Test-HagsValue $v $current[$v.Name]) { 'set by the tools, previous value saved' }
+			elseif (Test-HagsValue $exp $current[$v.Name]) { 'set by the tools, previous value saved' }
 			else { 'changed since install, previous value saved' }
 		"$($v.Name)`: $(Format-HagsValue $current[$v.Name]); $owner"
 	}
-	if ($saved -and (Test-HagsSet $current $HAGS_VALUES)) { $HAGS_SENTENCE }
+	if ($saved -and (Test-HagsSet $current $expectedValues)) { Get-HagsSentenceForValues $expectedValues }
 }
 function Test-GuestDwordsNeeded($devs) {   # any key that does not hold every DWORD it should
 	foreach ($t in @(Get-GuestKeys $devs)) {

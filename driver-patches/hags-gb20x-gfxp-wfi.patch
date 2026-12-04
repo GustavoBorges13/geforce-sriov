@@ -1,0 +1,198 @@
+# geforce-sriov: Blackwell GB20x PE_FIRO GFXP-to-WFI guard for vGPU HAGS.
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
+#
+# Root cause:
+#   On Blackwell GB202/GB203/GB205/GB206/GB207 (bPeFiroBufferEnabled=NV_TRUE),
+#   3D GFXP preemption requires a 6th save buffer: GR_CTX_BUFFER_SETUP (PE_FIRO,
+#   vMemPtrs[8], ctxHeader+0x15c/+0x160). Stock Windows vGPU guest nvlddmkm.sys
+#   (R620) disables cap 0x2f (GFXP_POOL) on vGPU while keeping cap 0x2e (GFXP,
+#   mode=1), never allocates GR_CTX_BUFFER_SETUP, and sends 0x20801211
+#   (NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND) with gfxpPreemptMode=1 and
+#   vMemPtrs[8]=0. Host RM accepts vMemPtrs[8]=0 with NV_OK and writes 0x0 into
+#   ctxHeader+0x15c/+0x160, causing an immediate VF-owned GR MMU fault (Xid 31)
+#   and GPCCS[0] SAVE stall (Xid 109) on the first mid-draw HWS preemption under
+#   Windows HAGS (HwSchMode=2).
+#
+# Fix:
+#   Intercept NV_ESC_RM_CONTROL (0x2A) for 0x20801211 before rm_ioctl() when
+#   flags has GFXP_SET (bit 1), gfxpPreemptMode == 1 (non-pooled GFXP), and
+#   vMemPtrs[8] == 0. Query NV2080_CTRL_CMD_MC_GET_ARCH_INFO (0x20801701) on
+#   (hClient, hObject) to match GB202/GB203/GB205/GB206/GB207 at runtime (zero
+#   effect on Ada/Ampere/Hopper/GB100/GB200, bare-metal GFXP_POOL mode=2, or
+#   callers supplying vMemPtrs[8] != 0). Downgrade gfxpPreemptMode to 0 (WFI),
+#   zero vMemPtrs[0..8], and let rm_ioctl() complete with NV_OK so both RM and
+#   libnvidia-vgpu.so migration state stay consistent while keeping HAGS active.
+#
+# Runtime toggle:
+#   nvidia.gs_gb20x_gfxp_wfi=1 (default ON; writable 0644 in /sys/module/nvidia/parameters/)
+--- a/nvidia/nv.c
++++ b/nvidia/nv.c
+@@ -2808,7 +2808,157 @@
+ 
++/* geforce-sriov: Blackwell GB20x PE_FIRO GFXP->WFI guard for vGPU HAGS. */
++static int gs_gb20x_gfxp_wfi = 1;
++module_param(gs_gb20x_gfxp_wfi, int, 0644);
++MODULE_PARM_DESC(gs_gb20x_gfxp_wfi,
++    "Downgrade GB20x non-pooled GFXP (mode=1) missing PE_FIRO SETUP buffer to WFI (1=on, 0=off)");
++MODULE_INFO(gs_gb20x_gfxp_wfi, "1");
++
++#define GS_GFXP_NV_ESC_RM_CONTROL              0x2A
++#define GS_GFXP_NVOS54_FLAGS_IRQL_RAISED       0x00000001U
++#define GS_GFXP_NVOS54_FLAGS_FINN_SERIALIZED   0x00000004U
++#define GS_GFXP_CTRL_CMD_PREEMPTION_BIND       0x20801211U
++#define GS_GFXP_CTRL_CMD_MC_GET_ARCH_INFO      0x20801701U
++#define GS_GFXP_FLAG_GFXP_SET                  (1U << 1)
++#define GS_GFXP_MODE_WFI                       0U
++#define GS_GFXP_MODE_GFXP                      1U
++#define GS_GFXP_BUF_SETUP                      8U
++#define GS_GFXP_BUF_COUNT                      9U
++#define GS_GFXP_ARCH_GB200                     0x000001B0U
++
++typedef struct {
++    NvU32 hClient;
++    NvU32 hObject;
++    NvU32 cmd;
++    NvU32 flags;
++    NvU64 params;
++    NvU32 paramsSize;
++    NvU32 status;
++} gs_gfxp_nvos54_t;
++
++typedef struct {
++    NvU32 flags;
++    NvU32 hClient;
++    NvU32 hChannel;
++    NvU32 pad0;
++    NvU64 vMemPtrs[GS_GFXP_BUF_COUNT];
++    NvU32 gfxpPreemptMode;
++    NvU32 cilpPreemptMode;
++    NvU64 grRouteInfo[2];
++} gs_preempt_bind_params_t;
++
++typedef struct {
++    NvU32 architecture;
++    NvU32 implementation;
++    NvU32 revision;
++    NvU8  subRevision;
++    NvU8  pad[3];
++} gs_mc_arch_info_t;
++
++static atomic_long_t gs_gb20x_gfxp_wfi_hits = ATOMIC_LONG_INIT(0);
++
++static inline NvBool gs_is_gb20x_pe_firo_impl(NvU32 arch, NvU32 impl)
++{
++    if (arch != GS_GFXP_ARCH_GB200)
++        return NV_FALSE;
++    switch (impl) {
++        case 0x2U: /* GB202 */
++        case 0x3U: /* GB203 */
++        case 0x5U: /* GB205 */
++        case 0x6U: /* GB206 */
++        case 0x7U: /* GB207 */
++            return NV_TRUE;
++        default:
++            return NV_FALSE;
++    }
++}
++
++static void gs_sanitize_gb20x_gfxp_bind(
++    nvidia_stack_t *sp,
++    nv_state_t *nv,
++    nv_file_private_t *nvfp,
++    void *arg_copy,
++    size_t arg_size
++)
++{
++    const gs_gfxp_nvos54_t *ctl = arg_copy;
++    gs_preempt_bind_params_t orig, mod;
++    gs_mc_arch_info_t arch;
++    gs_gfxp_nvos54_t arch_ctl;
++    void __user *up;
++
++    BUILD_BUG_ON(sizeof(gs_gfxp_nvos54_t) != 0x20U);
++    BUILD_BUG_ON(offsetof(gs_gfxp_nvos54_t, params) != 0x10U);
++    BUILD_BUG_ON(offsetof(gs_gfxp_nvos54_t, paramsSize) != 0x18U);
++    BUILD_BUG_ON(offsetof(gs_gfxp_nvos54_t, status) != 0x1cU);
++    BUILD_BUG_ON(sizeof(gs_preempt_bind_params_t) != 0x70U);
++    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, vMemPtrs) != 0x10U);
++    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, vMemPtrs) + GS_GFXP_BUF_SETUP * sizeof(NvU64) != 0x50U);
++    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, gfxpPreemptMode) != 0x58U);
++    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, cilpPreemptMode) != 0x5cU);
++    BUILD_BUG_ON(offsetof(gs_preempt_bind_params_t, grRouteInfo) != 0x60U);
++    BUILD_BUG_ON(sizeof(gs_mc_arch_info_t) != 0x10U);
++    BUILD_BUG_ON(sizeof(gs_mc_arch_info_t) > sizeof(gs_preempt_bind_params_t));
++
++    if (!READ_ONCE(gs_gb20x_gfxp_wfi) || !NV_IS_CTL_DEVICE(nv))
++        return;
++    if (arg_size != sizeof(*ctl) || ctl->cmd != GS_GFXP_CTRL_CMD_PREEMPTION_BIND)
++        return;
++    if ((ctl->flags & (GS_GFXP_NVOS54_FLAGS_IRQL_RAISED | GS_GFXP_NVOS54_FLAGS_FINN_SERIALIZED)) != 0U)
++        return;
++    if (ctl->paramsSize != sizeof(orig) || ctl->params == 0ULL)
++        return;
++
++    up = (void __user *)(unsigned long)ctl->params;
++    if (!access_ok(up, sizeof(orig)) || copy_from_user(&orig, up, sizeof(orig)) != 0)
++        return;
++
++    /* Fast path: only non-pooled GFXP (mode=1) with missing PE_FIRO SETUP buffer */
++    if ((orig.flags & GS_GFXP_FLAG_GFXP_SET) == 0U ||
++        orig.gfxpPreemptMode != GS_GFXP_MODE_GFXP ||
++        orig.vMemPtrs[GS_GFXP_BUF_SETUP] != 0ULL)
++        return;
++
++    /* Runtime per-GPU check via NV2080_CTRL_CMD_MC_GET_ARCH_INFO (0x20801701),
++     * temporarily reusing the calling thread's 0x70-B writable user buffer
++     * (saved in orig and always restored on non-GB20x or error). */
++    memset(&arch_ctl, 0, sizeof(arch_ctl));
++    arch_ctl.hClient    = ctl->hClient;
++    arch_ctl.hObject    = ctl->hObject;
++    arch_ctl.cmd        = GS_GFXP_CTRL_CMD_MC_GET_ARCH_INFO;
++    arch_ctl.params     = ctl->params;
++    arch_ctl.paramsSize = sizeof(arch);
++
++    memset(&arch, 0, sizeof(arch));
++    if (rm_ioctl(sp, nv, nvfp, GS_GFXP_NV_ESC_RM_CONTROL, &arch_ctl, sizeof(arch_ctl)) == NV_OK &&
++        arch_ctl.status == NV_OK &&
++        copy_from_user(&arch, up, sizeof(arch)) == 0 &&
++        gs_is_gb20x_pe_firo_impl(arch.architecture, arch.implementation))
++    {
++        mod = orig;
++        mod.gfxpPreemptMode = GS_GFXP_MODE_WFI;
++        memset(mod.vMemPtrs, 0, sizeof(mod.vMemPtrs));
++        if (copy_to_user(up, &mod, sizeof(mod)) == 0)
++        {
++            long hits = atomic_long_inc_return(&gs_gb20x_gfxp_wfi_hits);
++            printk_ratelimited(KERN_INFO
++                "NVRM: gs_gb20x_gfxp_wfi: downgraded GB20x (arch=0x%x impl=0x%x) "
++                "0x20801211 GFXP mode=1 (vMemPtrs[8]=0) -> WFI "
++                "(hits=%ld, hClient=0x%x, hChannel=0x%x)\n",
++                arch.architecture, arch.implementation, hits,
++                orig.hClient, orig.hChannel);
++            return;
++        }
++    }
++
++    /* Non-GB20x (Ada/Ampere/Hopper/GB100/GB200) or query/copy failure: restore verbatim */
++    if (copy_to_user(up, &orig, sizeof(orig)) != 0)
++        printk_ratelimited(KERN_WARNING
++            "NVRM: gs_gb20x_gfxp_wfi: failed to restore 0x20801211 user buffer\n");
++}
++
+ int
+ nvidia_ioctl(
+     struct inode *inode,
+     struct file *file,
+     unsigned int cmd,
+     unsigned long i_arg)
+@@ -2932,6 +3082,9 @@
+         goto done;
+     }
+ 
++    if (arg_cmd == GS_GFXP_NV_ESC_RM_CONTROL)
++        gs_sanitize_gb20x_gfxp_bind(sp, nv, &nvlfp->nvfp, arg_copy, arg_size);
++
+     switch (arg_cmd)
+     {
+         case NV_ESC_QUERY_DEVICE_INTR:

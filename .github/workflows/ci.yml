@@ -166,24 +166,30 @@ jobs:
           test -f kernel/geforce_sriov.ko
           test -f kernel-plm/geforce_sriov_plm.ko
 
-  # The release tarball carries the guest tools ISO, built from files in git; `make dist` refuses
-  # an ISO that does not match guest-tools/iso.sha256. A tag push attaches the tarball to the
-  # release of that tag (a draft is created if the release does not exist yet). A tarball the
-  # release carries already, with its SHA256SUMS, is never replaced: this build must match it.
+  # The release tarball carries the pre-built static linux/amd64 binary and the guest tools ISO,
+  # built from files in git; `make dist` refuses an ISO that does not match guest-tools/iso.sha256.
+  # A tag push attaches the tarball and SHA256SUMS to the release of that tag (a draft is created
+  # if the release does not exist yet), and attests SLSA build provenance on public releases. A
+  # tarball the release carries already is never replaced: this build must match it.
   dist-and-iso:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y xorriso shellcheck
       - name: shellcheck and POSIX sh syntax
         run: |
           shellcheck -S warning scripts/build-guest-tools-iso.sh
           dash -n scripts/build-guest-tools-iso.sh
-      - name: Build the tarball (and the ISO, checked against its pin)
+      - name: Build the tarball (static binary and pinned ISO)
         run: |
           make dist
           echo "VERSION=$(sed -n 's/^VERSION := //p' Makefile)" >>"$GITHUB_ENV"
@@ -191,20 +197,44 @@ jobs:
         run: |
           tar -xzOf "dist/geforce-sriov-$VERSION.tar.gz" "geforce-sriov-$VERSION/geforce-sriov-guest-tools-$VERSION.iso" | sha256sum | cut -d' ' -f1 | cmp - guest-tools/iso.sha256
           sh tests/docs/test-no-nvidia-files.sh "dist/geforce-sriov-$VERSION.tar.gz"
+      - name: Go-less install smoke test
+        run: |
+          rm -rf "$RUNNER_TEMP/dist-install-test" "$RUNNER_TEMP/destdir"
+          mkdir -p "$RUNNER_TEMP/dist-install-test"
+          tar -xzf "dist/geforce-sriov-$VERSION.tar.gz" -C "$RUNNER_TEMP/dist-install-test"
+          cd "$RUNNER_TEMP/dist-install-test/geforce-sriov-$VERSION"
+          test -x build/geforce-sriov
+          ! ldd build/geforce-sriov 2>&1 | grep -q '=>'
+          env PATH="/usr/bin:/bin" sh -ec '
+            ! command -v go
+            make install DESTDIR="$1"
+          ' _ "$RUNNER_TEMP/destdir"
+          "$RUNNER_TEMP/destdir/usr/local/bin/geforce-sriov" --version | grep -qF "$VERSION"
+          test -f "$RUNNER_TEMP/destdir/usr/local/lib/geforce-sriov/libgeforce_sriov.so"
       - uses: actions/upload-artifact@v4
         with:
           name: geforce-sriov-${{ env.VERSION }}
           path: dist/geforce-sriov-${{ env.VERSION }}.tar.gz
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v') && github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/geforce-sriov-${{ env.VERSION }}.tar.gz
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tarball="geforce-sriov-$VERSION.tar.gz"
-          if gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null | grep -qxF "$tarball"; then
+          (cd dist && sha256sum "$tarball" > SHA256SUMS)
+          assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if printf '%s\n' "$assets" | grep -qxF "$tarball"; then
             gh release download "$GITHUB_REF_NAME" --pattern "$tarball" --output "$RUNNER_TEMP/$tarball"
             cmp "$RUNNER_TEMP/$tarball" "dist/$tarball"
           else
             gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes ""
             gh release upload "$GITHUB_REF_NAME" "dist/$tarball"
+          fi
+          if ! printf '%s\n' "$assets" | grep -qxF "SHA256SUMS"; then
+            gh release upload "$GITHUB_REF_NAME" "dist/SHA256SUMS"
           fi

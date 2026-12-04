@@ -429,7 +429,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 			if existing.ClientAcceptSkipped && !existing.ClientAccept && fastGuestVer == existing.LinuxPkgVersion {
 				wantClientAccept = false
 			}
-			wantSrcHash := computeSourcePatchesHashFor(opts.Config.KeepBootDisplay(), wantClientAccept, opts.Config.OpenCScheduler, true, true, fastGuestVer, opts.SourcePatchReader)
+			wantSrcHash := computeSourcePatchesHashFor(opts.Config.KeepBootDisplay(), wantClientAccept, opts.Config.OpenCScheduler, true, true, true, fastGuestVer, opts.SourcePatchReader)
 			if buildRecordMatches(h, existing, targetKernel, driverVer, plan, wantRows, wantedMods, wantSrcHash, wantPatchSpecHash, installedPath) {
 				res.AlreadyPrepared = true
 				res.Record = existing
@@ -589,6 +589,12 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 		openCSchedApplied = true
 	}
 
+	hagsGFXPWFIApplied := false
+	if err := applyNamedPatch("hags-gb20x-gfxp-wfi.patch", nil); err != nil {
+		return nil, fmt.Errorf("apply hags-gb20x-gfxp-wfi.patch: %w", err)
+	}
+	hagsGFXPWFIApplied = true
+
 	osFreeMemGuardApplied := false
 	if err := applyNamedPatch("os-free-mem-vmalloc-guard.patch", nil); err != nil {
 		return nil, fmt.Errorf("apply os-free-mem-vmalloc-guard.patch: %w", err)
@@ -632,7 +638,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	stockRawKO := stockLookup.rawKO
 	stockSHA := stockLookup.sha256
 
-	if !clientAcceptApplied && !openCSchedApplied && !osFreeMemGuardApplied && len(stockRawKO) > 0 {
+	if !clientAcceptApplied && !openCSchedApplied && !hagsGFXPWFIApplied && !osFreeMemGuardApplied && len(stockRawKO) > 0 {
 		if err := opts.Patcher.CompareText(stockRawKO, builtCoreBytes, patchRes.Sites); err != nil {
 			return nil, fmt.Errorf(".text verification failed for nvidia.ko: %w", err)
 		}
@@ -779,7 +785,7 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	res.Warnings = append(res.Warnings, mpRes.Warnings...)
 
 	// 10. Write config.BuildRecord.
-	srcPatchHash := computeSourcePatchesHashFor(opts.Config.KeepBootDisplay(), clientAcceptApplied, openCSchedApplied, osFreeMemGuardApplied, true, linuxGuestVer, opts.SourcePatchReader)
+	srcPatchHash := computeSourcePatchesHashFor(opts.Config.KeepBootDisplay(), clientAcceptApplied, openCSchedApplied, hagsGFXPWFIApplied, osFreeMemGuardApplied, true, linuxGuestVer, opts.SourcePatchReader)
 	combinedPatchsetHash := CombinePatchsetHash(patchRes.PatchsetHash, srcPatchHash)
 	buildID := readModuleBuildID(ctx, h, installedCorePath)
 	rec := config.BuildRecord{
@@ -934,7 +940,7 @@ func wantedKernelModules(cfg config.Config) []string {
 // PatchSpecVersion is bumped whenever the tool adds or modifies ELF binary
 // patch rows or payloads so existing driver-build caches automatically rebuild
 // on upgrade.
-const PatchSpecVersion = "v0.6.0-r7"
+const PatchSpecVersion = "v0.6.1-r1"
 
 // ComputePatchSpecHash returns a deterministic SHA-256 hex digest covering
 // PatchSpecVersion and the exact ordered list of ELF binary patch row names

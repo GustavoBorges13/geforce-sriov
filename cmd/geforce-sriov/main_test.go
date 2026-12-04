@@ -457,6 +457,20 @@ const fakeMainNVC = "" +
 	"static void __exit nvidia_exit_module(void)\n" +
 	"{\n" +
 	"}\n" +
+	"\n" +
+	"int\n" +
+	"nvidia_ioctl(\n" +
+	"    struct inode *inode,\n" +
+	"    struct file *file,\n" +
+	"    unsigned int cmd,\n" +
+	"    unsigned long i_arg)\n" +
+	"{\n" +
+	"        goto done;\n" +
+	"    }\n" +
+	"\n" +
+	"    switch (arg_cmd)\n" +
+	"    {\n" +
+	"        case NV_ESC_QUERY_DEVICE_INTR:\n" +
 	"        case NV_ESC_CHECK_VERSION_STR:\n" +
 	"        {\n" +
 	"            NV_CTL_DEVICE_ONLY(nv);\n" +

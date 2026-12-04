@@ -16,6 +16,10 @@ import (
 const (
 	vgpudDropInPath         = "/etc/systemd/system/nvidia-vgpud.service.d/geforce-sriov.conf"
 	vgpudDropInTemplate     = "systemd/nvidia-vgpud.service.d/geforce-sriov.conf.in"
+	vgpuMgrDropInPath       = "/etc/systemd/system/nvidia-vgpu-mgr.service.d/geforce-sriov.conf"
+	vgpuMgrDropInTemplate   = "systemd/nvidia-vgpu-mgr.service.d/geforce-sriov.conf.in"
+	xidLogdDropInPath       = "/etc/systemd/system/nvidia-xid-logd.service.d/geforce-sriov.conf"
+	xidLogdDropInTemplate   = "systemd/nvidia-xid-logd.service.d/geforce-sriov.conf.in"
 	unselectedReleaseDriver = "geforce-sriov-released"
 )
 
@@ -46,24 +50,57 @@ func RenderVGPUDDropIn(binDir, hookPath string, needIdentity bool) (string, erro
 	return strings.Join(out, "\n"), nil
 }
 
-// InstallVGPUDDropIn manages nvidia-vgpud.service.d/geforce-sriov.conf.
-// Whenever at least one GPU is selected (hasSelectedCards), the drop-in is
-// always installed so ConditionKernelCommandLine, ExecStartPre readiness checks,
+// RenderSkipDropIn renders an embedded ConditionKernelCommandLine=!geforce_sriov.skip
+// drop-in template (such as nvidia-vgpu-mgr or nvidia-xid-logd).
+func RenderSkipDropIn(templatePath string) (string, error) {
+	raw, err := geforcesriov.SystemdUnits.ReadFile(templatePath)
+	if err != nil {
+		return "", fmt.Errorf("read embedded template %s: %w", templatePath, err)
+	}
+	return strings.ReplaceAll(string(raw), "@VERSION@", devices.Version), nil
+}
+
+func systemdUnitExists(host sys.Host, unitName string) bool {
+	for _, dir := range []string{"/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"} {
+		if _, err := host.Stat(rootRel(host, filepath.Join(dir, unitName))); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// InstallVGPUDDropIn manages nvidia-vgpud.service.d/geforce-sriov.conf as well as
+// the matching ConditionKernelCommandLine=!geforce_sriov.skip drop-ins for
+// nvidia-vgpu-mgr.service (always) and nvidia-xid-logd.service (when installed).
+// Whenever at least one GPU is selected (hasSelectedCards), the drop-ins are
+// installed so ConditionKernelCommandLine, ExecStartPre readiness checks,
 // and EnvironmentFile (NV_VGPU_CFG_FILE) stay active; Environment=LD_PRELOAD=
-// is included only when needIdentity is true (D194). The drop-in is removed
-// only when zero GPUs are selected.
+// is included in nvidia-vgpud only when needIdentity is true (D194). The drop-ins
+// are removed only when zero GPUs are selected.
 func InstallVGPUDDropIn(ctx context.Context, host sys.Host, hasSelectedCards, needIdentity bool, opts Options) error {
 	opts = opts.withDefaults()
 	dropIn := rootRel(host, vgpudDropInPath)
+	mgrDropIn := rootRel(host, vgpuMgrDropInPath)
+	xidDropIn := rootRel(host, xidLogdDropInPath)
 
 	if !hasSelectedCards {
-		if _, err := host.Stat(dropIn); err == nil {
-			if opts.DryRun {
-				opts.logf("[dry-run] no GPU selected; would remove %s", vgpudDropInPath)
-				return nil
+		removed := false
+		for _, pair := range [][2]string{
+			{vgpudDropInPath, dropIn},
+			{vgpuMgrDropInPath, mgrDropIn},
+			{xidLogdDropInPath, xidDropIn},
+		} {
+			if _, err := host.Stat(pair[1]); err == nil {
+				if opts.DryRun {
+					opts.logf("[dry-run] no GPU selected; would remove %s", pair[0])
+					continue
+				}
+				opts.logf("no GPU selected; removing %s", pair[0])
+				_ = host.Remove(pair[1])
+				removed = true
 			}
-			opts.logf("no GPU selected; removing %s", vgpudDropInPath)
-			_ = host.Remove(dropIn)
+		}
+		if removed && !opts.DryRun {
 			_, _ = host.Run(ctx, "systemctl", "daemon-reload")
 		}
 		return nil
@@ -73,27 +110,61 @@ func InstallVGPUDDropIn(ctx context.Context, host sys.Host, hasSelectedCards, ne
 	if err != nil {
 		return &ExitError{Code: ExitFail, Msg: "failed to render nvidia-vgpud drop-in", Err: err}
 	}
-
-	if existing, err := host.ReadFile(dropIn); err == nil && bytes.Equal(existing, []byte(rendered)) {
-		return nil // already up to date
-	}
-	if opts.DryRun {
-		opts.logf("[dry-run] would install %s", vgpudDropInPath)
-		return nil
+	mgrRendered, err := RenderSkipDropIn(vgpuMgrDropInTemplate)
+	if err != nil {
+		return &ExitError{Code: ExitFail, Msg: "failed to render nvidia-vgpu-mgr drop-in", Err: err}
 	}
 
-	if err := host.MkdirAll(filepath.Dir(dropIn), 0o755); err != nil {
-		return exitErr(ExitFail, "failed to create %s: %v", filepath.Dir(dropIn), err)
+	syncDropIn := func(absPath, hostPath, content, label string) (bool, error) {
+		if existing, err := host.ReadFile(hostPath); err == nil && bytes.Equal(existing, []byte(content)) {
+			return false, nil
+		}
+		if opts.DryRun {
+			opts.logf("[dry-run] would install %s", absPath)
+			return false, nil
+		}
+		if err := host.MkdirAll(filepath.Dir(hostPath), 0o755); err != nil {
+			return false, exitErr(ExitFail, "failed to create %s: %v", filepath.Dir(hostPath), err)
+		}
+		if err := host.AtomicWriteFile(hostPath, []byte(content), 0o644); err != nil {
+			return false, exitErr(ExitFail, "failed to write %s: %v", hostPath, err)
+		}
+		opts.logf("installed %s%s", absPath, label)
+		return true, nil
 	}
-	if err := host.AtomicWriteFile(dropIn, []byte(rendered), 0o644); err != nil {
-		return exitErr(ExitFail, "failed to write %s: %v", dropIn, err)
-	}
+
+	vgpudLabel := " (without LD_PRELOAD)"
 	if needIdentity {
-		opts.logf("installed %s (with identity hook)", vgpudDropInPath)
-	} else {
-		opts.logf("installed %s (without LD_PRELOAD)", vgpudDropInPath)
+		vgpudLabel = " (with identity hook)"
 	}
-	_, _ = host.Run(ctx, "systemctl", "daemon-reload")
+	changed := false
+	c1, err := syncDropIn(vgpudDropInPath, dropIn, rendered, vgpudLabel)
+	if err != nil {
+		return err
+	}
+	changed = changed || c1
+
+	c2, err := syncDropIn(vgpuMgrDropInPath, mgrDropIn, mgrRendered, "")
+	if err != nil {
+		return err
+	}
+	changed = changed || c2
+
+	if systemdUnitExists(host, "nvidia-xid-logd.service") {
+		xidRendered, err := RenderSkipDropIn(xidLogdDropInTemplate)
+		if err != nil {
+			return &ExitError{Code: ExitFail, Msg: "failed to render nvidia-xid-logd drop-in", Err: err}
+		}
+		c3, err := syncDropIn(xidLogdDropInPath, xidDropIn, xidRendered, "")
+		if err != nil {
+			return err
+		}
+		changed = changed || c3
+	}
+
+	if changed && !opts.DryRun {
+		_, _ = host.Run(ctx, "systemctl", "daemon-reload")
+	}
 	return nil
 }
 

@@ -56,13 +56,14 @@ The steps:
     On an Ampere-only guest, NVIDIA's stock guest driver needs no guest patches, so steps 3 and 4 are skipped while
     Fast Startup disable and the Windows Update driver-install block still run; pass /forcepatch (or -ForcePatch to
     install.ps1 and driver-setting.ps1) to apply them anyway.
-    On a Blackwell vGPU whose driver is NVIDIA's 21.x vGPU driver (62x.xx, nvgridsw.inf) the tools also disable
-    hardware-accelerated GPU scheduling for the whole guest (preventing 3D/WGL GPU faults on CPU-RM hosts) and have the
-    vGPU driver serve compute through NVIDIA's vGPU plugin on the host CPU: HwSchMode=1 in
-    HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and RmDisableVgpuHwsBypass=1 in
-    HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters (for both standard and MIG-backed profiles). The values
-    found are saved first (%ProgramData%\geforce-sriov\hags.xml) and both are read back. HwSchMode applies to every
-    adapter. Restart Windows after the change. Uninstall puts each value back unless you changed it since.
+    On a Blackwell vGPU whose driver is NVIDIA's 21.x vGPU driver (62x.xx, nvgridsw.inf) the tools also keep
+    hardware-accelerated GPU scheduling enabled for the whole guest (enabling DLSS Frame Generation and stable Windows 11
+    desktop rendering when paired with the host GB20x GFXP-to-WFI guard) and have the vGPU driver serve compute through
+    NVIDIA's vGPU plugin on the host CPU: HwSchMode=2 in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and
+    RmDisableVgpuHwsBypass=1 in HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters (for both standard and
+    MIG-backed profiles). The values found are saved first (%ProgramData%\geforce-sriov\hags.xml) and both are read
+    back. HwSchMode applies to every adapter. Restart Windows after the change. Uninstall puts each value back unless
+    you changed it since.
  4. The driver files listed for your driver version in driver-rows.tsv (nvxdapix.dll), one question for the set
     (skipped on Ampere-only guests unless /forcepatch or -ForcePatch is given):
     a few bytes of each file are patched so that the guest's NVIDIA components work with this host's configuration

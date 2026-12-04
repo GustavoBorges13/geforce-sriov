@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.6.1] - 2026-12-03
+
+Fixes Blackwell Windows HAGS and DLSS Frame Generation on CPU-RM hosts, adds bare-metal NVENC/CUDA P0/workstation OpenGL unlocks, improves Linux guest frame pacing and multi-kernel DKMS handling, pre-builds the static host binary in release tarballs, and hardens host recovery; existing 0.6.0 hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).
+
+### Highlights
+
+- **Blackwell Windows HAGS and DLSS Frame Generation:** Host-side preemption guard (`nvidia.gs_gb20x_gfxp_wfi=1`) fixes Blackwell Windows 21.x desktop and 3D faults on CPU-RM hosts with zero guest registry workarounds. All Blackwell Windows 21.x guests (standard and MIG-backed) now enable Hardware-Accelerated GPU Scheduling (`HwSchMode=2`) out of the box, restoring DLSS Frame Generation and Multi Frame Generation alongside `RmDisableVgpuHwsBypass=1`.
+- **Pre-built static host binary in release tarballs:** Release tarballs now ship a pre-built static `linux/amd64` `geforce-sriov` binary built by GitHub Actions with SLSA build provenance, so `sudo make install` no longer requires installing Go 1.23+ on the host (rebuilding from source with `make clean && make` remains supported).
+- **Unlimited host NVENC, full CUDA P0 clocks, and workstation OpenGL:** Expands `--dc-unlocks on` with cross-version host unlocks lifting the concurrent NVENC/Vulkan Video session cap, removing the CUDA P2 memory downclock while preserving idle P8 and thermal/power limits, and completing bare-metal workstation OpenGL acceleration.
+- **Linux guest frame pacing and multi-kernel DKMS:** Enables `linux_interrupt_optimization=1` by default on vGPU guests to cut windowed X11 OpenGL p99 frame time by more than half (safe no-op on Windows), and updates Linux guest tools to install headers and build NVIDIA DKMS modules for both running and staged kernels under `/boot/vmlinuz-*`.
+
+### Fixes and polish
+
+- **Pre-unload failed-probe guard:** `geforce-sriov uninstall --unload` checks current-boot kernel logs for failed `nvidia` adapter initialization before unloading modules, preventing a kernel Oops and guiding a safe cold reboot instead.
+- **Complete `geforce_sriov.skip` rescue boot coverage:** Installs `ConditionKernelCommandLine=!geforce_sriov.skip` drop-ins on `nvidia-vgpu-mgr.service` and `nvidia-xid-logd.service` alongside `nvidia-vgpud.service`.
+- **Automatic ARI upgrade on `>4` VFs:** `setup` automatically upgrades inherited `ari=off` settings to `ari=on` with a clear notice when configuring more than 4 VFs on an ARI-capable card, and refuses explicit `--ari off --vfs >4`.
+- **Blackwell `status --windows-vm` updates:** Accepts `HwSchMode=2` cleanly across both standard and MIG-backed Blackwell guests when host `gs_gb20x_gfxp_wfi=1` is active, as well as `HwSchMode=1`, with zero false warnings.
+
+---
+
 ## [0.6.0] - 2026-12-02
 
 Rewrites the host toolset into a single static Go binary (`geforce-sriov`) and adds PCIe ARI (>4 VFs) for Ampere and Ada, NVIDIA R620 (vGPU 21.x) support, Resizable BAR, vGPU live migration, R620 Linux Wayland, Blackwell Universal MIG, and datacenter unlocks; see [Features](docs/features.md) and [Technical reference](docs/technical-reference.md) for details.

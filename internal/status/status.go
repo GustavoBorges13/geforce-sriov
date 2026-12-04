@@ -35,9 +35,10 @@ const (
 	ExitColdCycle = 5
 )
 
-// Required guest-wide explanation sentence (HANDOFF-620-WINDOWS-HAGS.md §4, unified HwSchMode=1 + RmDisableVgpuHwsBypass=1).
+// Guest-wide HAGS explanation sentences reported by status --windows-vm.
 const (
-	windowsHAGSGuestWideSentence = "The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
+	windowsHAGSOnGuestWideSentence  = "The tools turned hardware-accelerated GPU scheduling on (HwSchMode=2) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
+	windowsHAGSOffGuestWideSentence = "The tools turned hardware-accelerated GPU scheduling off (HwSchMode=1) and set RmDisableVgpuHwsBypass=1 because a Blackwell vGPU with a 21.x driver is present; this guest-wide setting affects every adapter."
 )
 
 var reBlackwellMIGProfile = regexp.MustCompile(`(?i)(?:-\d+-\d+[A-Za-z]\b|\b\d+g\.\d+gb\b|\bMIG\b)`)
@@ -842,25 +843,57 @@ func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID string, stdout i
 		}
 	}
 
-	hwState := formatWindowsValueState(hwVal, "1", hwManaged)
+	hwTarget := kv["HwSchModeTarget"]
+	if hwTarget == "" {
+		if hwVal == "1" || hwVal == "2" {
+			hwTarget = hwVal
+		} else {
+			hwTarget = "2"
+		}
+	}
+	hostGuardActive, hostGuardExplicitOff := readHostGB20xGFXPWFIState(h)
+	hwState := formatWindowsValueState(hwVal, hwTarget, hwManaged)
 	fmt.Fprintf(stdout, "  HwSchMode:               %s (%s)\n", hwVal, hwState)
 	fmt.Fprintf(stdout, "  RmDisableVgpuHwsBypass:  %s (%s)\n", byVal, formatWindowsValueState(byVal, "1", byManaged))
-	if (hwManaged || byManaged) && hwVal == "1" && byVal == "1" {
-		fmt.Fprintf(stdout, "  %s\n", windowsHAGSGuestWideSentence)
+	if (hwManaged || byManaged) && byVal == "1" {
+		switch hwVal {
+		case "2":
+			fmt.Fprintf(stdout, "  %s\n", windowsHAGSOnGuestWideSentence)
+		case "1":
+			fmt.Fprintf(stdout, "  %s\n", windowsHAGSOffGuestWideSentence)
+		}
 	}
 
 	var vmWarnings []string
 	if checkBlackwell {
-		if hwVal == "2" {
-			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=2 (HAGS on), which can cause 3D/WGL GPU faults on Blackwell CPU-RM; run install.cmd so HwSchMode=1 and RmDisableVgpuHwsBypass=1 are set, then restart Windows", vmID))
-		} else if hwVal != "1" {
-			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=%s (expected 1, HAGS off) on Blackwell; run install.cmd so HwSchMode=1 and RmDisableVgpuHwsBypass=1 are set, then restart Windows", vmID, hwVal))
+		switch hwVal {
+		case "2":
+			if hostGuardExplicitOff {
+				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=2 (HAGS on) while host nvidia.gs_gb20x_gfxp_wfi=0; enable gs_gb20x_gfxp_wfi=1 on the host or set HwSchMode=1 in the guest", vmID))
+			} else if !hostGuardActive && moduleLoaded(h, "nvidia") {
+				vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=2 (HAGS on) without host gs_gb20x_gfxp_wfi=1 active; upgrade/rebuild the host driver to 0.6.1+ or set HwSchMode=1 in the guest", vmID))
+			}
+		case "1":
+			// Accepted cleanly (HAGS off is safe on both 0.6.0 and 0.6.1+ hosts, standard and MIG).
+		default:
+			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s has HwSchMode=%s (expected 2 with host gs_gb20x_gfxp_wfi=1 active, or 1) on Blackwell; run install.cmd and restart Windows", vmID, hwVal))
 		}
 		if byVal != "1" {
 			vmWarnings = append(vmWarnings, fmt.Sprintf("Windows VM %s does not have RmDisableVgpuHwsBypass=1 (CUDA error 999 risk); run install.cmd and restart Windows", vmID))
 		}
 	}
 	return vmWarnings
+}
+
+func readHostGB20xGFXPWFIState(h sys.Host) (active bool, explicitOff bool) {
+	val, err := sys.ReadTrimmed(h, h.SysfsPath("module", "nvidia", "parameters", "gs_gb20x_gfxp_wfi"))
+	if err != nil || val == "" {
+		return false, false
+	}
+	if val == "0" || strings.EqualFold(val, "N") || strings.EqualFold(val, "false") {
+		return false, true
+	}
+	return true, false
 }
 
 func formatWindowsValueState(actual, expected string, managed bool) string {

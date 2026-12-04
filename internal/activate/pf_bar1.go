@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this two-tier driverless PF BAR1 resize mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
+//
 // Runtime-derived two-tier driverless PF BAR1 resize for Ampere, Ada, and
 // Blackwell NVIDIA GPUs.
 //
@@ -8,7 +12,7 @@
 //
 // Zero static PCI-ID -> VRAM or PCI-ID -> BAR1 lookup tables are used:
 //   - Live VRAM is read from BAR0 NV_USABLE_FB_SIZE_IN_MB (0x001183a4,
-//     NV_PGC6_AON_SECURE_SCRATCH_GROUP_42 — verified across GA102..GA107,
+//     NV_PGC6_AON_SECURE_SCRATCH_GROUP_42, verified across GA102..GA107,
 //     AD102..AD107, GH100, and GB100..GB20C in NVIDIA open-gpu-kernel-modules
 //     kern_mem_sys_ga102.c and Linux nouveau ga102.c/gb202.c), falling back
 //     to NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE (0x00100ce0) and then CardInfo.FBTotalMiB.

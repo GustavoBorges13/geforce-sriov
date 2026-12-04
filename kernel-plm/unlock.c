@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 /*
  * Pre-driver SEC2 Booter PLM unlock transaction for Ampere (GA102..GA107)
  * and Ada (AD102..AD107) GPUs.

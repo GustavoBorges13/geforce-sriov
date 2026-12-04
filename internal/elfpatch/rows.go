@@ -46,7 +46,10 @@ var adaRevisions = []adaRevision{
 	{"dc-bw-atomics", "nvidia host kernel object; return true in kbifAllowGpuReqPcieAtomics_GB202 for Blackwell PCIe requester atomics"},
 	{"dc-bw-cto", "nvidia host kernel object (R580.178.04+/R620+); NOP the gpuIsGeforceBranded early return in kbifUpdateCplToWar5656465_GB202 so Blackwell PCIe Completion Timeout widens to rangeC (260-900 ms)"},
 	{"dc-brand-quadro", "nvidia host kernel object; set bit 0 in NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS for bare-metal workstation capabilities"},
-	{"dc-gr-ws-caps", "nvidia host kernel object; take the workstation OBJGR path in grStatePreInitLocked (MAXCLIPS=8 and bypass GeForce GR cap masking) without altering internal pGpu->bIsQuadro"},
+	{"dc-gr-ws-caps", "nvidia host kernel object; take the workstation OBJGR path in grStatePreInitLocked (MAXCLIPS=8 and bypass GeForce GR cap masking) without altering internal pGpu->bIsQuadro, and clear grCaps.capsTbl[1] bit 2 in grInitCaps to prevent 311 ms OpenGL stalls"},
+	{"dc-w2-present-pace", "nvidia host kernel object; NOP the bIsQuadro early-skip branch in the Quadro GR hardware register HAL (GPCS+0x800[21] & ap4+0x10[23]) on Ampere/Ada/Blackwell"},
+	{"dc-nvenc-unlimited", "nvidia host kernel object; return NV_TRUE in RMCTRL 0x20808165 (bNvencUnlimited) to lift the consumer concurrent NVENC session cap"},
+	{"dc-cuda-p0-clocks", "nvidia host kernel object; skip VBIOS PSTATE_FLAG_CUDA_SAFE P2 downclock clamp (CUDA_MAX 0x8f) while preserving idle P8 and thermal/power caps"},
 	{"mig-gpu-prop", "nvidia host kernel object; extend PDB_PROP_GPU_MIG_SUPPORTED chip mask to Blackwell consumer dies (GB202..GB207 only)"},
 	{"mig-validate", "nvidia host kernel object; bypass the fuse refusal branch in gpuValidateMIGSupport_GB202 to jump directly to return 1"},
 	{"mig-skyline", "nvidia host kernel object; enable GraphicsManager grmgrInitSkyline HAL binding across Blackwell dies"},
@@ -850,6 +853,22 @@ func locateObjectRow(obj *relocObj, rowName string) (*PatchSite, error) {
 		return locateDCBrandQuadro(obj)
 	case "dc-gr-ws-caps":
 		return locateDCGrWsCaps(obj)
+	case "dc-gr-ws-caps-nocaps4":
+		site, err := locateDCGrWsCaps(obj)
+		if err != nil {
+			return nil, err
+		}
+		if len(site.extraSites) == 0 {
+			return nil, fmt.Errorf("dc-gr-ws-caps-nocaps4 sub-site missing: %w", errNotFound)
+		}
+		sub := site.extraSites[0]
+		return &sub, nil
+	case "dc-w2-present-pace":
+		return locateDCW2PresentPace(obj)
+	case "dc-nvenc-unlimited":
+		return locateDCNvencUnlimited(obj)
+	case "dc-cuda-p0-clocks":
+		return locateDCCudaP0Clocks(obj)
 	case "mig-gpu-prop":
 		return locateMIGGpuProp(obj)
 	case "mig-validate":
@@ -884,7 +903,8 @@ func isObjectRowName(name string) bool {
 	case "module-gate", "vf-count", "vf-count-cfg", "ada-placement", "ada-slot",
 		"type-table-accept", "display-idx39", "config-accept",
 		"vgpu-live-migration",
-		"dc-info-tesla", "dc-bw-atomics", "dc-bw-cto", "dc-brand-quadro", "dc-gr-ws-caps",
+		"dc-info-tesla", "dc-bw-atomics", "dc-bw-cto", "dc-brand-quadro", "dc-gr-ws-caps", "dc-gr-ws-caps-nocaps4",
+		"dc-w2-present-pace", "dc-nvenc-unlimited", "dc-cuda-p0-clocks",
 		"mig-gpu-prop", "mig-validate", "mig-skyline", "mig-gb206-table", "mig-ugpu-mask", "mig-swizzid-skip", "mig-smc-devid", "mig-gi-create", "mig-gi-delete", "mig-vf-gi-fallback", "mig-rollback-status",
 		"het-shortfall",
 		"p2p-kbus-mask", "p2p-kbus-disp", "p2p-vma-mask", "p2p-vgx-bar1",

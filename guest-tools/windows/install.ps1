@@ -13,9 +13,9 @@
 #     -InstallPath=...) under %SystemRoot%\Temp, then its setup.exe runs with -s -n -noeula -nofinish and the temp folder is removed.
 #  2. Every driver file is checked against driver-rows.tsv before anything changes: when one does not match, nothing changes.
 #  3. The driver setting (registry; every NVIDIA display class key, present or not, and the nvlddmkm service key). Before it,
-#     on a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver: hardware-accelerated GPU scheduling off and the CPU-serviced
-#     scheduling flag (HwSchMode=1, RmDisableVgpuHwsBypass=1 for both standard and MIG-backed profiles; the values found
-#     are saved once, then both are read back).
+#     on a Blackwell vGPU bound to NVIDIA's 21.x vGPU driver (standard and MIG-backed profiles alike): hardware-accelerated
+#     GPU scheduling on (HwSchMode=2) and the CPU-serviced scheduling flag (RmDisableVgpuHwsBypass=1); the values found are
+#     saved once, then both are read back.
 #     On an Ampere-only guest (unless -ForcePatch is set), NVIDIA's stock driver needs no guest patches, so steps 3 and 4 are
 #     skipped while Fast Startup disable and the Windows Update driver-install block still run.
 #  4. The driver files, one question for the set (skipped on Ampere-only unless -ForcePatch).
@@ -326,22 +326,20 @@ function Select-ExistingAction($cur, $src, $plan) {   # r, p or s for an install
 	}
 }
 function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and one record, however many adapters qualify
-	$qualifying = @(if ($Undo) { @() } else { Get-HagsQualifyingDevices @(Get-NvDisplayDevices) })
-	$needed = -not $Undo -and ($qualifying.Count -gt 0)
+	$needed = -not $Undo -and (Test-HagsNeeded @(Get-NvDisplayDevices))
 	if (-not $needed -and -not $Undo) { return }   # Ada, Ampere, 19.x or no vGPU driver: left as it is
-	$values = $HAGS_VALUES
 	$record = Get-HagsRecord
 	$recorded = Test-Path -LiteralPath $record
-	$action = Get-HagsAction $needed $Undo $recorded $(if ($needed) { Get-HagsCurrent }) $values
-	$on = 'Blackwell GPU scheduling settings (HwSchMode=1, RmDisableVgpuHwsBypass=1)'
+	$action = Get-HagsAction $needed $Undo $recorded $(if ($needed) { Get-HagsCurrent }) $HAGS_VALUES
+	$on = 'Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)'
 	if (-not $action) { if ($needed) { $script:kept += $on }; return }
 	Write-Host ''
 	Write-Host 'Step: GPU scheduling for the Blackwell vGPU'
 	if ($action -eq 'apply') {
-		Write-Host 'Changes: sets HwSchMode=1 (hardware-accelerated GPU scheduling off) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and RmDisableVgpuHwsBypass=1 in HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters, after saving the values found.'
-		Write-Host 'Solves: on a Blackwell vGPU with the 21.x driver, keeping hardware-accelerated GPU scheduling off prevents 3D/WGL GPU faults while RmDisableVgpuHwsBypass=1 routes compute scheduling through the host''s CPU vGPU plugin, so CUDA and 3D work together.'
+		Write-Host 'Changes: sets HwSchMode=2 (hardware-accelerated GPU scheduling on) in HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers and RmDisableVgpuHwsBypass=1 in HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters, after saving the values found.'
+		Write-Host 'Solves: on a Blackwell vGPU with the 21.x driver (standard or MIG) and a host with the GB20x GFXP-to-WFI guard, keeping hardware-accelerated GPU scheduling on enables DLSS Frame Generation and stable Windows 11 desktop rendering while RmDisableVgpuHwsBypass=1 routes compute scheduling through the host''s CPU vGPU plugin.'
 		Write-Host 'HwSchMode applies to the whole guest, every adapter included. Restart Windows to apply it. Uninstall puts the previous values back.'
-		$lost = 'Scheduling is left as it is. 3D workloads or CUDA may fail on this Blackwell vGPU.'
+		$lost = 'Scheduling is left as it is. 3D workloads, DLSS Frame Generation, or CUDA may fail on this Blackwell vGPU.'
 	} else {
 		Write-Host 'Changes: puts back the HwSchMode and RmDisableVgpuHwsBypass values found before install (removes a value that was absent), each unless it has been changed since.'
 		$lost = 'The previous scheduling values are not restored.'
@@ -360,8 +358,8 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 	}
 	# Read again after the prompt, so the saved originals are what the registry holds now.
 	$current = Get-HagsCurrent
-	if (Test-HagsSet $current $values) { $script:kept += $on; return }
-	$failed = @(Invoke-HagsApply $record $recorded $current $values)
+	if (Test-HagsSet $current $HAGS_VALUES) { $script:kept += $on; return }
+	$failed = @(Invoke-HagsApply $record $recorded $current $HAGS_VALUES)
 	if ($failed.Count) {
 		Write-Host "$($failed -join ' and ') did not read back as set, so scheduling is not configured. Run install.cmd again; uninstall puts the previous values back."
 		$script:rc = 1; $script:skipped += "GPU scheduling ($($failed -join ', ') did not read back, see above)"

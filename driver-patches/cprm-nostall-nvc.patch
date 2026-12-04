@@ -1,4 +1,6 @@
 # geforce-sriov: zero-polling open-C CPU-RM NV_RUNLIST_SCHED_DISABLE handler.
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 #
 # Clears a latched NV_RUNLIST_SCHED_DISABLE bit 0 (BAR0 0x00c00094 on Ampere
 # 0x17 / Ada 0x19; BAR0 0x00d00010 on Blackwell 0x1b, derived at runtime from

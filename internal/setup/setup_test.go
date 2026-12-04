@@ -199,6 +199,20 @@ const fakeHostNVC = "" +
 	"static void __exit nvidia_exit_module(void)\n" +
 	"{\n" +
 	"}\n" +
+	"\n" +
+	"int\n" +
+	"nvidia_ioctl(\n" +
+	"    struct inode *inode,\n" +
+	"    struct file *file,\n" +
+	"    unsigned int cmd,\n" +
+	"    unsigned long i_arg)\n" +
+	"{\n" +
+	"        goto done;\n" +
+	"    }\n" +
+	"\n" +
+	"    switch (arg_cmd)\n" +
+	"    {\n" +
+	"        case NV_ESC_QUERY_DEVICE_INTR:\n" +
 	"        case NV_ESC_CHECK_VERSION_STR:\n" +
 	"        {\n" +
 	"            NV_CTL_DEVICE_ONLY(nv);\n" +
@@ -854,7 +868,7 @@ func TestApplyImmediateActivationInProcess(t *testing.T) {
 		t.Fatalf("unexpected retype.path on type=auto card with --fps-cap=off")
 	}
 	nvConf, err := h.ReadFile(driver.ModprobeNvidiaPath)
-	if err != nil || !strings.Contains(string(nvConf), `options nvidia_vgpu_vfio default_vgpu_params="0000:01:00.0=frame_rate_limiter=0,override_bar1_size=1"`) {
+	if err != nil || !strings.Contains(string(nvConf), `options nvidia_vgpu_vfio default_vgpu_params="0000:01:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"`) {
 		t.Fatalf("expected default_vgpu_params in modprobe conf, got %q (err=%v)", string(nvConf), err)
 	}
 	// Verify VFs have power/control=on set by in-process activate.Run!
@@ -2981,6 +2995,51 @@ func TestSetup_HostCUDAOffWithCrossP2PAndHostModulesTransition(t *testing.T) {
 		}
 		if !strings.Contains(out2.String(), "kept "+libPath+" (changed since install)") {
 			t.Fatalf("expected 'changed since install' warning for genuinely user-modified libcuda.so, got:\n%s", out2.String())
+		}
+	})
+}
+
+func TestSetupStaleARIOffAutoOverrideAndExplicitRefusal(t *testing.T) {
+	adaBDF := "0000:03:00.0"
+
+	t.Run("inherited_ari_off_auto_flips_on_vfs_gt_4", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		h.UID = 0
+		addFakeGPU(h, adaBDF, 0x2783, false, 1) // GeForce RTX 4070 SUPER (Ada, hwTotalVFs=1)
+		h.AddFile(config.DefaultConfigPath, "bdfs=0000:03:00.0\nvfs=4\nari=off\n")
+
+		var out, errOut bytes.Buffer
+		rc := Run(context.Background(), h, &fakePatcher{}, []string{
+			"--yes", "--dry-run", "--skip-driver", "--guest-tools", "off",
+			"--vfs", "8",
+		}, nil, &out, &errOut)
+		if rc != ExitOK {
+			t.Fatalf("expected ExitOK when inherited ari=off auto-flips for --vfs 8, got rc=%d stderr=%s", rc, errOut.String())
+		}
+		txt := out.String()
+		if !strings.Contains(txt, "Features: ARI=on") {
+			t.Fatalf("expected ARI=on in plan summary after auto-override, got:\n%s", txt)
+		}
+		if !strings.Contains(txt, "existing config had ari=off; automatically enabling ari=on") {
+			t.Fatalf("expected auto-override notice in output, got:\n%s", txt)
+		}
+	})
+
+	t.Run("explicit_ari_off_with_vfs_gt_4_returns_ExitRefused", func(t *testing.T) {
+		h := sys.NewFakeHost()
+		h.UID = 0
+		addFakeGPU(h, adaBDF, 0x2783, false, 1) // GeForce RTX 4070 SUPER (Ada, hwTotalVFs=1)
+
+		var out, errOut bytes.Buffer
+		rc := Run(context.Background(), h, &fakePatcher{}, []string{
+			"--yes", "--dry-run", "--skip-driver", "--guest-tools", "off",
+			"--ari", "off", "--vfs", "8",
+		}, nil, &out, &errOut)
+		if rc != ExitRefused {
+			t.Fatalf("expected ExitRefused (%d) for explicit --ari off --vfs 8, got rc=%d stdout=%s stderr=%s", ExitRefused, rc, out.String(), errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "--ari off cannot be combined with >4 VFs") {
+			t.Fatalf("expected clear refusal reason in stderr, got:\n%s", errOut.String())
 		}
 	})
 }

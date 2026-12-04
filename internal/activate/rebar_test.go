@@ -750,8 +750,8 @@ func TestCapkeeperPersistsOverrideBAR1Size(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read vgpu_params: %v", err)
 	}
-	if string(raw) != "override_bar1_size=1\n" {
-		t.Fatalf("capkeeper vgpu_params = %q, want %q", string(raw), "override_bar1_size=1\n")
+	if string(raw) != "linux_interrupt_optimization=1,override_bar1_size=1\n" {
+		t.Fatalf("capkeeper vgpu_params = %q, want %q", string(raw), "linux_interrupt_optimization=1,override_bar1_size=1\n")
 	}
 }
 

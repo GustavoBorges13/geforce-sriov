@@ -624,12 +624,12 @@ func TestNormalizeVFBAR1AndPerCardHelpers(t *testing.T) {
 		t.Fatalf("expected unselected card warning for vf_bar1.0000:05:00.0, got:\n%s", joinedWarns)
 	}
 
-	// HasAnyVFParams false when all selected cards have FRL=default and vf_bar1=off.
+	// HasAnyVFParams remains true for selected cards because linux_interrupt_optimization=1 is emitted by default.
 	offCfg := Default()
 	offCfg.BDFs = []devices.BDF{ada, bw}
 	offCfg.VFBAR1 = VFBAR1Off
-	if offCfg.HasAnyVFParams() {
-		t.Fatalf("HasAnyVFParams should be false when FRL=default and vf_bar1=off")
+	if !offCfg.HasAnyVFParams() {
+		t.Fatalf("HasAnyVFParams should be true for selected cards (linux_interrupt_optimization=1)")
 	}
 	offCfg.FRLPerCard[ada] = FRLOff
 	if !offCfg.HasAnyVFParams() {
@@ -777,21 +777,27 @@ func TestConfigVFParamsFormattingAndExplicitVFTypes(t *testing.T) {
 	if cfg.HasAnyExplicitVFTypes() {
 		t.Fatalf("expected HasAnyExplicitVFTypes=false on default type=auto config")
 	}
-	wantDefault := "0000:03:00.0=override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,override_bar1_size=1"
+	wantDefault := "0000:03:00.0=linux_interrupt_optimization=1,override_bar1_size=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
 	if got := cfg.FormatDefaultVGPUParams(); got != wantDefault {
 		t.Fatalf("FormatDefaultVGPUParams() = %q, want %q", got, wantDefault)
 	}
 
 	cfg.VFBAR1PerCard[ada] = VFBAR1Off
-	wantBWOnly := "0000:04:00.0=frame_rate_limiter=0,override_bar1_size=1"
+	wantBWOnly := "0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=frame_rate_limiter=0,linux_interrupt_optimization=1,override_bar1_size=1"
 	if got := cfg.FormatDefaultVGPUParams(); got != wantBWOnly {
 		t.Fatalf("FormatDefaultVGPUParams(ada vf_bar1=off) = %q, want %q", got, wantBWOnly)
 	}
 
 	cfg.VFBAR1 = VFBAR1Off
 	cfg.FRLPerCard = map[devices.BDF]FRLMode{}
-	if got := cfg.FormatDefaultVGPUParams(); got != "" {
-		t.Fatalf("FormatDefaultVGPUParams(all off) = %q, want empty", got)
+	wantIntOptOnly := "0000:03:00.0=linux_interrupt_optimization=1;0000:04:00.0=linux_interrupt_optimization=1"
+	if got := cfg.FormatDefaultVGPUParams(); got != wantIntOptOnly {
+		t.Fatalf("FormatDefaultVGPUParams(vf_bar1=off, frl=default) = %q, want %q", got, wantIntOptOnly)
+	}
+	cfgEmpty := cfg
+	cfgEmpty.BDFs = nil
+	if got := cfgEmpty.FormatDefaultVGPUParams(); got != "" {
+		t.Fatalf("FormatDefaultVGPUParams(no BDFs) = %q, want empty", got)
 	}
 
 	cfg.TypePerCard[ada] = 943

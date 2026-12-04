@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# geforce-sriov @VERSION@: keep nvidia-xid-logd from starting on geforce_sriov.skip rescue boots.
+[Unit]
+ConditionKernelCommandLine=!geforce_sriov.skip

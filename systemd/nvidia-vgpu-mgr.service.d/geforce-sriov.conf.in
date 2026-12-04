@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# geforce-sriov @VERSION@: keep nvidia-vgpu-mgr from starting on geforce_sriov.skip rescue boots.
+# In systemd, Requires=nvidia-vgpud.service does not suppress nvidia-vgpu-mgr when
+# nvidia-vgpud is skipped by ConditionKernelCommandLine, so the manager carries the
+# same condition explicitly.
+[Unit]
+ConditionKernelCommandLine=!geforce_sriov.skip

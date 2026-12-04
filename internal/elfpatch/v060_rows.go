@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt these Blackwell MIG, Live Migration, datacenter/workstation, or het-shortfall locators, please credit https://github.com/noon-at-cgn/geforce-sriov.
 
 package elfpatch
 
@@ -12,12 +14,20 @@ import (
 // DCUnlockRows lists the bare-metal surgical datacenter/workstation rows
 // applied when PatchPlan.DCUnlocks is true (both R580 and R620+; dc-bw-cto is
 // skipped cleanly on R580 < 580.178.04 where WAR 5656465 did not yet exist).
+// Includes the 11-byte datacenter and workstation delta rows:
+//   - dc-gr-ws-caps (+ dc-gr-ws-caps-nocaps4 1B sub-site)
+//   - dc-w2-present-pace (W2, 2B Quadro GR HW register HAL)
+//   - dc-nvenc-unlimited (D5, 7B RMCTRL 0x20808165 NV_TRUE)
+//   - dc-cuda-p0-clocks (D6, 1B skip PSTATE_FLAG_CUDA_SAFE P2 clamp)
 var DCUnlockRows = []string{
 	"dc-info-tesla",
 	"dc-bw-atomics",
 	"dc-bw-cto",
 	"dc-brand-quadro",
 	"dc-gr-ws-caps",
+	"dc-w2-present-pace",
+	"dc-nvenc-unlimited",
+	"dc-cuda-p0-clocks",
 }
 
 // BlackwellMIG580Rows lists the Blackwell-only Universal MIG rows on R580
@@ -936,6 +946,274 @@ func locateDCGrWsCaps(obj *relocObj) (*PatchSite, error) {
 		OldBytes:   []byte{0x0f, 0x85},
 		NewBytes:   []byte{0x90, 0xe9},
 		extraSites: extra,
+	}
+	fillSiteFunc(obj, out)
+	return out, nil
+}
+
+// ------------------------------------------------------------ dc-w2-present-pace (W2)
+// NOPs the 2-byte `je rel8` (`74 xx` -> `90 90`) on `pGpu->bIsQuadro` inside
+// the OBJGR Quadro hardware register HAL dispatcher (_nv027152rm on R620 /
+// _nv031583rm on R580) so GPCS+0x800[21] and aperture-4+0x10[23] execute on
+// Ampere, Ada, and Blackwell without mutating global pGpu->bIsQuadro.
+//
+// Structural anchor (zero hardcoded struct offsets):
+//   - qOff = teslaOff - 5 dynamically derived from locateDCInfoTeslaWithOff
+//   - cmpb $0x0, <qOff>(%r13|%r14)            [41 80 (bd|be) <qOff:4> 00]
+//   - [74 <disp1> | 90 90]                    [2B site]
+//   - cmpb $0x0, <isVirtOff>(same_reg)        [41 80 (same) <vOff:4> 00]
+//   - jne <disp2>                             [75 <disp2>], same target as je <disp1> when stock
+//   - cmpb $0x0, <grFlagOff>(%r12)            [41 80 bc 24 <disp32> 00]
+//   - Enclosing function contains `movabs $0xffffffff00000001, %rax` before the branch.
+
+func locateDCW2PresentPace(obj *relocObj) (*PatchSite, error) {
+	_, teslaOff, err := locateDCInfoTeslaWithOff(obj)
+	if err != nil {
+		return nil, fmt.Errorf("dc-w2-present-pace: %w", err)
+	}
+	if teslaOff < 5 {
+		return nil, fmt.Errorf("dc-w2-present-pace: invalid bIsTesla offset 0x%x", teslaOff)
+	}
+	qOff := teslaOff - 5
+	le := binary.LittleEndian
+
+	var qOffBytes [4]byte
+	le.PutUint32(qOffBytes[:], qOff)
+	movabsAnchor := []byte{0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff}
+
+	var (
+		siteOff  uint64
+		patched  bool
+		oldBytes []byte
+		count    int
+	)
+
+	for pos := 0; pos+24 <= len(obj.text); {
+		rel := bytes.Index(obj.text[pos:], qOffBytes[:])
+		if rel < 0 {
+			break
+		}
+		offPos := pos + rel
+		pos = offPos + 1
+		if offPos < 3 || offPos+22 > len(obj.text) {
+			continue
+		}
+		i := offPos - 3
+		// cmpb $0x0, <qOff>(%r13|%r14) -> 41 80 (bd|be) <qOff:4> 00
+		if obj.text[i] != 0x41 || obj.text[i+1] != 0x80 || (obj.text[i+2] != 0xbd && obj.text[i+2] != 0xbe) || obj.text[i+7] != 0x00 {
+			continue
+		}
+		regModRM := obj.text[i+2]
+		j := i + 8 // 2-byte branch site
+		b0, b1 := obj.text[j], obj.text[j+1]
+		isStock := b0 == 0x74 && int8(b1) > 0
+		isPatched := b0 == 0x90 && b1 == 0x90
+		if !isStock && !isPatched {
+			continue
+		}
+		// Immediately followed by !IS_VIRTUAL check on the exact same GPU register:
+		// 41 80 <regModRM> <isVirtOff:4> 00  75 <disp2>
+		if obj.text[j+2] != 0x41 || obj.text[j+3] != 0x80 || obj.text[j+4] != regModRM ||
+			obj.text[j+9] != 0x00 || obj.text[j+10] != 0x75 {
+			continue
+		}
+		d2 := int8(obj.text[j+11])
+		if d2 <= 0 {
+			continue
+		}
+		if isStock {
+			tgt1 := j + 2 + int(int8(b1))
+			tgt2 := j + 12 + int(d2)
+			if tgt1 != tgt2 {
+				continue
+			}
+		}
+		// Immediately followed by `cmpb $0x0, <disp32>(%r12)` (`41 80 bc 24 <disp32> 00`).
+		if !bytes.Equal(obj.text[j+12:j+16], []byte{0x41, 0x80, 0xbc, 0x24}) || obj.text[j+20] != 0x00 {
+			continue
+		}
+		fn, ok := obj.functionAt(uint64(j))
+		if !ok || uint64(i) <= fn.value {
+			continue
+		}
+		if !bytes.Contains(obj.text[fn.value:uint64(i)], movabsAnchor) {
+			continue
+		}
+		if count == 0 {
+			siteOff = uint64(j)
+			patched = isPatched
+			oldBytes = []byte{b0, b1}
+		}
+		count++
+	}
+
+	if count == 0 {
+		return nil, fmt.Errorf("window: OBJGR Quadro HW HAL branch (dc-w2-present-pace) not found in .text: %w", errNotFound)
+	}
+	if count > 1 {
+		return nil, fmt.Errorf("unique: %d candidates for dc-w2-present-pace in .text (want 1)", count)
+	}
+	if err := checkNoRelocOverlap(obj, siteOff, 2, "dc-w2-present-pace"); err != nil {
+		return nil, err
+	}
+
+	out := &PatchSite{
+		Name:       "dc-w2-present-pace",
+		FileOffset: obj.textOff + siteOff,
+		TextOffset: siteOff,
+		Width:      2,
+		Patched:    patched,
+		OldBytes:   oldBytes,
+		NewBytes:   []byte{0x90, 0x90},
+	}
+	fillSiteFunc(obj, out)
+	return out, nil
+}
+
+// ------------------------------------------------------------ dc-nvenc-unlimited (D5)
+// Patches the RMCTRL 0x20808165 handler (bNvencUnlimited) from
+// `movzbl <bNvencUnlimited>(%rax), %eax` (`0f b6 80 <disp32>`) to
+// `mov $0x1, %al; nop*5` (`b0 01 90 90 90 90 90`), lifting the consumer
+// concurrent NVENC session cap (12 on R620, 8 on R580) without mutating
+// internal pGpu->bIsTesla. Anchored dynamically by RMCTRL 0x20808165 in .rodata.
+
+func locateDCNvencUnlimited(obj *relocObj) (*PatchSite, error) {
+	fn, err := obj.findRMCTRLFunc(0x20808165)
+	if err != nil {
+		return nil, fmt.Errorf("dc-nvenc-unlimited: %w", err)
+	}
+	const (
+		siteOffInFn = 18
+		siteWidth   = 7
+	)
+	if fn.size < siteOffInFn+siteWidth+5 {
+		return nil, fmt.Errorf("dc-nvenc-unlimited: handler %s too small (%d bytes)", fn.name, fn.size)
+	}
+	body := obj.text[fn.value : fn.value+fn.size]
+	// Verify exact function skeleton (zero hardcoded struct offsets):
+	//   +0:  f3 0f 1e fa              endbr64
+	//   +4:  48 8b 87 <disp32>        mov <pSubdev->pGpu>(%rdi), %rax
+	//   +11: 48 8b 80 <disp32>        mov <pGpu>(%rax), %rax
+	//   +18: 0f b6 80 <disp32>        movzbl <bNvencUnlimited>(%rax), %eax  [7B site]
+	//        OR b0 01 90 90 90 90 90  mov $0x1, %al; nop*5
+	//   +25: 88 06 31 c0 c3           mov %al, (%rsi); xor %eax, %eax; ret
+	if !bytes.Equal(body[0:4], []byte{0xf3, 0x0f, 0x1e, 0xfa}) ||
+		!bytes.Equal(body[4:7], []byte{0x48, 0x8b, 0x87}) ||
+		!bytes.Equal(body[11:14], []byte{0x48, 0x8b, 0x80}) ||
+		!bytes.Equal(body[25:30], []byte{0x88, 0x06, 0x31, 0xc0, 0xc3}) {
+		return nil, fmt.Errorf("window: RMCTRL 0x20808165 handler %s does not match expected bNvencUnlimited skeleton: %w", fn.name, errNotFound)
+	}
+
+	wantNew := []byte{0xb0, 0x01, 0x90, 0x90, 0x90, 0x90, 0x90}
+	win := body[siteOffInFn : siteOffInFn+siteWidth]
+	isStock := bytes.Equal(win[0:3], []byte{0x0f, 0xb6, 0x80})
+	isPatched := bytes.Equal(win, wantNew)
+	if !isStock && !isPatched {
+		return nil, fmt.Errorf("window: RMCTRL 0x20808165 site in %s has unexpected bytes %x: %w", fn.name, win, errNotFound)
+	}
+
+	siteOff := fn.value + siteOffInFn
+	if err := checkNoRelocOverlap(obj, siteOff, siteWidth, "dc-nvenc-unlimited"); err != nil {
+		return nil, err
+	}
+
+	out := &PatchSite{
+		Name:       "dc-nvenc-unlimited",
+		FileOffset: obj.textOff + siteOff,
+		TextOffset: siteOff,
+		Width:      siteWidth,
+		Patched:    isPatched,
+		OldBytes:   append([]byte(nil), win...),
+		NewBytes:   wantNew,
+	}
+	fillSiteFunc(obj, out)
+	return out, nil
+}
+
+// ------------------------------------------------------------ dc-cuda-p0-clocks (D6)
+// Patches the 1-byte `je` -> `jmp` (`74` -> `eb`) after `testb $0x80, 0x38(%rax)`
+// (PSTATE_FLAG_CUDA_SAFE) in OBJPERF's CUDA-limit P-state scan (_nv046123rm on
+// R620 / _nv050366rm on R580), leaving maxPstateIndex at PERF_PSTATE_INDEX_INVALID
+// (0xb) identically to datacenter/Quadro VBIOSes so CUDA runs at full P0 MCLK
+// while preserving idle P8 and all thermal/power caps.
+//
+// Structural anchor (zero hardcoded struct offsets):
+//   f6 40 38 80             testb  $0x80, 0x38(%rax)
+//   [74|eb] <disp8<0>       je/jmp loop_head  (target == `41 80 7d 00 00`) [1B site]
+//   0f b6 40 3c             movzbl 0x3c(%rax), %eax
+//   89 83 <maxPstateOff:4>  mov    %eax, <maxPstateOff>(%rbx)
+//   41 80 7d 00 00          cmpb   $0x0, 0x0(%r13)
+//   75 <disp2<0>            jne    loop_body
+
+func locateDCCudaP0Clocks(obj *relocObj) (*PatchSite, error) {
+	testFlag := []byte{0xf6, 0x40, 0x38, 0x80}
+	movPstate := []byte{0x0f, 0xb6, 0x40, 0x3c, 0x89, 0x83}
+	loopCmp := []byte{0x41, 0x80, 0x7d, 0x00, 0x00}
+
+	var (
+		siteOff uint64
+		patched bool
+		count   int
+	)
+
+	for pos := 0; pos+23 <= len(obj.text); {
+		rel := bytes.Index(obj.text[pos:], testFlag)
+		if rel < 0 {
+			break
+		}
+		i := pos + rel
+		pos = i + 1
+		if i+23 > len(obj.text) {
+			break
+		}
+		op := obj.text[i+4]
+		if op != 0x74 && op != 0xeb {
+			continue
+		}
+		disp1 := int8(obj.text[i+5])
+		if disp1 >= 0 {
+			continue
+		}
+		if !bytes.Equal(obj.text[i+6:i+12], movPstate) {
+			continue
+		}
+		if !bytes.Equal(obj.text[i+16:i+21], loopCmp) {
+			continue
+		}
+		if obj.text[i+21] != 0x75 || int8(obj.text[i+22]) >= 0 {
+			continue
+		}
+		// Verify backward branch target lands on the loop-head `cmpb $0x0, 0x0(%r13)`.
+		loopHead := (i + 6) + int(disp1)
+		if loopHead < 0 || loopHead+len(loopCmp) > len(obj.text) ||
+			!bytes.Equal(obj.text[loopHead:loopHead+len(loopCmp)], loopCmp) {
+			continue
+		}
+		if count == 0 {
+			siteOff = uint64(i + 4)
+			patched = op == 0xeb
+		}
+		count++
+	}
+
+	if count == 0 {
+		return nil, fmt.Errorf("window: OBJPERF PSTATE_FLAG_CUDA_SAFE branch (dc-cuda-p0-clocks) not found in .text: %w", errNotFound)
+	}
+	if count > 1 {
+		return nil, fmt.Errorf("unique: %d candidates for dc-cuda-p0-clocks in .text (want 1)", count)
+	}
+	if err := checkNoRelocOverlap(obj, siteOff, 1, "dc-cuda-p0-clocks"); err != nil {
+		return nil, err
+	}
+
+	out := &PatchSite{
+		Name:       "dc-cuda-p0-clocks",
+		FileOffset: obj.textOff + siteOff,
+		TextOffset: siteOff,
+		Width:      1,
+		Patched:    patched,
+		OldBytes:   []byte{0x74},
+		NewBytes:   []byte{0xeb},
 	}
 	fillSiteFunc(obj, out)
 	return out, nil

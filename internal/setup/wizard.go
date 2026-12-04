@@ -418,6 +418,36 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 	if flags.ARISet {
 		plan.Config.ARI = flags.ARI
 	}
+
+	// If any selected card requesting >4 VFs requires ARI (non-Pro Ampere/Ada or
+	// cards without >4 native hardware VFs), refuse an explicit --ari off and
+	// auto-enable ari=on with a notice when ari=off was only inherited from an
+	// existing config file.
+	if !plan.Config.ARI {
+		var needARICards []string
+		for _, bdf := range plan.Config.BDFs {
+			wantVFs := plan.Config.VFsFor(bdf)
+			if wantVFs <= devices.VFsCeilingHidden {
+				continue
+			}
+			needsARI := true
+			if c, ok := snap.CardsByBDF[bdf]; ok {
+				if !c.Device.Generation.HiddenCaps() || c.TotalVFs > devices.VFsCeilingHidden || int(c.Device.TotalVFs) > devices.VFsCeilingHidden {
+					needsARI = false
+				}
+			}
+			if needsARI {
+				needARICards = append(needARICards, fmt.Sprintf("%s (%d VFs)", bdf, wantVFs))
+			}
+		}
+		if len(needARICards) > 0 {
+			if flags.ARISet && !flags.ARI {
+				return nil, fmt.Errorf("--ari off cannot be combined with >4 VFs on %s; re-run with --ari on or request 4 VFs or fewer", strings.Join(needARICards, ", "))
+			}
+			plan.Config.ARI = true
+			plan.Warnings = append(plan.Warnings, fmt.Sprintf("existing config had ari=off; automatically enabling ari=on because %s requests more than 4 VFs", strings.Join(needARICards, ", ")))
+		}
+	}
 	if flags.VFBAR1 != "" {
 		plan.Config.VFBAR1 = flags.VFBAR1
 		for _, bdf := range plan.Config.BDFs {

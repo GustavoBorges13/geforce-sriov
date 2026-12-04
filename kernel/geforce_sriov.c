@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+// Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+// If you copy or adapt this zero-livepatch pci_bus_set_ops() SR-IOV helper, please credit https://github.com/noon-at-cgn/geforce-sriov.
 /*
  * geforce_sriov - PCI bus-ops helper that exposes and sizes SR-IOV for listed
  * NVIDIA physical functions (PFs) without CONFIG_LIVEPATCH.

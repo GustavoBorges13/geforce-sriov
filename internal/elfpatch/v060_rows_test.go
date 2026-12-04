@@ -301,6 +301,93 @@ func addSyntheticV060Rows(b *relBuilder, major int, includeD2b bool) {
 	d4CapsOff := b.addText(d4Caps)
 	b.addFunc("_nv_gr_init_caps", d4CapsOff, len(d4Caps))
 
+	// W2: dc-w2-present-pace (OBJGR Quadro HW HAL dispatcher, both R580 and R620)
+	b.padText(16)
+	var w2 []byte
+	w2RegModRM := byte(0xbe) // %r14 on R580
+	w2VirtOff := uint32(0x0992)
+	w2Disp1 := byte(0x35)
+	w2Disp2 := byte(0x2b)
+	w2GrFlag := uint32(0x160c)
+	if is620 {
+		w2RegModRM = 0xbd // %r13 on R620
+		w2VirtOff = 0x0adb
+		w2Disp1 = 0x65
+		w2Disp2 = 0x5b
+		w2GrFlag = 0x126c
+	}
+	w2 = append(w2,
+		0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+		0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, // movabs $0xffffffff00000001, %rax
+		0x41, 0x80, w2RegModRM,
+	)
+	w2 = binary.LittleEndian.AppendUint32(w2, teslaOff-5) // cmpb $0, bIsQuadro(%r13|%r14)
+	w2 = append(w2, 0x00)
+	w2 = append(w2, 0x74, w2Disp1) // [2B site: 74 xx -> 90 90]
+	w2 = append(w2, 0x41, 0x80, w2RegModRM)
+	w2 = binary.LittleEndian.AppendUint32(w2, w2VirtOff) // cmpb $0, bIsVirtual(%r13|%r14)
+	w2 = append(w2, 0x00, 0x75, w2Disp2)                 // jne same target
+	w2 = append(w2, 0x41, 0x80, 0xbc, 0x24)
+	w2 = binary.LittleEndian.AppendUint32(w2, w2GrFlag) // cmpb $0, grFlag(%r12)
+	w2 = append(w2, 0x00)
+	w2 = append(w2, bytes.Repeat([]byte{0x90}, int(w2Disp1)+4)...)
+	w2 = append(w2, 0xc3)
+	w2Off := b.addText(w2)
+	b.addFunc("_nv_gr_quadro_hw_hal", w2Off, len(w2))
+
+	// D5: dc-nvenc-unlimited (RMCTRL 0x20808165 handler, both R580 and R620)
+	b.padText(16)
+	d5SubOff := uint32(0x158)
+	d5GpuOff := uint32(0xe0)
+	d5FlagOff := uint32(0x6d65)
+	if is620 {
+		d5SubOff = 0x160
+		d5GpuOff = 0xe8
+		d5FlagOff = 0x5bbc
+	}
+	var d5 []byte
+	d5 = append(d5, 0xf3, 0x0f, 0x1e, 0xfa) // endbr64
+	d5 = append(d5, 0x48, 0x8b, 0x87)
+	d5 = binary.LittleEndian.AppendUint32(d5, d5SubOff)
+	d5 = append(d5, 0x48, 0x8b, 0x80)
+	d5 = binary.LittleEndian.AppendUint32(d5, d5GpuOff)
+	d5 = append(d5, 0x0f, 0xb6, 0x80)
+	d5 = binary.LittleEndian.AppendUint32(d5, d5FlagOff) // [7B site: -> b0 01 90 90 90 90 90]
+	d5 = append(d5, 0x88, 0x06, 0x31, 0xc0, 0xc3)
+	d5Off := b.addText(d5)
+	d5Sym := b.addFunc("_nv_rmctrl_20808165", d5Off, len(d5))
+	roD5 := b.addRodataBytes(make([]byte, 24))
+	le.PutUint32(b.rodata[roD5+16:roD5+20], 0x20808165)
+	b.addRelaRodata(roD5, elf.R_X86_64_64, d5Sym, 0)
+
+	// D6: dc-cuda-p0-clocks (OBJPERF PSTATE_FLAG_CUDA_SAFE loop check, both R580 and R620)
+	b.padText(16)
+	d6MaxPstateOff := uint32(0x88218)
+	if is620 {
+		d6MaxPstateOff = 0x88a10
+	}
+	var d6 []byte
+	d6 = append(d6, 0xf3, 0x0f, 0x1e, 0xfa) // endbr64
+	d6LoopHead := len(d6)
+	d6 = append(d6, 0x41, 0x80, 0x7d, 0x00, 0x00) // cmpb $0x0, 0x0(%r13)
+	d6 = append(d6, 0x74, 0x30)                   // je epilogue
+	d6 = append(d6, 0x31, 0xc9, 0x31, 0xd2)       // xor %ecx,%ecx; xor %edx,%edx
+	d6 = append(d6, 0x49, 0x8b, 0x45, 0x40)       // mov 0x40(%r13), %rax
+	d6 = append(d6, 0x48, 0x8d, 0x75, 0x0e)       // lea 0xe(%rbp), %rsi
+	d6 = append(d6, 0x4c, 0x89, 0xef)             // mov %r13, %rdi
+	d6 = append(d6, 0x90, 0x90, 0x90, 0x90, 0x90) // placeholder call
+	d6 = append(d6, 0x48, 0x85, 0xc0, 0x74, 0x17) // test %rax,%rax; je epilogue
+	d6 = append(d6, 0xf6, 0x40, 0x38, 0x80)       // testb $0x80, 0x38(%rax)
+	d6BackDisp := byte(int8(d6LoopHead - (len(d6) + 2)))
+	d6 = append(d6, 0x74, d6BackDisp)                   // [1B site: 74 -> eb]
+	d6 = append(d6, 0x0f, 0xb6, 0x40, 0x3c, 0x89, 0x83) // movzbl 0x3c(%rax), %eax; mov %eax, disp(%rbx)
+	d6 = binary.LittleEndian.AppendUint32(d6, d6MaxPstateOff)
+	d6 = append(d6, 0x41, 0x80, 0x7d, 0x00, 0x00) // cmpb $0x0, 0x0(%r13)
+	d6LoopBodyDisp := byte(int8((d6LoopHead + 7) - (len(d6) + 2)))
+	d6 = append(d6, 0x75, d6LoopBodyDisp, 0xc3) // jne loop_body; ret
+	d6Off := b.addText(d6)
+	b.addFunc("_nv_perf_cuda_limit_init", d6Off, len(d6))
+
 	// 4. Blackwell MIG M1 (mig-gpu-prop)
 	b.padText(16)
 	var m1 []byte
@@ -1554,6 +1641,19 @@ func TestV060RealBinaries12CorpusOfflineProof(t *testing.T) {
 				if m10Site.extraSites[1].TextOffset != 0x6a2615 || m10Site.extraSites[1].Width != 6 || m10Site.extraSites[2].TextOffset != 0x6a2851 || m10Site.extraSites[2].Width != 5 {
 					t.Fatalf("620.70.04 M10 entry/check mismatch: %+v / %+v", m10Site.extraSites[1], m10Site.extraSites[2])
 				}
+				// 11-byte datacenter and workstation delta verification:
+				w2Site, err := locateObjectRow(obj, "dc-w2-present-pace")
+				if err != nil || w2Site.TextOffset != 0x6001b9 || w2Site.FileOffset != 0x6001f9 || hex.EncodeToString(w2Site.OldBytes) != "7465" || hex.EncodeToString(w2Site.NewBytes) != "9090" {
+					t.Fatalf("620.70.04 W2 mismatch: site=%+v err=%v", w2Site, err)
+				}
+				d5Site, err := locateObjectRow(obj, "dc-nvenc-unlimited")
+				if err != nil || d5Site.TextOffset != 0x5a70e2 || d5Site.FileOffset != 0x5a7122 || hex.EncodeToString(d5Site.OldBytes) != "0fb680bc5b0000" || hex.EncodeToString(d5Site.NewBytes) != "b0019090909090" {
+					t.Fatalf("620.70.04 D5 mismatch: site=%+v err=%v", d5Site, err)
+				}
+				d6Site, err := locateObjectRow(obj, "dc-cuda-p0-clocks")
+				if err != nil || d6Site.TextOffset != 0x8be684 || d6Site.FileOffset != 0x8be6c4 || hex.EncodeToString(d6Site.OldBytes) != "74" || hex.EncodeToString(d6Site.NewBytes) != "eb" {
+					t.Fatalf("620.70.04 D6 mismatch: site=%+v err=%v", d6Site, err)
+				}
 			}
 
 			d2bMsg := "absent(<580.178.04)"
@@ -1581,6 +1681,18 @@ func TestV060RealBinaries12CorpusOfflineProof(t *testing.T) {
 			if c.version == "580.159.01" {
 				if d4Site.extraSites[0].TextOffset != 0x61624c || d4Site.extraSites[0].FileOffset != 0x61628c {
 					t.Fatalf("580.159.01 D4 nocaps4 sub-site mismatch: %+v", d4Site.extraSites[0])
+				}
+				w2Site, err := locateObjectRow(obj, "dc-w2-present-pace")
+				if err != nil || w2Site.FileOffset != 0x661569 || hex.EncodeToString(w2Site.OldBytes) != "7435" || hex.EncodeToString(w2Site.NewBytes) != "9090" {
+					t.Fatalf("580.159.01 W2 mismatch: site=%+v err=%v", w2Site, err)
+				}
+				d5Site, err := locateObjectRow(obj, "dc-nvenc-unlimited")
+				if err != nil || d5Site.FileOffset != 0x5fdac2 || hex.EncodeToString(d5Site.OldBytes) != "0fb680656d0000" || hex.EncodeToString(d5Site.NewBytes) != "b0019090909090" {
+					t.Fatalf("580.159.01 D5 mismatch: site=%+v err=%v", d5Site, err)
+				}
+				d6Site, err := locateObjectRow(obj, "dc-cuda-p0-clocks")
+				if err != nil || d6Site.FileOffset != 0x88c3d4 || hex.EncodeToString(d6Site.OldBytes) != "74" || hex.EncodeToString(d6Site.NewBytes) != "eb" {
+					t.Fatalf("580.159.01 D6 mismatch: site=%+v err=%v", d6Site, err)
 				}
 			}
 			t.Logf("PASS %s: %d disjoint sites (MIG=%dB, 0 reloc/byte overlaps) | D2b=%s | D4=fn=%s text=0x%x file=0x%x %x->%x + nocaps4=fn=%s text=0x%x file=0x%x %x->%x | M5v2=%s | M6=%s | %s",
