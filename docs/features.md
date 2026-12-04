@@ -53,12 +53,12 @@ See [VMs and guests](vms.md), [VF counts, types, and mixed sizes](configuration.
 
 ## Secure Boot and signed guest drivers
 
-**What it solves:** Patching Windows or Linux guest kernel drivers invalidates vendor digital signatures, forcing users to disable Secure Boot, enable Windows Test Signing Mode, or bypass driver signature enforcement inside every VM.
+**What it solves:** Approaches that patch Windows or Linux guest kernel drivers invalidate vendor digital signatures, forcing users to disable Secure Boot, enable Windows Test Signing Mode, or bypass driver signature enforcement inside every VM. `geforce-sriov` never patches guest kernel drivers, keeping original NVIDIA signatures intact inside every VM.
 
 **Use case:** Run Windows 10 and 11 VMs with Secure Boot and Driver Signature Enforcement enabled (including BitLocker, Windows Hello, and stock enterprise or personal templates) and Linux VMs with standard unmodified guest kernel drivers.
 
 - **Windows R620 (`621.x`) guests:** Zero guest driver files are modified. Every `.sys` and `.dll` retains its original NVIDIA WHQL/EV digital signature, requiring only reversible registry settings from `install.cmd`.
-- **Windows R580 (`582.x`) guests:** The Windows kernel driver (`nvlddmkm.sys`) remains completely untouched with its original NVIDIA WHQL signature intact.
+- **Windows R580 (`582.x`) guests:** The Windows kernel driver (`nvlddmkm.sys`) is never modified and retains its original NVIDIA WHQL signature intact.
 - **Linux guests (R580 and R620):** The guest kernel module (`nvidia.ko`) is built unmodified by NVIDIA's standard DKMS installer and works normally with guest Secure Boot MOK signing when enabled.
 - **Update protection:** On Windows guests, `install.cmd` prevents Windows Update from silently replacing the vGPU driver with an incompatible consumer package, and `uninstall.cmd` restores all prior settings cleanly.
 
@@ -150,13 +150,14 @@ See [Host GPU-to-GPU P2P](host.md#host-gpu-to-gpu-p2p) and [Summary of all host 
 
 ## Workstation and datacenter unlocks
 
-**What it solves:** Consumer GeForce drivers artificially cap concurrent NVENC streams at 8, hide Quadro workstation OpenGL capabilities and NVML application clock controls, and restrict GPUDirect RDMA/Storage and Blackwell PCIe outbound atomics.
+**What it solves:** Consumer GeForce drivers artificially cap concurrent NVENC streams at 8, downclock memory to P2 during CUDA workloads, hide Quadro workstation OpenGL capabilities and NVML application clock controls, and restrict GPUDirect RDMA/Storage and Blackwell PCIe outbound atomics.
 
 **Use case:** Run high-concurrency media transcoding servers (Plex, Jellyfin, FFmpeg), workstation CAD and OpenGL viewports, deterministic-clock benchmarks, or high-throughput RDMA and NVMe-to-GPU storage pipelines on consumer hardware.
 
 - **Zero-patch capabilities (always available):** Blackwell GPM v3 (all 15/15 NVML GPU Performance Monitoring metrics), CUDA compute modes (`nvidia-smi -c`), locked graphics and memory clocks (`-lgc`/`-lmc`), persistence mode (`-pm`), process accounting (`-am`), CUDA MPS, CUDA Green Contexts, and Windows C-series TCC/MCDM mode in guests.
 - **Surgical unlocks (`--dc-unlocks on`, default; opt out with `--dc-unlocks off`):**
   - **Unlimited concurrent NVENC sessions:** Removes the 8-session consumer NVENC cap.
+  - **Full CUDA P0 memory clocks:** Removes the consumer CUDA P2 memory downclock while preserving idle P8 power states and thermal/power limits.
   - **Quadro brand and bare-metal Workstation OpenGL caps:** Exposes Quadro brand capability (`dc-brand-quadro`) and unlocks bare-metal host `OBJGR` Workstation OpenGL `MAXCLIPS=8` and workstation GR capability preservation (`dc-gr-ws-caps`) across admitted R580 and R620+ builds without mutating global `pGpu->bIsQuadro`.
   - **NVML applications clocks:** Unlocks `nvidia-smi -ac` and NVML applications clock control.
   - **GPUDirect RDMA, GDS, and GDRCopy:** Enables bare-metal peer memory access for RDMA NICs, GPUDirect Storage, and GDRCopy. Automatically builds and installs standalone open-source `nvidia-peermem.ko` linked against `nvidia.ko`'s `Module.symvers` whenever `nvidia-peermem` source and Linux InfiniBand/RDMA peer-memory headers are present (cleanly skipped on hosts without IB/RDMA headers). GPL-only `dma-buf` (`attr 124`) requires an open kernel module on all kernels, and on Linux 6.6+ kernels the separate `nvidia-fs.ko` (GDS) module also requires an open kernel module (`nvidia-fs.ko` on closed `nvidia.ko` requires a Linux kernel older than 6.6).

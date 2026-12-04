@@ -25,7 +25,7 @@ Check these before you start:
 |---|---|
 | **GPU** | Ampere (RTX 30), Ada (RTX 40), or Blackwell (RTX 50) desktop, workstation, or laptop GPU ([Supported cards](devices.md)) |
 | **Host OS & kernel** | x86_64 Linux KVM host, kernel 5.15+ with `CONFIG_PCI_IOV` enabled (no `CONFIG_LIVEPATCH` required) |
-| **BIOS / UEFI** | Enable **VT-d** (Intel) or **AMD-Vi** (AMD), plus **Above 4G Decoding**. Disable Secure Boot unless you sign DKMS modules yourself |
+| **BIOS / UEFI** | Enable **VT-d** (Intel) or **AMD-Vi** (AMD), plus **Above 4G Decoding**. Disable **host** Secure Boot unless you sign host DKMS modules yourself (**guest VM** Secure Boot stays enabled with original NVIDIA signatures) |
 | **IOMMU active** | `ls /sys/kernel/iommu_groups` shows numbered directories |
 | **No open drivers** | `lsmod \| grep -E 'nouveau\|nova'` returns empty |
 | **Build tools** | `gcc`, `make`, `dkms`, `pciutils`, kernel headers, plus `genisoimage` or `xorriso` (for building the guest-tools ISO). Go 1.23+ is only required when building from source |
